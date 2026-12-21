@@ -1,0 +1,19 @@
+{
+  "dashboard": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 18082,
+    "cookieSecure": true
+  },
+  "accounts": [],
+  "farm": {
+    "enabled": false
+  },
+  "territory": {
+    "maps": []
+  },
+  "notification": {
+    "enabled": false
+  },
+  "maxAccountsPerUser": 4
+}

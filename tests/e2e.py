@@ -1,0 +1,304 @@
+# Synthetic users with a local HTTPS gateway. No game connections.
+import os,sys,subprocess,ssl,re,runpy
+from pathlib import Path
+from contextlib import contextmanager
+root=Path(__file__).resolve().parents[1]
+deploy=runpy.run_path(str(root/'deploy.py'))
+node=os.environ.get("NODE_BINARY","node")
+caddy=os.environ.get("CADDY_BINARY","caddy")
+openssl=os.environ.get("OPENSSL_BINARY","openssl")
+flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+@contextmanager
+def gateway():
+ with socket.socket() as sk:
+  sk.bind(('127.0.0.1',0));https=sk.getsockname()[1]
+ localenv=dict(env,HOME=str(d),APPDATA=str(d),LOCALAPPDATA=str(d),XDG_CONFIG_HOME=str(d),XDG_DATA_HOME=str(d))
+ def execute(cmd,data=None):
+  p=subprocess.run(cmd,input=data,cwd=d,env=localenv,capture_output=True,timeout=35)
+  assert not p.returncode,p.stderr.decode(errors='replace')[-900:]
+  return p.stdout
+ ip='192.0.2.1'
+ cf=(root/'deploy/Caddyfile.in').read_text('utf8').replace('__IP__',ip).replace('__ROUTES__',deploy['routes']())
+ execute([caddy,'validate','--config','-','--adapter','caddyfile'],cf.encode())
+ print("PASS live Caddyfile validation",flush=True)
+ execute([openssl,"req","-x509","-newkey","rsa:2048","-nodes","-days","1","-keyout","key.pem","-out","cert.pem","-subj","/CN=127.0.0.1","-addext","subjectAltName=IP:127.0.0.1"])
+ cf=cf.replace(ip,"127.0.0.1").replace("https://127.0.0.1 {","https://127.0.0.1:"+str(https)+" {").replace("bind 0.0.0.0","bind 127.0.0.1").replace("127.0.0.1:18082","127.0.0.1:"+str(port))
+ cf=re.sub(r'\ttls \{[\s\S]*?\n\t\}\n','\ttls cert.pem key.pem\n',cf).replace('/opt/qpet-api-bot/split/frontend','"'+(root/'frontend'/'dist').as_posix()+'"')
+ (d/'Caddyfile').write_text(cf,'utf8')
+ w=subprocess.Popen([caddy,'run','--config','Caddyfile','--adapter','caddyfile'],cwd=d,env=localenv,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,creationflags=flags)
+ try:
+  ctx=ssl.create_default_context(cafile=str(d/'cert.pem'))
+  def https_get(path):
+   c=http.client.HTTPSConnection("127.0.0.1",https,timeout=3,context=ctx)
+   c.request('GET',path)
+   r=c.getresponse();data=r.read();c.close()
+   return r.status,data
+  for i in range(60):
+   if w.poll()!=None:raise RuntimeError(w.stderr.read().decode(errors="replace")[-900:])
+   try:
+    if https_get("/api/health")[0]==200:break
+   except OSError:time.sleep(.15)
+  for name in ('index.html','style.css','app.js'):
+   assert https_get('/' if name=='index.html' else '/'+name)==(200,(root/'frontend'/'dist'/name).read_bytes())
+  for path in ('/backend/package.json','/bundle/data/users.json','/src/index.js','/deploy.py','/config.json'):
+   assert https_get(path)[0]==404,path
+  assert https_get('/api/me')[0]==401
+  print("PASS HTTPS, static separation, API forwarding and path isolation",flush=True)
+  yield 'https://127.0.0.1:'+str(https)
+ finally:
+  w.terminate();w.wait(10)
+import tempfile,json,secrets,time,http.client,socket,contextlib,shutil
+from playwright.sync_api import sync_playwright
+from pathlib import Path
+from types import SimpleNamespace
+env={k:v for k,v in os.environ.items() if not k.upper().startswith("NODE_")}
+def request(path,auth="",data=None):
+ c=http.client.HTTPConnection('127.0.0.1',port,timeout=4)
+ c.request('POST' if data is not None else 'GET',path,None if data is None else json.dumps(data),headers={"Cookie":auth,"Content-Type":"application/json"})
+ r=c.getresponse();msg=r.read();c.close()
+ return r.status,r.getheader('Set-Cookie','').split(';')[0],json.loads(msg)
+def get(path,auth="",data=None,ok=200):
+ status,cookie,r=request(path,auth,data)
+ assert status==ok,(path,status,r.get('error',''))
+ return r
+def login(u):
+ status,cookie,r=request('/api/login','',dict(username=u,password=password))
+ assert status==200 and cookie
+ return cookie
+def localnode(args,payload=b""):
+ return subprocess.run([node,*args],cwd=d,input=payload,env=env,capture_output=True,check=True,timeout=20)
+with tempfile.TemporaryDirectory() as tmp:
+ d=Path(tmp)
+ shutil.copytree(root/'backend',d,dirs_exist_ok=True)
+ (d/"offline.mjs").write_text('import {Socket} from "node:net";Socket.prototype.connect=()=>{throw Error("network disabled")};')
+ password=secrets.token_urlsafe()
+ localnode(['--input-type=module','-e','''import fs from "node:fs";
+import {UserStore} from "./src/users.js";
+import {mayManageAccount as can} from "./src/dashboard.js";
+import assert from "node:assert/strict";
+const a={id:'aa',username:'admin',role:'admin'}, g={id:'x',owner:'bb'};
+assert(can(a,g));assert(!can({...a,role:'user'},g));assert(!can({...a,enabled:false},g));assert(!can({...a,username:'other'},g));assert(!can(null,g));
+const s=new UserStore('users.json'),pwd=fs.readFileSync(0,'utf8');await s.init();
+for(const username of ['admin','testA','testB','testC'])await s.create({username,password:pwd,role:username==="admin"?"admin":"user",maxAccounts:username==="admin"?5:12});'''],password.encode())
+ users=json.loads((d/'users.json').read_text())['users']
+ accts=[{'id':'acc'+str(n+2),'name':'模拟账号'+str(n+2),'owner':users[idx]['id'],'enabled':True} for n,idx in enumerate([0,1,2,2,0]+[3]*8)]
+ original=[a.copy() for a in accts]
+ fakeKey=json.loads(localnode(['-e','console.log(JSON.stringify(require("node:crypto").generateKeyPairSync("ec",{namedCurve:"P-256"}).privateKey.export({format:"jwk"})))']).stdout)
+ (d/"src/scheduler.js").write_text('export class Scheduler{add(){} async start(){} stop(){} getStatus(){return []}}')
+ with (d/"offline.mjs").open("a",encoding='utf8') as f:
+  f.write('''
+import {ApiClient} from "./src/api-client.js";
+import fs from "node:fs";
+const rename = fs.promises.rename;
+fs.promises.rename = async (from,to) => {
+ if (to.endsWith('users.json') && fs.existsSync('fail-write')) {
+  fs.unlinkSync('fail-write');
+  throw Error("test write failure");
+ }
+ return rename(from,to);
+};
+const now=Date.now;
+Date.now=()=>Math.floor(now()/86400000)*86400000+now()%3600000;
+ApiClient.prototype.request=async function(method,path,o){
+ const token=this.signer.token;
+ if(!["/qpet/signin/status","/qpet/signin"].includes(path))throw Error("unrelated API");
+ const mark=token+".ok";
+ if (method==="POST"){
+  if(path!=="/qpet/signin" || !/^qpet-signin:[0-9]+:[a-z0-9]+$/.test(o.body.clientRequestId))throw Error("wrong request");
+  fs.appendFileSync(token+".post",o.body.clientRequestId+"\\n");
+  if(token==="acc9"&&fs.readFileSync(token+".post","utf8").trim().split("\\n").length===1)throw Error("timeout");
+  fs.writeFileSync(mark,"1");return {success:true};
+ }
+ if(path!=="/qpet/signin/status")throw Error("wrong status path");
+ const signed=fs.existsSync(mark)||token==="acc5";
+ const activity={name:"悟道熔炉十四日签到",id:"wudao",isActive:true,canSignin:true,hasSignedToday:signed,totalDays:14,totalSigned:signed?4:3};
+ if(token==="acc7")activity.isActive=false;
+ if(token==="acc8")delete activity.hasSignedToday;
+ if(token==="acc10")throw Object.assign(Error("limit"),{status:429});
+ return {success:true,data:{activity:token==="acc6"?null:activity}};
+};''')
+ for a in accts:
+  path=d/'accounts'/a['id']
+  path.mkdir(parents=True)
+  (path/'secrets.json').write_text(json.dumps(dict(username=a['id'],token=a['id'],privateKeyJwk=fakeKey)))
+ for preview in (True,False):
+  with socket.socket() as sock:
+   sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+  cfg={'dashboard':{'host':'127.0.0.1','port':port,'cookieSecure':True},'previewOnly':preview,'accounts':accts,'apiBase':'https://mock.invalid','territory':{'maps':[]},'farm':{'enabled':True},'notification':{'enabled':False}}
+  (d/'config.json').write_text(json.dumps(cfg))
+  proc=subprocess.Popen([str(node),'--import','./offline.mjs','preview.mjs' if preview else 'src/index.js','--config','config.json'],cwd=d,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,creationflags=flags)
+  try:
+   for i in range(100):
+    if proc.poll()!=None:raise RuntimeError(proc.stderr.read().decode()[:650])
+    try:
+     if get('/api/health')['pid']==proc.pid:break
+    except OSError:time.sleep(.1)
+   get('/',ok=404);get('/app.js',ok=404)
+   admin,A,B,C=[login(u['username']) for u in users]
+   get('/api/accounts',ok=401)
+   for i,(session,count) in enumerate(zip((admin,A,B,C),(13,1,2,8))):
+    expected=[a['id'] for a in accts if not i or a['owner']==users[i]['id']]
+    rows=get('/api/accounts',session)['accounts']
+    assert [a['id'] for a in rows]==expected and len(rows)==count
+    assert [a['id'] for a in get('/api/status',session)['accounts']]==expected
+    assert get('/api/me',session)['accountCount']==count
+    assert all(('ownerName' in a)==(i==0) for a in rows)
+    for a in accts:
+     for action in ('status','logs','logs/dates'):get('/api/'+action+'?account='+a['id'],session,ok=200 if a['id'] in expected else 404)
+   assert get('/api/me',admin)['ownedCount']==2
+   assert [u['accountCount'] for u in get('/api/admin/users',admin)['users']]==[2,1,2,8]
+   if preview:
+    get('/api/farm/control?account=acc14',admin,{'enabled':False},403)
+    print("PASS preview 13/1/2/8, logs, read-only and admin identity checks",flush=True)
+    continue
+   print('PASS full panel 13/1/2/8, overview, status, individual logs and date filters',flush=True)
+   assert get('/api/me',admin)['maxAccounts'] is None
+   assert get('/api/me',A)['maxAccounts']==12
+   path='/api/admin/users/delete'
+   get(path,admin,ok=403)
+   def drop(idx,count):
+    return dict(id=users[idx]['id'],confirm=users[idx]['username'],count=count)
+   get(path,A,drop(2,2),403)
+   get(path,admin,drop(0,2),400)
+   get(path,admin,drop(2,3),400)
+   get(path,admin,dict(drop(2,2),confirm='bad'),400)
+   (d/'fail-write').touch()
+   assert 'test write failure' in get(path,admin,drop(2,2),400)['error']
+   assert get('/api/me',B)['ownedCount']==2
+   assert json.loads((d/'config.json').read_text())['accounts']==original
+   assert len(json.loads((d/'users.json').read_text())['users'])==4
+   empty=get('/api/admin/users',admin,dict(username='empty',password=password))['user']
+   assert get(path,admin,dict(id=empty['id'],confirm='empty',count=0))['count']==0
+   print("PASS failed write rolled back users and ownership, empty user deleted",flush=True)
+   get('/api/admin/users/update',admin,dict(id=users[3]['id'],role='admin'))
+   get(path,C,drop(1,1),403)
+   get('/api/admin/users/password',C,dict(id=users[0]['id'],password='testing1'),400)
+   get('/api/admin/users/update',C,dict(id=users[0]['id'],enabled=False),400)
+   get('/api/admin/users/update',admin,dict(id=users[0]['id'],role='user'),400)
+   print('PASS protected admin, self-delete, wrong confirmation, stale counts, ordinary and secondary admin denies',flush=True)
+   assert len(get('/api/signin',A)['rows'])==1
+   assert len(get('/api/signin',admin)['rows'])==13
+   def act(n,action='run',session=admin,ok=200):
+    return get('/api/signin?account=acc'+str(n),session,{'action':action},ok).get('row')
+   act(5,'run',A,404)
+   act(3,'makeup',A,400)
+   assert not act(2,'refresh')['signed'] and not (d/'acc2.post').exists()
+   assert act(5)['signed'] and not (d/'acc5.post').exists()
+   for n in (6,7,8,10):
+    assert not act(n)['signed'] and not (d/f'acc{n}.post').exists()
+   assert not act(9)['signed'] and act(9)['signed']
+   lines=(d/'acc9.post').read_text().splitlines()
+   assert len(lines)==2 and lines[0]==lines[1]
+   assert act(4,'on',B)['enabled']
+   for i in range(80):
+    if (d/'acc4.ok').exists():break
+    time.sleep(.1)
+   assert (d/'acc4.ok').exists()
+   time.sleep(.15)
+   assert act(4)['signed'] and len((d/'acc4.post').read_text().splitlines())==1
+   assert json.loads((d/'accounts/acc4/state.json').read_text())['activity']['enabled']
+   print("PASS scheduler, persistence, missing/closed/already-signed, rate limit, lost reply/idempotency and owner checks",flush=True)
+   with gateway() as url, sync_playwright() as w:
+    browser=w.chromium.launch(executable_path=os.environ.get('CHROME_BINARY'),headless=True,args=['--disable-background-networking','--no-proxy-server'])
+    pg=browser.new_page(ignore_https_errors=True,viewport={'width':1400,'height':900})
+    errors=[]
+    pg.on("pageerror",lambda ex:errors.append(str(ex)))
+    pg.set_default_timeout(11000)
+    try:
+     def screenshot(name):
+      if os.environ.get("QPET_SHOTS"):
+       out=Path(os.environ["QPET_SHOTS"]);out.mkdir(exist_ok=True)
+       pg.wait_for_timeout(400)
+       pg.screenshot(path=str(out/(name+'.png')))
+     pg.goto(url)
+     pg.wait_for_selector('#authUser')
+     assert pg.title()=='天台 · 账号管理'
+     assert pg.locator('.welcome .brand').inner_text().strip()=='天台'
+     pg.set_viewport_size({'width':390,'height':844})
+     assert pg.locator('.mobile-brand').is_visible() and pg.locator('.mobile-brand').inner_text().strip()=='天台'
+     pg.set_viewport_size({'width':1400,'height':900})
+     screenshot('login')
+     pg.fill('#authUser','admin');pg.fill('#authPass',password);pg.click('#authSubmit')
+     pg.wait_for_selector('[data-tab=signin]')
+     pg.wait_for_selector('[data-manage=acc3]')
+     assert pg.locator('aside .brand').inner_text().strip()=='天台'
+     screenshot('overview')
+     pg.set_viewport_size({'width':390,'height':844})
+     screenshot('phone')
+     assert pg.evaluate("document.documentElement.scrollWidth<=innerWidth")
+     pg.set_viewport_size({'width':1400,'height':900})
+     pg.get_by_placeholder('搜索备注、账号或所属用户').fill('acc14')
+     assert pg.locator('.account-table tbody tr').count()==1
+     pg.get_by_placeholder('搜索备注、账号或所属用户').fill('')
+     pg.click('[data-tab=signin]')
+     pg.wait_for_selector('#signRows [data-sign=run]')
+     assert pg.locator('#signRows tr').count()==13
+     pg.locator('.scope .el-select').click()
+     pg.locator('.el-select-dropdown__item:visible').filter(has_text='acc3').first.click()
+     pg.wait_for_selector('[data-sign=run][data-id=acc3]')
+     assert pg.locator('#signRows tr').count()==1
+     pg.click('[data-sign=run][data-id=acc3]')
+     pg.wait_for_function("document.querySelector('#signRows').textContent.includes('4 / 14 天')")
+     pg.click('[data-tab=farm]')
+     pg.wait_for_selector('#farmSave')
+     screenshot('farm')
+     with pg.expect_response(lambda r:'/api/farm/control?account=acc3' in r.url) as save:
+      pg.click('#farmSave')
+     assert save.value.ok
+     pg.click('#farmToggleBtn')
+     pg.wait_for_selector('#farmToggleBtn:has-text("开启农场")')
+     pg.click('[data-tab=territory]')
+     with pg.expect_response(lambda r:'/api/territory/control?account=acc3' in r.url) as terr:
+      pg.click('#terrSave')
+     assert terr.value.ok
+     pg.click('[data-tab=notify]')
+     pg.wait_for_selector('#notifySave')
+     pg.click('[data-tab=network]')
+     with pg.expect_response(lambda r:'/api/admin/users/network' in r.url) as net:
+      pg.get_by_text('保存网络出口').click()
+     assert net.value.ok
+     pg.click('[data-tab=logs]')
+     with pg.expect_download() as result:pg.get_by_text('导出',exact=True).click()
+     assert result.value.suggested_filename.endswith('.txt')
+     pg.click('#adminBtn')
+     pg.wait_for_selector('[data-act=delete]')
+     assert pg.locator('[data-act=delete]').count()==3
+     assert pg.locator('[data-act=toggle]').count()==3
+     assert pg.locator('[data-act=quota]').count()==2
+     assert '2 / 不限' in pg.inner_text('#usersBody')
+     screenshot('users')
+     pg.get_by_text('创建用户',exact=True).first.click()
+     pg.locator('.el-dialog .el-select').first.click()
+     pg.locator('.el-select-dropdown__item:visible').filter(has_text='管理员').first.click()
+     assert pg.is_visible('#unlimited') and not pg.is_visible('#newUserQuota')
+     pg.locator('.el-dialog .el-select').first.click()
+     pg.locator('.el-select-dropdown__item:visible').filter(has_text='普通用户').first.click()
+     assert not pg.is_visible('#unlimited') and pg.is_visible('#newUserQuota')
+     pg.locator('.el-dialog:visible .actions button').first.click()
+     pg.click('[data-act=delete][data-id="'+users[2]['id']+'"]')
+     pg.locator('.el-message-box:visible .el-button--primary').click()
+     confirm=pg.locator('.el-message-box').filter(has_text='输入用户名 testB')
+     confirm.locator('input:visible').fill('testB')
+     confirm.locator('.el-button--primary').click()
+     pg.wait_for_function("document.querySelector('#usersBody').rows.length===3")
+     assert not errors,errors
+     print("PASS Chrome all and single sign-in, progress, admin delete confirmation, row count",flush=True)
+    finally:
+     if sys.exc_info()[0]:screenshot("error")
+     if errors:print(errors)
+     browser.close()
+   get('/api/me',B,ok=401)
+   assert len(get('/api/accounts',admin)['accounts'])==13
+   assert [u['accountCount'] for u in get('/api/admin/users',admin)['users']]==[4,1,8]
+   assert json.loads((d/'config.json').read_text())['accounts']==[dict(a,owner=users[0]['id']) if a['owner']==users[2]['id'] else a for a in accts]
+   assert not act(4,'off')['enabled']
+   assert len(json.loads((d/'users.json').read_text())['users'])==3
+   assert get(path,admin,drop(3,8))['count']==8
+   get('/api/me',C,ok=401)
+   assert get('/api/me',admin)['ownedCount']==12
+   get('/api/admin/users/update',admin,dict(id=users[1]['id'],maxAccounts=1))
+   assert '最多添加' in get('/api/accounts/add',A,dict(username='duplicate',password='x',role='admin'),400)['error']
+   assert '已添加过' in get('/api/accounts/add',admin,dict(username='acc2',password='x'),400)['error']
+   print("PASS transferred game accounts retained, session invalidation, persisted users, active admin removal",flush=True)
+  finally:
+   proc.terminate();proc.wait(timeout=8)

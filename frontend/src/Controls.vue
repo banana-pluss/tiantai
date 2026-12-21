@@ -1,0 +1,87 @@
+<script setup lang="ts">
+import {computed,ref,watch} from 'vue'
+import {Leaf,Swords,ScrollText,MapPinned,Settings2,Wallet,Pause,Play,Save} from 'lucide-vue-next'
+import {page,fmt,preview,query,request,run,busy,refresh,go,type Detail,type Numbers,type Farm,type Territory} from './core'
+const props=defineProps<{data:Detail}>()
+const copy=<T,>(x:T):T=>JSON.parse(JSON.stringify(x))
+const f=ref(copy(props.data.farmControl)),t=ref(copy(props.data.territoryControl))
+const fDirty=ref(false),tDirty=ref(false)
+watch(()=>JSON.stringify(props.data.farmControl),()=>{if(!fDirty.value)f.value=copy(props.data.farmControl)})
+watch(()=>JSON.stringify(props.data.territoryControl),()=>{if(!tDirty.value)t.value=copy(props.data.territoryControl)})
+const crops=computed(()=>{
+ const items=[...f.value.crops]
+ for(const c of [f.value.crop,f.value.eveningCrop])if(c?.id&&!items.some(i=>i.id===c.id))items.unshift(c)
+ return items
+})
+const power=computed(()=>props.data.farmControl.enabled)
+const fields=[['doubleBeforeHarvest','收菜前启用双倍'],['accelerateAfterPlant','种菜后加速生长'],['christmasPlanEnabled','圣诞限定定制种植']] as const
+const switches=[['autoRegister','报名与攻打'],['skipAttackWhenHasTerritory','已有地盘时暂停报名'],['contributionFilterEnabled','贡献值筛选'],['restEnabled','休战期暂停请求'],['supplyEnabled','补充体力']] as const
+const nums=[['contributionMin','最低贡献值',0,10000],['supplyMaxAttempts','补体力次数上限',1,60],['readGapMs','读取间隔（毫秒）',300,10000],['detailTtlMs','详情缓存（毫秒）',5000,60000],['maxWritesPerMinute','每分钟写入次数上限',1,60]] as const
+const slugs=computed(()=>t.value.maps.filter(m=>m.selected).map(m=>m.slug))
+const job=computed(()=>props.data.jobs.find(j=>j.name===page.value))
+const evening=computed({get:()=>[Math.floor(f.value.eveningStartMinutes/60),f.value.eveningStartMinutes%60].map(n=>String(n).padStart(2,'0')).join(':'),set:v=>{if(v){const [h,m]=v.split(':').map(Number);f.value.eveningStartMinutes=h!*60+m!;fDirty.value=true}}})
+const counts={harvests:'今日收获',plants:'今日补种',doubles:'双倍收获',accelerates:'加速',festivals:'今日铃礼'}
+const income={harvestIncome:'收获收入',seedExpenses:'种子成本',doubleExpenses:'双倍支出',accelerateExpenses:'加速支出'}
+const net=(p:Numbers|null)=>(p?.harvestIncome||0)-(p?.seedExpenses||0)-(p?.doubleExpenses||0)-(p?.accelerateExpenses||0)
+const signed=(n:number)=>n.toLocaleString('zh-CN',{signDisplay:'exceptZero'})
+const territoryCounts={registers:'报名',attacks:'攻打',settles:'结算',refills:'补体力'}
+const q=query(props.data.account)
+function farm(toggle=false){
+ const {crops:_,enabled,crop,eveningCrop,...other}=f.value
+ const patch=toggle?{enabled:!power.value}:{...other,crop:{id:crop.id},eveningCrop:{id:eveningCrop.id}}
+ run('farm',async()=>{
+  const r=await request<{control:Farm}>('farm/control'+q,patch)
+  if(!toggle){f.value=copy(r.control);fDirty.value=false}
+  await refresh()
+ },toggle?(power.value?'已暂停农场':'已开启农场'):'农场设置已保存')
+}
+function territory(){
+ run('territory',async()=>{
+  const {maps,writeGapMs,...other}=t.value
+  const r=await request<{control:Territory}>('territory/control'+q,{...other,slugs:slugs.value})
+  t.value=copy(r.control);tDirty.value=false
+  await refresh()
+ },'抢地盘设置已保存')
+}
+</script>
+<template>
+<section class="panel">
+ <div class="head"><h2><component :is="page==='farm'?Leaf:Swords"/>{{page==='farm'?'农场概况':'地盘概况'}}</h2>
+ <el-button v-if="page==='farm'" id="farmToggleBtn" :loading="busy.has('farm')" :disabled="preview" :type="power?'default':'primary'" @click="farm(true)"><component :is="power?Pause:Play"/>{{power?'暂停农场':'开启农场'}}</el-button>
+ <button v-else class="link" @click="go('logs')"><ScrollText/>查看日志</button></div>
+ <div class="stats" v-if="page==='farm'"><div v-for="(name,key) in counts" :key="key"><small>{{name}}</small><strong>{{data.farm.stats[key]||0}}</strong></div></div>
+ <div class="stats" v-else><div v-for="(name,key) in territoryCounts" :key="key"><small>{{name}}</small><strong>{{data.territory.stats[key]||0}}</strong></div></div>
+ <p class="hint">{{page==='farm'&&!power?'农场已暂停':job?.lastError||job?.detail?.summary||job?.status||'等待任务启动'}} <span v-if="job?.nextAt"> · 下次执行 {{fmt(job.nextAt)}}</span></p>
+</section>
+<template v-if="page==='farm'">
+<section class="panel"><h2><Wallet/>收益明细</h2><div class="stats">
+ <div><small>今日净收益</small><strong :class="net(data.farm.profit)<0?'danger':'good'">{{signed(net(data.farm.profit))}}</strong></div>
+ <div v-for="(name,key) in income" :key="key"><small>{{name}}</small><strong>{{signed((data.farm.profit?.[key]||0)*(key==='harvestIncome'?1:-1))}}</strong></div>
+ <div><small>昨日净收益</small><strong>{{signed(net(data.farm.yesterdayProfit))}}</strong></div>
+</div></section>
+<section class="panel"><h2><Settings2/>种植设置</h2>
+ <div class="grid">
+ <label v-for="key in (['crop','eveningCrop'] as const)" :key="key">{{key==='crop'?'补种作物':'晚间补种作物'}}<el-select v-model="f[key].id" filterable @change="fDirty=true"><el-option v-for="c in crops" :key="c.id" :value="c.id" :label="(c.name||c.id)+' · '+c.id"/></el-select></label>
+ <label>晚间补种开始<input class="field" v-model="evening" type="time"/></label>
+ <label>双倍后收菜等待上限（秒）<el-input-number v-model="f.doubleHarvestWaitMaxSeconds" :min="1" :max="60" :precision="0" @change="fDirty=true"/></label>
+ <label>成熟后随机等待上限（秒）<el-input-number v-model="f.harvestWaitMaxSeconds" :min="1" :max="300" :precision="0" @change="fDirty=true"/></label></div>
+ <div class="grid"><div class="switch" v-for="[key,name] in fields" :key="key">{{name}}<el-switch v-model="f[key]" @change="fDirty=true"/></div></div>
+ <div class="actions"><small>{{fDirty?'有未保存的修改':'保存设置不会改变农场启停状态'}}</small><el-button type="primary" id="farmSave" :disabled="preview" :loading="busy.has('farm')" @click="farm()"><Save/>保存农场设置</el-button></div>
+</section>
+</template>
+<template v-else>
+<section class="panel"><div class="head"><h2><MapPinned/>巡检区域</h2><small>已选 {{slugs.length}} / {{t.maps.length}}</small></div>
+ <div class="map-list"><el-checkbox v-for="m in t.maps" :key="m.slug" border v-model="m.selected" @change="tDirty=true">{{m.name}}</el-checkbox></div>
+ <p class="hint">{{!slugs.length?'未选区域时暂停巡检、报名与攻打。':t.autoRegister?'开启后，系统会在选中区域报名并发起攻打。':'仅巡检，不报名、不攻打。'}}</p>
+ <div class="grid"><div v-for="[key,name] in switches" :key="key" class="switch">{{name}}<el-switch v-model="t[key]" @change="tDirty=true"/></div></div>
+ <div class="grid">
+ <label v-for="key in (['openHourStart','openHourEnd'] as const)" :key="key">{{key==='openHourStart'?'休战开始':'休战结束'}}<el-select v-model="t[key]" @change="tDirty=true"><el-option v-for="h in 24" :key="h" :value="h-1" :label="String(h-1).padStart(2,'0')+':00'"/></el-select></label>
+ <label v-for="[key,name,min,max] in nums" :key="key">{{name}}<el-input-number v-model="t[key]" :min="min" :max="max" :precision="0" @change="tDirty=true"/></label>
+ </div><div class="actions"><small v-if="tDirty">有未保存的修改</small><el-button type="primary" id="terrSave" :disabled="preview" :loading="busy.has('territory')" @click="territory"><Save/>保存抢地盘设置</el-button></div>
+</section>
+<section class="panel"><h2><ScrollText/>最近战报 <sup>{{data.territory.results.length}}</sup></h2>
+ <div v-for="(r,i) in data.territory.results" :key="i" class="report"><b>{{r.mapName}} · {{r.slotName}}</b> <span :class="r.tone==='success'?'good':''">{{r.status}} {{r.final===false?'进行中':''}}</span><small>{{r.rank?'第 '+r.rank+' 名 · ':''}}{{fmt(r.at)}}</small><p v-if="r.detail">{{r.detail}}</p></div>
+ <div v-if="!data.territory.results.length" class="empty">暂无战报</div>
+</section>
+</template>
+</template>

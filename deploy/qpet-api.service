@@ -1,0 +1,32 @@
+[Unit]
+Description=QPet API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qpetbot
+Group=qpetbot
+WorkingDirectory=/opt/qpet-api-bot/bundle/data
+Environment=TZ=Asia/Shanghai
+Environment=LANG=C.UTF-8
+ExecStart=/opt/qpet-api-bot/node /opt/qpet-api-bot/split/backend/src/index.js --config /opt/qpet-api-bot/bundle/data/config.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/qpet-api-bot/bundle/data
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,36 @@
+{
+	admin off
+	auto_https disable_redirects
+	default_sni __IP__
+	servers {
+		protocols h1 h2
+	}
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+				request>headers delete
+			}
+		}
+	}
+}
+
+https://__IP__ {
+	bind 0.0.0.0
+	tls {
+		issuer acme https://acme-v02.api.letsencrypt.org/directory {
+			profile shortlived
+			disable_http_challenge
+		}
+	}
+	header {
+		-Server
+		Cache-Control "private, no-store"
+		Referrer-Policy no-referrer
+		X-Frame-Options DENY
+		X-Content-Type-Options nosniff
+		Content-Security-Policy "frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+	}
+__ROUTES__
+}

@@ -1,0 +1,174 @@
+import { buildCanonicalParams, buildSignText, serializeParams } from "./signer.js";
+import { ApiError } from "./errors.js";
+import { parseTime, sleep, errorMessage, isRateLimitError } from "./utils.js";
+import { normalizeNetwork, requestUrl } from "./net-client.js";
+
+function buildQuery(params) {
+  return Object.keys(params || {})
+    .sort()
+    .map((key) => {
+      const value = params[key];
+      if (value === null || value === undefined) return null;
+      const normalized = typeof value === "object" ? JSON.stringify(value) : String(value);
+      return `${encodeURIComponent(key)}=${encodeURIComponent(normalized)}`;
+    })
+    .filter(Boolean)
+    .join("&");
+}
+
+export class ApiClient {
+  constructor({ apiBase, signer, store, logger, network = {} }) {
+    this.apiBase = String(apiBase || "https://api.duanwuqiufenmao.top/api").replace(/\/+$/, "");
+    this.signer = signer;
+    this.store = store;
+    this.logger = logger;
+    this.network = normalizeNetwork(network);
+  }
+
+  setNetwork(network = {}) {
+    this.network = normalizeNetwork(network);
+  }
+
+  buildUrl(path, params = {}) {
+    const normalizedPath = String(path).startsWith("/") ? String(path) : `/${path}`;
+    const query = buildQuery(params);
+    return new URL(`${this.apiBase}${normalizedPath}${query ? `?${query}` : ""}`);
+  }
+
+  nowMs() {
+    return Date.now() + Number(this.store.get("territory").clockOffsetMs || 0);
+  }
+
+  observeServerNow(payload) {
+    const serverNow = parseTime(payload?.data?.serverNow ?? payload?.serverNow);
+    if (!Number.isFinite(serverNow) || serverNow <= 0) return;
+    const offset = serverNow - Date.now();
+    if (Math.abs(offset) > 10 * 60_000) return;
+    this.store.update((state) => {
+      state.territory.clockOffsetMs = offset;
+    });
+  }
+
+  async request(method, path, options = {}) {
+    const {
+      params = {},
+      body = null,
+      timeoutMs = 20000,
+      retries = 0,
+      retryDelayMs = 1500,
+      headers: extraHeaders = {},
+      timestamp = this.nowMs(),
+      prebuiltHeaders = null,
+      label = "",
+    } = options;
+    const normalizedMethod = String(method).toUpperCase();
+    const effectiveBody = normalizedMethod === "GET" || normalizedMethod === "HEAD" ? null : body;
+    const url = this.buildUrl(path, params);
+    const headers = prebuiltHeaders
+      ? { ...prebuiltHeaders }
+      : await this.signer.signHeaders(normalizedMethod, url, effectiveBody, timestamp);
+    const finalHeaders = {
+      Accept: "application/json",
+      ...headers,
+      ...extraHeaders,
+    };
+    if (effectiveBody !== null && effectiveBody !== undefined) finalHeaders["Content-Type"] = "application/json";
+
+    let lastError;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      const startedAt = Date.now();
+      try {
+        const response = await requestUrl(url, {
+          method: normalizedMethod,
+          headers: finalHeaders,
+          body: effectiveBody === null || effectiveBody === undefined ? undefined : JSON.stringify(effectiveBody),
+          timeoutMs,
+          proxy: this.network.proxy,
+          bindIp: this.network.bindIp,
+        });
+        const text = await response.text();
+        let payload = null;
+        try { payload = text ? JSON.parse(text) : null; } catch { payload = text; }
+        this.observeServerNow(payload);
+        const businessMessage = payload && typeof payload === "object"
+          ? (payload.message || payload.error || payload.msg)
+          : "";
+        if (!response.ok || (payload && typeof payload === "object" && payload.success === false)) {
+          throw new ApiError(businessMessage || `HTTP ${response.status}`, {
+            status: response.status,
+            retryAfterMs: parseRetryAfter(response.headers.get("retry-after")),
+            payload,
+          });
+        }
+        if (normalizedMethod !== "GET" && normalizedMethod !== "HEAD") {
+          this.logger.debug("api", `${label || path} 成功 · 写请求 ${normalizedMethod} ${path} · HTTP ${response.status} · ${Date.now() - startedAt}ms`);
+        }
+        return payload;
+      } catch (error) {
+        lastError = error instanceof ApiError
+          ? error
+          : new ApiError(`网络请求失败: ${errorMessage(error)}`, { status: 0 });
+        const retryable = !prebuiltHeaders && attempt < retries
+          && (lastError.status === 0 || lastError.status >= 500)
+          && !isRateLimitError(lastError);
+        if (!retryable) {
+          const statusPart = lastError.status ? `HTTP ${lastError.status} · ` : "";
+          this.logger.warn("api", `${label || path} 失败: ${lastError.message}（${normalizedMethod} ${path} · ${statusPart}${Date.now() - startedAt}ms）`);
+          throw lastError;
+        }
+        const delay = retryDelayMs * (2 ** attempt);
+        this.logger.warn("api", `${label || path} 第 ${attempt + 1} 次失败，${delay}ms 后重试: ${lastError.message}`);
+        await sleep(delay);
+      }
+    }
+    throw lastError;
+  }
+
+  get(path, params = {}, options = {}) {
+    return this.request("GET", path, { ...options, params, body: null });
+  }
+
+  post(path, body = {}, options = {}) {
+    return this.request("POST", path, { ...options, body: body || {}, retries: options.retries ?? 0 });
+  }
+
+  async syncServerClock(roundId, samples = 3) {
+    if (!roundId) return null;
+    let best = null;
+    for (let index = 0; index < samples; index += 1) {
+      const before = Date.now();
+      const payload = await this.get(`/qpet/territory/round/${encodeURIComponent(roundId)}`, {}, {
+        retries: 1,
+        label: "校时",
+      });
+      const after = Date.now();
+      const rtt = after - before;
+      const serverNow = parseTime(payload?.data?.serverNow ?? payload?.serverNow);
+      if (Number.isFinite(serverNow) && (!best || rtt < best.rtt)) {
+        best = { rtt, offset: serverNow - (before + rtt / 2), payload };
+      }
+      if (index < samples - 1) await sleep(1100);
+    }
+    if (!best) return null;
+    this.store.update((state) => { state.territory.clockOffsetMs = best.offset; });
+    return best;
+  }
+
+  canonicalFor(method, path, params = {}, body = null, timestamp = this.nowMs()) {
+    const url = this.buildUrl(path, params);
+    return {
+      url,
+      signText: buildSignText(method, url, body, timestamp, "nonce"),
+      params: buildCanonicalParams(url, body),
+      serialized: serializeParams(buildCanonicalParams(url, body)),
+    };
+  }
+}
+
+function parseRetryAfter(value) {
+  if (!value) return 0;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? Math.max(0, timestamp - Date.now()) : 0;
+}

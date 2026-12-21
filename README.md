@@ -1,0 +1,90 @@
+# 天台
+
+天台（Tiantai）是一个可自部署的 QPet 多账号管理面板，支持农场、抢地盘、活动签到、钉钉通知、用户权限、网络出口和任务日志。前端采用 Vue 3、TypeScript、Vite 和 Element Plus，后端使用 Node.js。
+
+适用 Ubuntu 22.04 或 24.04，x86_64，systemd。使用原有的游戏账号和登录方式。服务器只需开放公网 TCP 443 和你自己的 SSH 管理端口，后端仅监听本机 127.0.0.1:18082。
+
+## 使用说明
+
+- 账号总览支持按状态、账号名称和所属用户查找游戏账号。
+- 在农场、抢地盘和活动签到页面按账号设置任务。开启后，服务会按配置执行操作，关闭页面不会停止任务。
+- 请仅使用自己有权管理的账号，并遵守所用平台的规则。发布代码或提交问题时请移除账号、凭据、通知地址、日志和备份。
+
+## 从源码构建
+
+在项目根目录使用 Node.js 22.12+ 或 24 和 npm 执行以下命令。已取得编译好的部署包时可以跳过此步骤。
+
+```bash
+cd frontend
+npm ci
+npm run build
+cd ..
+```
+
+源码仓库不含账号数据、编译产物和 Linux 运行时。构建完成后，在项目根目录执行以下命令，为已有服务器制作升级包。
+
+```bash
+tar -czf tiantai.tar.gz --transform='s,^,tiantai/,' frontend/dist backend/src backend/config.example.json backend/init-admin.mjs backend/preview.mjs backend/package.json deploy deploy.py
+```
+
+此打包命令使用 GNU tar。站点显示名称为天台，保留已有服务器的 qpet 服务名和安装路径，便于从旧版本升级。
+
+## 现有 QPet 服务器升级
+
+适用于已安装在 /opt/qpet-api-bot 的独立 HTTPS 版和分离版。使用 MobaXterm 把 tiantai.tar.gz 上传到 Ubuntu 用户主目录。保留原服务运行，部署工具会识别当前版本。压缩包中已带生产构建结果，不需要在服务器上安装 npm。
+
+```bash
+cd ~
+tar -xzf tiantai.tar.gz
+cd ~/tiantai
+sudo python3 -I deploy.py panel
+```
+
+成功后按 Ctrl + F5 强制刷新原站点，使用原面板用户重新登录。请检查账号总数、用户归属、农场、抢地盘和活动签到。升级以服务器当前数据为准，不导入旧快照，不重置密码。没有启用的签到开关默认关闭。若原先运行的是只读预览，升级后仍是只读预览。需要正式启动时可用原管理命令 `sudo /opt/qpet-api-bot/qpetctl start`。
+
+已是分离版时，panel 命令只更新前端，原后端和任务保持运行。若为旧的一体版，则先检查原 API 和 HTTPS，备份正式数据，再切换到分离版。首次分离会短暂重启 Node.js 和 Caddy。若检查失败，请保留终端输出。若原版服务或 HTTPS 尚未就绪，可先用 `sudo /opt/qpet-api-bot/qpetctl status` 排查，勿重新导入交接数据。
+
+- 原数据继续保存在 `/opt/qpet-api-bot/bundle/data`。首次升级在 `/opt/qpet-api-bot/.split-backups/版本号/` 保存原 Caddyfile 和 data-before.tar.gz。备份不含日志和回收站，包含账号凭据，请留在服务器上由 root 管理。
+- 新代码位于 `/opt/qpet-api-bot/releases/版本号/`，当前版本由 `/opt/qpet-api-bot/split` 指向。原版 src 目录和服务文件保留，systemd 使用覆盖配置启动分离版。旧版自行改过的代码不会合并。
+- 已集成 admin 管理全部账号、管理员添加数量不限、普通用户配额、删除用户并转移游戏账号、活动签到。不再向原 src 目录叠加旧补丁。删除面板用户需输入用户名确认，其游戏账号改用 admin 的网络出口，原用户通知配置不会转移。
+- 原 HTTPS 网关上的证书、域名或 IP 设置和入口认证方式保持不变。升级工具识别本项目原版的单个 IPv4 站点。其他反向代理配置请先核对。
+
+## 检查、更新和回退
+
+在 `~/tiantai` 运行。程序数据与代码分开存放。
+
+| 操作 | 命令 |
+| --- | --- |
+| 检查本机证书、静态资源和 API 鉴权 | `sudo python3 -I deploy.py status` |
+| 只发布 frontend，不重启服务 | `sudo python3 -I deploy.py frontend` |
+| 只发布 backend，重启当前 Node.js 服务 | `sudo python3 -I deploy.py backend` |
+| 发布前端和后端，跳过未改动部分 | `sudo python3 -I deploy.py install` |
+| 回退最近一次代码发布 | `sudo python3 -I deploy.py rollback` |
+| 查看后端日志 | `sudo journalctl -u qpet-api -n 40 --no-pager` |
+| 查看网关日志 | `sudo journalctl -u qpet-https -n 40 --no-pager` |
+
+回退仅覆盖一次版本切换，首次从旧版升级后可回退至旧版。不会还原账号、删除记录、配额或游戏状态。避免直接修改 releases 中的代码，发布目录用于保存可回退的版本。
+
+## 在空服务器上安装
+
+全新安装需要包含 Linux Node.js 和 Caddy 的 tiantai-offline.tar.gz 完整包。源码 ZIP 和升级包均不包含这两个运行时。新装会创建空面板和 admin 用户，不能恢复旧服务器数据。已有数据请使用前面的升级命令。
+
+确认公网 IPv4 已指向这台服务器，系统时间正确，443 和 18082 未被占用。上传完整包到用户主目录后执行下列命令。按提示输入实际公网地址。
+
+```bash
+cd ~
+tar -xzf tiantai-offline.tar.gz
+cd ~/tiantai
+read -rp "公网 IPv4 " PUBLIC_IP
+sudo python3 -I deploy.py init --ip "$PUBLIC_IP"
+```
+
+在终端输入两次新 admin 密码，长度 12 至 128 位。首次签发公网证书需要联网。如果已提示创建空面板但证书尚未就绪，请检查 TCP 443 入站、云防火墙、证书日志和系统时间，稍后执行 status。全新安装使用 systemd 管理 qpet-api 和 qpet-https，已设置开机启动。
+
+## 源码结构
+
+- `frontend/src` 是 Vue 3 + TypeScript 源码。采用 Element Plus、Lucide 图标和本地 SVG 插画，浏览器通过同源 /api/ 路径请求数据。`frontend/dist` 中的 index.html、style.css 和 app.js 为 Vite 生产构建产物，网关仅发布这三个文件。保留页面中的 /api/login 元信息，兼容原管理工具。
+- 需要修改界面时，在开发机使用 Node.js 22.12+ 或 24，在 frontend 目录执行 `npm ci`，然后 `npm run build`。构建会先执行 vue-tsc 类型检查。将生成的 dist 目录上传到服务器 ~/tiantai/frontend/，回到 ~/tiantai 执行 `sudo python3 -I deploy.py frontend`。开发时可以用 `npm run dev`，默认将 /api/ 代理到本机 127.0.0.1:18082。
+- `backend/src/index.js` 启动 Node.js 服务和任务，`dashboard.js` 负责 HTTP API，`users.js` 和 `sessions.js` 负责面板用户和登录状态，`activity.js` 负责签到。无第三方 npm 依赖，使用 JSON 本地存储。
+- `deploy/routes.caddy` 仅对外提供上述三个静态文件，/api/* 转发到本机后端，其他路径返回 404。需要新增文件时，同步修改 deploy.py 的 STATIC、网关路由和对应检查。独立发布命令只切换前后端，不会覆盖已安装的网关规则。
+- `tests/empty_install.py` 测试空库、模拟账号和重启。`tests/deploy_test.py` 模拟 systemd 和切换故障。`tests/e2e.py` 使用本地临时证书和浏览器测试同源 HTTPS、权限及模拟签到。测试需要 Python 3.10+、Node.js 22+，浏览器测试还需 Caddy、OpenSSL、Python Playwright 和 Chromium。可通过 NODE_BINARY、CADDY_BINARY、OPENSSL_BINARY、CHROME_BINARY 指定本机程序。测试依赖无需安装到生产机。

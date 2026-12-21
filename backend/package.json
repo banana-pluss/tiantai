@@ -1,0 +1,13 @@
+{
+  "name": "tiantai-backend",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "description": "Tiantai backend for QPet account management",
+  "scripts": {
+    "start": "node src/index.js --config data/config.json"
+  }
+}
