@@ -46,10 +46,17 @@ export async function openRuntime(mysql,baseDir) {
     return {
       async readDocument(fallback) {
         const [[row]]=await pool.execute(`SELECT payload FROM ${settings} WHERE label=?`,[name]);
+        // Older datasets acquire this optional record on the first theme change.
+        if (!row && name==="themes") return fallback;
         ensure(row,"运行库缺少配置记录");
         return unseal(name,row.payload) ?? fallback;
       },
       async writeDocument(value) {
+        if (name==="themes") {
+          const payload=seal(name,value);
+          await pool.execute(`INSERT INTO ${settings} (label,payload) VALUES (?,?) ON DUPLICATE KEY UPDATE payload=?`,[name,payload,payload]);
+          return;
+        }
         const [r]=await pool.execute(`UPDATE ${settings} SET payload=? WHERE label=?`,[seal(name,value),name]);
         ensure(r.affectedRows===1);
       }
@@ -148,7 +155,7 @@ export async function openRuntime(mysql,baseDir) {
       const [r]=await conn.execute(`UPDATE ${games} SET owner_id=? WHERE owner_id=? AND removed IS NULL`,[to,from]);
       ensure(r.affectedRows===count,"游戏账号归属已改变");
     },
-    async initialize({root,accounts,profiles,egress,extras,log,previous}) {
+    async initialize({root,accounts,profiles,egress,extras,themes,log,previous}) {
       // DDL is deliberately separate. CREATE fails on collision; never truncate or reuse tables.
       await pool.query(`CREATE TABLE ${settings} (label VARCHAR(32) PRIMARY KEY,payload LONGBLOB NOT NULL) ENGINE=InnoDB`);
       await pool.query(`CREATE TABLE ${games} (
@@ -161,7 +168,8 @@ export async function openRuntime(mysql,baseDir) {
       await pool.query(`CREATE TABLE ${logs} (seq BIGINT AUTO_INCREMENT PRIMARY KEY,part TINYINT NOT NULL,chunk MEDIUMBLOB NOT NULL,KEY log_order(part,seq)) ENGINE=InnoDB`);
       await transaction(pool,async conn=>{
         const base={version:1,config:root,count:accounts.length,serial:accounts.length};
-        for(const [label,value] of Object.entries({root:base,profiles,egress,extras})) {
+        for(const [label,value] of Object.entries({root:base,profiles,egress,extras,themes})) {
+          if (label==="themes" && !value) continue;
           await conn.execute(`INSERT INTO ${settings} (label,payload) VALUES (?,?)`,[label,seal(label,value)]);
         }
         for(const [i,a] of accounts.entries()) await insert(conn,a.def,a,i);

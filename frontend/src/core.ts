@@ -1,8 +1,14 @@
 import {ref, computed, shallowRef} from 'vue'
 import {ElMessage, ElMessageBox} from 'element-plus'
 export interface Network {proxy:string;bindIp:string;summary?:string;label?:string;latencyOk?:boolean;latencyMs?:number}
-export interface User {id:string;username:string;displayName:string;role:'admin'|'user';managesAll:boolean;enabled:boolean;maxAccounts:number|null;accountCount:number;network:Network;preview?:boolean}
+export interface User {id:string;username:string;displayName:string;role:'admin'|'user';managesAll:boolean;enabled:boolean;maxAccounts:number|null;accountCount:number;network:Network;preview?:boolean;theme?:Theme}
 export type Numbers=Record<string,number>
+export const themes={classic:'经典紫',garden:'田园晨光',night:'暗夜监控',workbench:'蓝白工作台',pixel:'像素农场'} as const
+export type Theme=keyof typeof themes
+export const theme=computed<Theme>(()=>{
+ const key=me.value?.theme
+ return key&&Object.hasOwn(themes,key)?key:'classic'
+})
 export interface Account {id:string;name:string;username:string;ownerName?:string;ownerId?:string;tokenExpiresAt?:string;mode:string;modeText:string;farmEnabled:boolean;farmStats:Numbers;territoryStats:Numbers;territorySummary:string}
 export interface Job {name:string;status:string;nextAt:number;lastError?:string;detail?:{summary?:string;error?:string}}
 export interface Base {service:string;pid:number;uptimeSec:number;serverTime:number;memoryMB:number;logCount:number}

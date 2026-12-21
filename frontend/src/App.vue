@@ -5,6 +5,10 @@ import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import {ElMessage} from 'element-plus'
 import {me,preview,selected,accounts,detail,stats,current,page,online,init,request,reset,refresh,go,run,busy,ask,confirmAction,message,query,fmt,mode,type Page} from './core'
 import Scenery from './Scenery.vue'
+import {theme} from './core'
+import {Layers,MountainSnow} from 'lucide-vue-next'
+import ThemePicker from './ThemePicker.vue'
+import Mascot from './Mascot.vue'
 import Overview from './Overview.vue'
 import Controls from './Controls.vue'
 import Notifications from './Notifications.vue'
@@ -30,6 +34,13 @@ const modal=ref(false),target=ref(''),form=ref({username:'',password:'',name:''}
 const accountLabel=computed(()=>accounts.value.find(a=>a.id===target.value)?.name)
 const nickname=computed(()=>me.value?.displayName||me.value?.username||'')
 let timer:number
+watch(theme,key=>{
+ const root=document.documentElement
+ if(key==='classic')delete root.dataset.theme
+ else root.dataset.theme=key
+ root.classList.toggle('dark',key==='night')
+ collapse.value=false
+},{immediate:true})
 onMounted(async()=>{
  try{await init()}catch(e){if(!message(e).includes('unauthorized'))loginError.value=message(e)}
  finally{loading.value=false}
@@ -95,7 +106,7 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
 <div v-else class="shell" :class="{collapsed:collapse}">
  <div v-if="sidebar" class="veil" @click="sidebar=false"/>
  <aside :class="{open:sidebar}">
-  <div class="brand"><i><House/></i><span>天台</span></div>
+  <div class="brand"><i><Mascot v-if="theme==='pixel'" pixel/><component v-else :is="theme==='garden'?Sprout:theme==='night'?Layers:theme==='workbench'?MountainSnow:House"/></i><span>天台</span></div>
   <nav>
    <template v-for="item in nav" :key="item.id">
     <small v-if="'group' in item">{{item.group}}</small>
@@ -115,6 +126,7 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
    <div class="push"></div>
    <span class="sync desktop"><i class="dot" :class="{off:online}"/>{{online?'连接异常':'实时同步'}}</span>
    <button class="icon-btn" aria-label="刷新" @click="run('refresh',refresh)"><RefreshCw :class="{spin:busy.has('refresh')}"/></button>
+   <ThemePicker/>
    <span class="divider"></span>
    <el-popover trigger="click" width="196" placement="bottom-end">
     <template #reference><button class="person"><span class="avatar">{{nickname.slice(0,1)}}</span><div>{{nickname}}<small>{{me.managesAll?'超级管理员':me.role==='admin'?'管理员':'普通用户'}}</small></div><ChevronDown/></button></template>

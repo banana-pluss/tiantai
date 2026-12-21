@@ -35,6 +35,7 @@ logs/
 trash/
 config.json
 users.json
+themes.json
 secrets.json
 mysql-password.txt
 *.sql.gz

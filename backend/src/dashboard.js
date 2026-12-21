@@ -77,6 +77,7 @@ export class Dashboard {
       role: user.role,
       maxAccounts: gameAccountLimit(user),
       preview: this.preview,
+      theme: this.accountManager?.themeFor?.(user.id) || "classic",
       accountCount: this.userAccounts(user).length,
       ownedCount: this.accounts.filter((acct) => acct.owner === user.id).length,
       managesAll: managesAllAccounts(user),
@@ -567,6 +568,16 @@ export class Dashboard {
       }
       if (url.pathname === "/api/me") {
         this.json(response, 200, this.meView(user));
+        return;
+      }
+      if (url.pathname === "/api/me/theme") {
+        if (method !== "POST" || this.preview) {
+          this.json(response, this.preview ? 403 : 405, { error: this.preview ? "只读预览" : "method not allowed" });
+          return;
+        }
+        const { theme } = await readJsonBody(request);
+        await this.accountManager.saveTheme(user.id, theme);
+        this.json(response, 200, { ok: true, theme });
         return;
       }
       if (url.pathname === "/api/me/password") {

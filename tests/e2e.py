@@ -135,6 +135,15 @@ ApiClient.prototype.request=async function(method,path,o){
     except OSError:time.sleep(.1)
    get('/',ok=404);get('/app.js',ok=404)
    admin,A,B,C=[login(u['username']) for u in users]
+   get('/api/me/theme','',{'theme':'night'},403 if preview else 401)
+   assert get('/api/me',admin)['theme']=='classic'
+   if preview:
+    get('/api/me/theme',A,{'theme':'night'},403)
+   else:
+    get('/api/me/theme',A,{'theme':'garden','id':users[0]['id']})
+    assert get('/api/me',admin)['theme']=='classic'
+    assert get('/api/me',login(users[1]['username']))['theme']=='garden'
+    get('/api/me/theme',A,{'theme':'classic'})
    get('/api/accounts',ok=401)
    for i,(session,count) in enumerate(zip((admin,A,B,C),(13,1,2,8))):
     expected=[a['id'] for a in accts if not i or a['owner']==users[i]['id']]
@@ -223,6 +232,25 @@ ApiClient.prototype.request=async function(method,path,o){
      pg.wait_for_selector('[data-manage=acc3]')
      assert pg.locator('aside .brand').inner_text().strip()=='天台'
      screenshot('overview')
+     for theme in ('garden','night','workbench','pixel','classic'):
+      pg.click('.theme-trigger')
+      pg.click('[data-choice='+theme+']')
+      pg.wait_for_function("key=>(document.documentElement.dataset.theme||'classic')===key",arg=theme)
+      assert get('/api/me',admin)['theme']==theme
+      pg.wait_for_selector('.theme-choices',state='hidden')
+      if theme=='night':
+       pg.reload()
+       pg.wait_for_selector('html.dark .ring')
+      if theme=='workbench':
+       pg.locator('.state-tabs button').nth(1).click()
+       assert pg.locator('tbody tr .status:not(.ready)').count()==0
+       pg.get_by_text('重置',exact=True).click()
+      screenshot('theme-'+theme)
+      pg.set_viewport_size({'width':390,'height':844})
+      assert pg.evaluate("document.documentElement.scrollWidth<=innerWidth"),theme
+      screenshot('phone-'+theme)
+      pg.set_viewport_size({'width':1400,'height':900})
+     print('PASS theme selection, user isolation, reload, mobile layouts and default reset',flush=True)
      pg.set_viewport_size({'width':390,'height':844})
      screenshot('phone')
      assert pg.evaluate("document.documentElement.scrollWidth<=innerWidth")

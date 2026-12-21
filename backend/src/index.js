@@ -526,7 +526,28 @@ async function main() {
   }
 
   let additions = Promise.resolve();
+  const themeFile = storage?.globalDoc("themes") ?? path.join(baseDir, "themes.json");
+  const choices = new Set(["classic", "garden", "night", "workbench", "pixel"]);
+  let themes = await readJson(themeFile, {});
+  let themeWrites = Promise.resolve();
   const accountManager = {
+    themeFor(id) {
+      return choices.has(themes?.[id]) ? themes[id] : "classic";
+    },
+    saveTheme(id, theme) {
+      if (!choices.has(theme)) throw Error("无效的主题");
+      // Both stores persist a single document. Merge only after the previous write settles.
+      const write = themeWrites.then(async () => {
+        const next = { ...themes, [id]: theme };
+        for (const key of Object.keys(next)) {
+          if (next[key] === "classic" || !users.findById(key)) delete next[key];
+        }
+        await writeJsonAtomic(themeFile, next);
+        themes = next;
+      });
+      themeWrites = write.catch(() => {});
+      return write;
+    },
     activity,
     async deletePanelUser(actorId,body) {
       activity.paused = true;
