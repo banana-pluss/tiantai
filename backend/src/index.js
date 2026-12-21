@@ -131,11 +131,16 @@ async function main() {
     maxBytes: config.logMaxBytes,
   });
   if (logFile) await rootLogger.init();
+  const db = config.users?.mysql;
+  const database = db?.enabled === true
+    ? await (await import("./mysql-store.js")).openUsers(db,baseDir) : null;
   const users = new UserStore(path.resolve(baseDir, config.usersFile || "users.json"), {
+    database,
     logger: rootLogger,
     defaultMaxAccounts: Number(config.maxAccountsPerUser) || 4,
   });
-  await users.init();
+  try { await users.init(); }
+  catch (error) { await users.close(); throw error; }
   const notifyProfiles = new NotifyProfileStore(
     path.resolve(baseDir, config.notificationProfilesFile || "notify-profiles.json"),
     rootLogger,
@@ -680,6 +685,7 @@ async function main() {
     activity.stop();
     for (const acct of accounts) acct.scheduler?.stop();
     await dashboard.close();
+    await users.close();
     for (const acct of accounts) await acct.store.flush().catch(() => {});
     await rootLogger.flush();
     process.exit(0);

@@ -36,6 +36,8 @@ trash/
 config.json
 users.json
 secrets.json
+mysql-password.txt
+*.sql.gz
 state.json
 notify-profiles.json
 egress-options.json

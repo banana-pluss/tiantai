@@ -60,7 +60,8 @@ export function gameAccountLimit(user, fallback = 4) {
 }
 
 export class UserStore {
-  constructor(file, { logger = null, defaultMaxAccounts = 4 } = {}) {
+  constructor(file, { logger = null, defaultMaxAccounts = 4, database = null } = {}) {
+    this.database = database;
     this.file = file;
     this.logger = logger;
     this.defaultMaxAccounts = normalizeMaxAccounts(defaultMaxAccounts, 4);
@@ -70,7 +71,7 @@ export class UserStore {
 
   async init() {
     const { readJson } = await import("./utils.js");
-    const loaded = await readJson(this.file, null);
+    const loaded = this.database ? {users: await this.database.load()} : await readJson(this.file, null);
     if (loaded && Array.isArray(loaded.users)) {
       this.data = {
         version: 1,
@@ -80,13 +81,23 @@ export class UserStore {
   }
 
   #enqueue(fn) {
-    const run = this.chain.then(fn, fn);
+    const run = this.chain.then(async () => {
+      const before = structuredClone(this.data);
+      try { return await fn(); }
+      catch (error) { this.data = before; throw error; }
+    });
     this.chain = run.catch(() => {});
     return run;
   }
 
   #save() {
+    if (this.database) return this.database.save(this.data.users);
     return writeJsonAtomic(this.file, this.data, 0o600);
+  }
+
+  async close() {
+    await this.chain;
+    await this.database?.close();
   }
 
   static publicView(user) {
@@ -198,7 +209,7 @@ export class UserStore {
       try { await this.#save(); }
       catch (err) {
         this.data.users = before;
-        await this.#save();
+        if (!this.database) await this.#save();
         await moved.rollback();
         throw err;
       }
@@ -247,7 +258,8 @@ export class UserStore {
     if (!verifyPassword(String(password ?? ""), user.passwordHash)) return null;
     if (user.enabled === false) return null;
     user.lastLoginAt = Date.now();
-    await this.#save().catch(() => {});
+    if (this.database) await this.#save();
+    else await this.#save().catch(() => {});
     return UserStore.publicView(user);
   }
 }

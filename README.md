@@ -10,6 +10,38 @@
 - 在农场、抢地盘和活动签到页面按账号设置任务。开启后，服务会按配置执行操作，关闭页面不会停止任务。
 - 请仅使用自己有权管理的账号，并遵守所用平台的规则。发布代码或提交问题时请移除账号、凭据、通知地址、日志和备份。
 
+## 面板用户存储
+
+默认使用本地 JSON。也可以使用 MySQL 8 保存面板用户、原有密码哈希、权限、账号配额和网络设置。游戏账号、签到进度、运行状态、通知配置和游戏凭据仍保存在各自的数据目录。请分别备份数据库和文件。两台独立服务器应使用各自的数据库和账号目录。
+
+启用 MySQL 时，在 `backend` 目录执行 `npm ci --omit=dev --ignore-scripts`。从发布目录运行的服务可以将锁定的运行依赖放在发布目录的公共上级，例如安装根目录的 `node_modules`。当前部署脚本只切换应用文件，启用 MySQL 前请准备好驱动，依赖变更时单独更新。未启用 MySQL 时无需安装驱动。
+
+把下面的 `users` 配置合并进本机的 `config.json`。密码文件相对于该配置文件解析，权限设为 600，仅供服务用户读取。请使用单独的 MySQL 用户。已有表运行时只需 SELECT、INSERT、UPDATE、DELETE 权限。不要将密码、用户表或备份放入仓库。
+
+```json
+{
+  "users": {
+    "mysql": {
+      "enabled": false,
+      "host": "127.0.0.1",
+      "port": 3306,
+      "user": "tiantai",
+      "database": "tiantai",
+      "tablePrefix": "panel_",
+      "passwordFile": "mysql-password.txt",
+      "connectionLimit": 3
+    }
+  }
+}
+```
+
+可通过 `socketPath` 指定本机 MySQL Unix 套接字，或用 `serverPublicKeyFile` 指定经核对的本机 MySQL 服务端公钥文件。首次连接时请确认连接方式与数据库账号的主机限制匹配。请勿开放数据库公网端口。
+
+1. 停止原服务写入并做好备份。以下命令在后端目录运行，将示例路径换成实际路径。
+2. 已有兼容的 `panel_users` 表时，直接执行 `node src/mysql-store.js check /path/to/config.json`。检查只读取用户和账号归属，不导入旧 JSON。
+3. 从 JSON 首次迁移时，先创建独立数据库。使用有建表权限的账号执行 `node src/mysql-store.js import-empty /path/to/config.json`。仅空表允许导入，保留用户 ID 和密码哈希。确认检查通过后收回建表权限。
+4. 将 `enabled` 改为 `true` 并重启服务，确认登录、账号数、归属和权限。若数据库不可用，启动会失败。保留的旧 JSON 不会被重新导入。切回 JSON 前需先同步之后发生的用户变更。
+
 ## 从源码构建
 
 在项目根目录使用 Node.js 22.12+ 或 24 和 npm 执行以下命令。已取得编译好的部署包时可以跳过此步骤。
@@ -85,6 +117,6 @@ sudo python3 -I deploy.py init --ip "$PUBLIC_IP"
 
 - `frontend/src` 是 Vue 3 + TypeScript 源码。采用 Element Plus、Lucide 图标和本地 SVG 插画，浏览器通过同源 /api/ 路径请求数据。`frontend/dist` 中的 index.html、style.css 和 app.js 为 Vite 生产构建产物，网关仅发布这三个文件。保留页面中的 /api/login 元信息，兼容原管理工具。
 - 需要修改界面时，在开发机使用 Node.js 22.12+ 或 24，在 frontend 目录执行 `npm ci`，然后 `npm run build`。构建会先执行 vue-tsc 类型检查。将生成的 dist 目录上传到服务器 ~/tiantai/frontend/，回到 ~/tiantai 执行 `sudo python3 -I deploy.py frontend`。开发时可以用 `npm run dev`，默认将 /api/ 代理到本机 127.0.0.1:18082。
-- `backend/src/index.js` 启动 Node.js 服务和任务，`dashboard.js` 负责 HTTP API，`users.js` 和 `sessions.js` 负责面板用户和登录状态，`activity.js` 负责签到。无第三方 npm 依赖，使用 JSON 本地存储。
+- `backend/src/index.js` 启动 Node.js 服务和任务，`dashboard.js` 负责 HTTP API，`users.js` 和 `sessions.js` 负责面板用户和登录状态，`activity.js` 负责签到。`mysql-store.js` 提供可选的面板用户数据库支持。
 - `deploy/routes.caddy` 仅对外提供上述三个静态文件，/api/* 转发到本机后端，其他路径返回 404。需要新增文件时，同步修改 deploy.py 的 STATIC、网关路由和对应检查。独立发布命令只切换前后端，不会覆盖已安装的网关规则。
 - `tests/empty_install.py` 测试空库、模拟账号和重启。`tests/deploy_test.py` 模拟 systemd 和切换故障。`tests/e2e.py` 使用本地临时证书和浏览器测试同源 HTTPS、权限及模拟签到。测试需要 Python 3.10+、Node.js 22+，浏览器测试还需 Caddy、OpenSSL、Python Playwright 和 Chromium。可通过 NODE_BINARY、CADDY_BINARY、OPENSSL_BINARY、CHROME_BINARY 指定本机程序。测试依赖无需安装到生产机。

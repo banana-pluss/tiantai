@@ -9,5 +9,8 @@
   "description": "Tiantai backend for QPet account management",
   "scripts": {
     "start": "node src/index.js --config data/config.json"
+  },
+  "dependencies": {
+    "mysql2": "3.27.0"
   }
 }
