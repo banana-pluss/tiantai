@@ -102,7 +102,7 @@ export class Store {
 
   save() {
     const snapshot = JSON.parse(JSON.stringify(this.state));
-    this.writeQueue = this.writeQueue.then(() => writeJsonAtomic(this.file, snapshot, 0o600));
+    this.writeQueue = this.writeQueue.catch(() => {}).then(() => writeJsonAtomic(this.file, snapshot, 0o600));
     return this.writeQueue;
   }
 

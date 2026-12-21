@@ -115,6 +115,7 @@ export function errorMessage(error) {
 }
 
 export async function readJson(file, fallback = null) {
+  if (file?.readDocument) return file.readDocument(fallback);
   try {
     const text = await fs.readFile(file, "utf8");
     return JSON.parse(text);
@@ -125,6 +126,7 @@ export async function readJson(file, fallback = null) {
 }
 
 export async function writeJsonAtomic(file, value, mode = 0o600) {
+  if (file?.writeDocument) return file.writeDocument(value);
   await fs.mkdir(path.dirname(file), { recursive: true });
   const temporary = `${file}.tmp-${process.pid}-${Date.now()}`;
   const text = `${JSON.stringify(value, null, 2)}\n`;

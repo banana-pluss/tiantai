@@ -67,7 +67,7 @@ function saveGame(){
 function removeGame(id:string){
  const a=accounts.value.find(a=>a.id===id);if(!a)return
  run('remove',async()=>{
- await confirmAction('确定移除「'+a.name+'」'+(a.ownerName?'（所属 '+a.ownerName+'）':'')+'？该账号任务会停止，数据目录将移入服务器回收站。','移除游戏账号')
+ await confirmAction('确定移除「'+a.name+'」'+(a.ownerName?'（所属 '+a.ownerName+'）':'')+'？该账号任务会停止，账号数据将移入回收站。','移除游戏账号')
  await request('accounts/remove'+query(id),{})
  go('overview')
  },'账号已移除')

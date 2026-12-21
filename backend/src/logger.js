@@ -12,6 +12,7 @@ export class Logger {
     this.entries = [];
     this.sequence = 0;
     this.file = options && options.file ? String(options.file) : "";
+    this.storage = options.storage;
     this.maxBytes = Math.max(64 * 1024, Number(options?.maxBytes) || DEFAULT_MAX_BYTES);
     this.queue = Promise.resolve();
     this.fileBytes = 0;
@@ -20,14 +21,13 @@ export class Logger {
   /** 加载历史日志（重启后仍能看到之前的记录），只回填最近 ringSize 条 */
   async init() {
     if (!this.file) return;
-    try {
-      await fsp.mkdir(path.dirname(this.file), { recursive: true });
-    } catch {}
     let text = "";
-    try {
-      text = await fsp.readFile(this.file, "utf8");
-    } catch {
-      return;
+    if (this.storage) text = await this.storage.history();
+    else {
+      try {
+        await fsp.mkdir(path.dirname(this.file), { recursive: true });
+        text = await fsp.readFile(this.file, "utf8");
+      } catch { return; }
     }
     const lines = text.split(/\r?\n/).filter(Boolean);
     const loaded = [];
@@ -73,6 +73,16 @@ export class Logger {
     })}\n`;
     const bytes = Buffer.byteLength(line, "utf8");
     this.queue = this.queue.then(async () => {
+      if (this.storage) {
+        const rotate = this.fileBytes + bytes > this.maxBytes;
+        try {
+          await this.storage.log(line,rotate);
+          this.fileBytes = (rotate ? 0 : this.fileBytes) + bytes;
+        } catch {
+          process.stderr.write("MySQL 日志保存失败，请检查数据库连接和磁盘空间\n");
+        }
+        return;
+      }
       try {
         if (this.fileBytes + bytes > this.maxBytes) {
           const rotated = `${this.file}.1`;

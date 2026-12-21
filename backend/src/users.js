@@ -90,8 +90,8 @@ export class UserStore {
     return run;
   }
 
-  #save() {
-    if (this.database) return this.database.save(this.data.users);
+  #save(beforeCommit) {
+    if (this.database) return this.database.save(this.data.users,beforeCommit);
     return writeJsonAtomic(this.file, this.data, 0o600);
   }
 
@@ -203,10 +203,10 @@ export class UserStore {
       if (!target || target.id === actor.id || target.username === "admin") throw Error("不能删除该用户");
       if (body.confirm !== target.username) throw Error("确认用户名不匹配");
       const before = this.data.users;
-      // Commit ownership first. A process interruption cannot leave a game account without an owner.
+      // Full MySQL storage commits ownership and panel user removal together.
       const moved = await transfer(actor,target,body.count);
       this.data.users = before.filter(u => u.id !== target.id);
-      try { await this.#save(); }
+      try { await this.#save(moved.beforeCommit); }
       catch (err) {
         this.data.users = before;
         if (!this.database) await this.#save();

@@ -43,7 +43,11 @@ export class NotifyProfileStore {
   }
 
   #enqueue(fn) {
-    const run = this.chain.then(fn, fn);
+    const run = this.chain.then(async () => {
+      const previous = structuredClone(this.data);
+      try { return await fn(); }
+      catch (e) { this.data = previous; throw e; }
+    });
     this.chain = run.catch(() => {});
     return run;
   }

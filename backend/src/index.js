@@ -120,14 +120,22 @@ async function main() {
   }
 
   const configPath = path.resolve(args.config);
-  const config = await readJson(configPath, null);
-  if (!config) throw new Error(`找不到配置文件: ${configPath}，先 cp config.example.json config.json`);
-  if (config.previewOnly && process.env.QPET_PREVIEW !== "1") throw Error("请用 preview.mjs 启动只读预览");
+  const boot = await readJson(configPath, null);
+  if (!boot) throw new Error(`找不到配置文件: ${configPath}，先 cp config.example.json config.json`);
   const baseDir = path.dirname(configPath);
-  // 日志默认落盘（logs/qpet.log），重启后仍能回看历史；config.logFile=false 可关闭
+  const mysql = boot.users?.mysql;
+  let storage = null;
+  if (boot.runtimeVersion || mysql?.runtime) {
+    if (boot.runtimeVersion !== 1 || !mysql?.runtime || process.env.QPET_PREVIEW === "1") throw Error("运行库配置不完整");
+    storage = await (await import("./mysql-runtime.js")).openRuntime(mysql,baseDir);
+  }
+  const config = storage ? await storage.config() : boot;
+  if (config.previewOnly && process.env.QPET_PREVIEW !== "1") throw Error("请用 preview.mjs 启动只读预览");
+  // 日志跟随当前存储模式。config.logFile=false 可关闭持久化。
   const logFile = config.logFile === false ? "" : path.resolve(baseDir, config.logFile || "logs/qpet.log");
   const rootLogger = new Logger(config.logLevel || "info", config.logRingSize || 1600, {
     file: logFile,
+    storage,
     maxBytes: config.logMaxBytes,
   });
   if (logFile) await rootLogger.init();
@@ -141,8 +149,9 @@ async function main() {
   });
   try { await users.init(); }
   catch (error) { await users.close(); throw error; }
+  if (storage && config.accounts.some(a=>a.owner && !users.findById(a.owner))) throw Error("游戏账号归属无效");
   const notifyProfiles = new NotifyProfileStore(
-    path.resolve(baseDir, config.notificationProfilesFile || "notify-profiles.json"),
+    storage?.globalDoc("profiles") ?? path.resolve(baseDir, config.notificationProfilesFile || "notify-profiles.json"),
     rootLogger,
   );
   await notifyProfiles.init();
@@ -251,7 +260,7 @@ async function main() {
       acct.hasSecrets = false;
       acct.username = "";
       acct.tokenExpiresAt = "";
-      acct.logger.warn("main", "未找到 secrets.json；该账号页面可用，任务等待 bootstrap");
+      acct.logger.warn("main", "未找到登录凭据，任务等待登录");
       return;
     }
     acct.hasSecrets = true;
@@ -307,7 +316,7 @@ async function main() {
 
   async function createAccount(def) {
     const logger = rootLogger.scoped(def.id, def.name);
-    const docPath = def.legacy ? configPath : path.join(def.dir, "config.json");
+    const docPath = storage ? storage.document(def.id,"config") : def.legacy ? configPath : path.join(def.dir, "config.json");
     const doc = def.legacy ? config : await readJson(docPath, {});
     const runtime = deepMerge({
       apiBase: globalApiBase,
@@ -321,8 +330,8 @@ async function main() {
       notification: isPlainObject(doc?.notification) ? doc.notification : {},
     });
 
-    const secretsPath = def.legacy ? resolve(config.secretsFile, "secrets.json") : path.join(def.dir, "secrets.json");
-    const statePath = def.legacy ? resolve(config.stateFile, "state.json") : path.join(def.dir, "state.json");
+    const secretsPath = storage ? storage.document(def.id,"secrets") : def.legacy ? resolve(config.secretsFile, "secrets.json") : path.join(def.dir, "secrets.json");
+    const statePath = storage ? storage.document(def.id,"state") : def.legacy ? resolve(config.stateFile, "state.json") : path.join(def.dir, "state.json");
     const store = new Store(statePath, logger);
     await store.init();
 
@@ -490,7 +499,7 @@ async function main() {
       if (!count) return;
       const network = networkForOwner(owner);
       const next = config.accounts.map(d => defs.includes(d) ? {...d,owner} : d);
-      await writeJsonAtomic(configPath,{...config,accounts:next},0o640);
+      if (!storage) await writeJsonAtomic(configPath,{...config,accounts:next},0o640);
       config.accounts = next;
       for (const a of owned) {
         a.owner = owner;
@@ -502,7 +511,7 @@ async function main() {
     const previous = config.accounts;
     async function rollback() {
       if (!count) return;
-      await writeJsonAtomic(configPath,{...config,accounts:previous},0o640);
+      if (!storage) await writeJsonAtomic(configPath,{...config,accounts:previous},0o640);
       config.accounts = previous;
       for (const a of owned) {
         a.owner = target.id;
@@ -513,9 +522,10 @@ async function main() {
     }
     try { await change(actor.id); }
     catch (err) { await rollback(); throw err; }
-    return {count,rollback};
+    return {count,rollback,beforeCommit:storage ? conn=>storage.transfer(conn,target.id,actor.id,count) : undefined};
   }
 
+  let additions = Promise.resolve();
   const accountManager = {
     activity,
     async deletePanelUser(actorId,body) {
@@ -528,7 +538,12 @@ async function main() {
       const owned = accounts.filter((acct) => mayManageAccount(user, acct));
       return owned.find((acct) => acct.id === accountId) || null;
     },
-    async add(user, input = {}) {
+    add(user,input) {
+      const job = additions.then(()=>this.addOne(user,input));
+      additions = job.catch(()=>{});
+      return job;
+    },
+    async addOne(user, input = {}) {
       if (!user) throw new Error("请先登录面板");
       const username = String(input.username || "").trim();
       const password = String(input.password || "");
@@ -550,12 +565,16 @@ async function main() {
       const secrets = await loginAndBind(apiBase, username, password, network);
       secrets.createdAt = Date.now();
       const dir = path.join(baseDir, "accounts", id);
-      await fs.mkdir(dir, { recursive: true, mode: 0o750 });
-      await fs.chmod(dir, 0o750).catch(() => {});
-      await writeJsonAtomic(path.join(dir, "secrets.json"), secrets, 0o600);
+      const def = {id,name,enabled:true,owner:user.id};
+      if (storage) await storage.add(def,secrets);
+      else {
+        await fs.mkdir(dir, { recursive: true, mode: 0o750 });
+        await fs.chmod(dir, 0o750).catch(() => {});
+        await writeJsonAtomic(path.join(dir, "secrets.json"), secrets, 0o600);
+      }
       config.accounts = Array.isArray(config.accounts) ? config.accounts : [];
-      config.accounts.push({ id, name, enabled: true, owner: user.id });
-      await writeJsonAtomic(configPath, config, 0o640);
+      config.accounts.push(def);
+      if (!storage) await writeJsonAtomic(configPath, config, 0o640);
       const acct = await createAccount({ id, name, enabled: true, owner: user.id, dir, legacy: false });
       accounts.push(acct);
       startAccount(acct);
@@ -650,12 +669,20 @@ async function main() {
       if (!acct) throw new Error(`账号不存在: ${accountId || ""}`);
       if (activity.busy.has(acct)) throw Error("正在签到，请稍后再试");
       if (acct.legacy) throw new Error("旧单账号布局不支持从面板移除");
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      if (storage) {
+        await acct.store.flush();
+        await storage.remove(acct.id,stamp);
+      }
       acct.scheduler?.stop();
       const index = accounts.indexOf(acct);
       if (index >= 0) accounts.splice(index, 1);
       config.accounts = (Array.isArray(config.accounts) ? config.accounts : []).filter((item) => item.id !== acct.id);
+      if (storage) {
+        rootLogger.info("main", "游戏账号已移入数据库回收站",acct.id);
+        return {id:acct.id,name:acct.name,trashDir:"MySQL"};
+      }
       await writeJsonAtomic(configPath, config, 0o640);
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const trashDir = path.join(baseDir, "trash", `${acct.id}-${stamp}`);
       await fs.mkdir(path.dirname(trashDir), { recursive: true });
       await fs.rename(acct.dir, trashDir);
@@ -666,14 +693,14 @@ async function main() {
 
   const defaultAccountId = (accounts.find((item) => item.enabled) || accounts[0] || { id: "main" }).id;
   const dashboard = new Dashboard({
-    config: {...config.dashboard, previewOnly: config.previewOnly === true},
+    config: {...config.dashboard, previewOnly: config.previewOnly === true,fullMysql:!!storage},
     logger: rootLogger,
     accounts,
     users,
     defaultAccountId,
     accountManager,
     egressTestUrl: config.egressTestUrl || "https://ip.3322.net/",
-    egressOptionsFile: path.resolve(baseDir, config.egressOptionsFile || "egress-options.json"),
+    egressOptionsFile: storage?.globalDoc("egress") ?? path.resolve(baseDir, config.egressOptionsFile || "egress-options.json"),
     latencyTestUrl: `${String(globalApiBase).replace(/\/+$/, "")}/qpet/territory/maps`,
   });
   if (config.dashboard?.enabled !== false) await dashboard.start();
@@ -688,17 +715,18 @@ async function main() {
     await users.close();
     for (const acct of accounts) await acct.store.flush().catch(() => {});
     await rootLogger.flush();
+    await storage?.close();
     process.exit(0);
   };
   process.on("SIGINT", () => { void shutdown("SIGINT"); });
   process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
 
   if (!accounts.some((acct) => acct.scheduler)) {
-    rootLogger.info("main", "服务保持运行以便查看状态；生成 secrets.json 后请重启服务（或直接在面板用账号密码登录）");
+    rootLogger.info("main", "服务保持运行以便查看状态，可在面板登录游戏账号");
   }
 }
 
 main().catch((error) => {
-  process.stderr.write(`${error?.stack || error}\n`);
-  process.exitCode = 1;
+  process.stderr.write(error?.sql ? "数据库操作失败 " + (error.code || "")+"\n" : `${error?.stack || error}\n`);
+  process.exit(1);
 });

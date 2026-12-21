@@ -21,6 +21,7 @@ export function mayManageAccount(user, acct) {
 export class Dashboard {
   constructor({ config = {}, logger, accounts = [], users = null, defaultAccountId = "main", accountManager = null, host = "127.0.0.1", port = 18082, sessions = null, egressTestUrl = "https://ip.3322.net/", egressOptionsFile = "", latencyTestUrl = "https://ip.3322.net/" }) {
     this.preview = config.previewOnly === true;
+    this.fullMysql = config.fullMysql === true;
     this.logger = logger;
     this.accounts = Array.isArray(accounts) ? accounts : [];
     this.users = users;
@@ -31,7 +32,7 @@ export class Dashboard {
     this.port = Number(config.port || port);
     this.cookieSecure = config.cookieSecure === true;
     this.egressTestUrl = String(egressTestUrl || "https://ip.3322.net/");
-    this.egressOptionsFile = String(egressOptionsFile || "");
+    this.egressOptionsFile = egressOptionsFile || "";
     this.latencyTestUrl = String(latencyTestUrl || "https://ip.3322.net/");
     this.latencyCache = { at: 0, map: new Map() };
     this.latencyPromise = null;
@@ -93,7 +94,7 @@ export class Dashboard {
     return { ...network, summary };
   }
 
-  /** 节点选项来自 egress-options.json（由管理员/运维维护，不含代理凭据） */
+  /** 节点选项由管理员维护，使用本地文件或数据库。 */
   async readEgressOptions() {
     if (!this.egressOptionsFile) return [];
     try {
@@ -515,7 +516,7 @@ export class Dashboard {
       return;
     }
     if (url.pathname === "/api/health") {
-      this.json(response, 200, { status: "ok", apiVersion: 2, pid: process.pid, uptimeSec: Math.round(process.uptime()) });
+      this.json(response, 200, { status: "ok", apiVersion: 2, pid: process.pid, fullMysql:this.fullMysql, uptimeSec: Math.round(process.uptime()) });
       return;
     }
     if (url.pathname === "/api/login") {

@@ -28,14 +28,12 @@ function validate(users) {
 function failure(e) {
   return Error("MySQL 面板用户操作失败 (" + (e.code || "检查配置与权限") + ")");
 }
-export async function openUsers(config, baseDir) {
-  const name=(config.tablePrefix || "panel_")+"users";
-  if (!/^[A-Za-z0-9_]{1,64}$/.test(name)) throw Error("用户表前缀不合法");
+export async function openPool(config, baseDir) {
   if (!config.database || !config.user || !config.passwordFile) throw Error("请配置 MySQL 库、用户和密码文件");
   const password=(await readFile(path.resolve(baseDir,config.passwordFile),"utf8")).trim();
   if (!password) throw Error("MySQL 密码文件为空");
   const mysql=await import("mysql2/promise");
-  const pool=mysql.createPool({
+  return mysql.createPool({
     socketPath:config.socketPath || undefined,
     serverPublicKey:config.serverPublicKeyFile
       ? await readFile(path.resolve(baseDir,config.serverPublicKeyFile),"utf8") : undefined,
@@ -43,6 +41,11 @@ export async function openUsers(config, baseDir) {
     user:config.user, password, charset:"utf8mb4", connectTimeout:8000,
     connectionLimit:Math.min(10,Math.max(1,Number(config.connectionLimit)||3)), multipleStatements:false,
   });
+}
+export async function openUsers(config, baseDir) {
+  const name=(config.tablePrefix || "panel_")+"users";
+  if (!/^[A-Za-z0-9_]{1,64}$/.test(name)) throw Error("用户表前缀不合法");
+  const pool=await openPool(config,baseDir);
   const table="`"+name+"`";
   const select="SELECT "+fields.join(",")+" FROM "+table+" ORDER BY created_at,id";
   const insert="INSERT INTO "+table+" ("+fields.join(",")+") VALUES ("+fields.map(()=>"?").join(",")+")";
@@ -68,7 +71,7 @@ export async function openUsers(config, baseDir) {
       saved=new Map(users.map(u=>[u.id,encode(u)]));
       return users;
     },
-    async save(users) {
+    async save(users, beforeCommit) {
       validate(users);
       const next=new Map(users.map(u=>[u.id,encode(u)]));
       const changes=[];
@@ -78,6 +81,7 @@ export async function openUsers(config, baseDir) {
       }
       if (!changes.length) return;
       await transaction(async db=>{
+        if (beforeCommit) await beforeCommit(db);
         for (const {id,before,after} of changes) {
           if (!before) { await db.execute(insert,after); continue; }
           const [rows]=await db.execute("SELECT "+fields.join(",")+" FROM "+table+" WHERE id=? FOR UPDATE",[id]);
@@ -115,6 +119,12 @@ async function cli(action, file) {
   if (!file || !["check","import-empty"].includes(action)) throw Error("用法 mysql-store.js check|import-empty config.json");
   const dir=path.dirname(path.resolve(file));
   const cfg=JSON.parse(await readFile(file,"utf8"));
+  if (cfg.runtimeVersion || cfg.users?.mysql?.runtime) {
+    if (action!=="check") throw Error("已启用游戏运行库，禁止重复导入面板用户");
+    const result=await (await import("./mysql-migrate.js")).migrate("check",dir);
+    console.log("MySQL 面板用户",result.users,"游戏账号",result.accounts,"归属检查通过");
+    return;
+  }
   const db=await openUsers(cfg.users?.mysql || {},dir);
   try {
     if (action==="import-empty") {

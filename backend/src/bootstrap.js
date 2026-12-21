@@ -37,10 +37,17 @@ function resolveSecretsTarget(config, configPath, args) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const logger = new Logger("info");
-  const config = await readJson(args.config, null);
-  if (!config) throw new Error(`找不到配置文件: ${args.config}`);
+  const boot = await readJson(args.config, null);
+  if (!boot) throw new Error(`找不到配置文件: ${args.config}`);
+  const mysql=boot.users?.mysql;
+  const base=path.dirname(path.resolve(args.config));
+  const storage=boot.runtimeVersion || mysql?.runtime
+    ? await (await import("./mysql-runtime.js")).openRuntime(mysql,base) : null;
+  try {
+  if(storage && (args.secrets || boot.runtimeVersion!==1)) throw Error("运行库模式请使用 --account 指定账号");
+  const config=storage?await storage.config():boot;
   const target = resolveSecretsTarget(config, args.config, args);
-  const secretsFile = target.secretsFile;
+  const secretsFile = storage?storage.document(target.account,"secrets"):target.secretsFile;
   const tokenFile = args.tokenFile;
   if (!tokenFile) {
     throw new Error("请通过 --token-file 或环境变量 QPET_TOKEN_FILE 提供只读的 token 文件（600 权限）");
@@ -62,12 +69,15 @@ async function main() {
   if (token.length < 20) throw new Error("token 长度异常，请确认文件内容是 localStorage.user_token");
 
   const apiBase = String(config.apiBase || "https://api.duanwuqiufenmao.top/api").replace(/\/+$/, "");
-  // 网络出口：命令行优先；否则按该游戏账号的属主面板用户（users.json 里的 network），无属主用根 config.network
+  // 命令行优先，其次读取当前存储中账号属主的网络设置。
   let network = { proxy: args.proxy, bindIp: args.bindIp };
   if (!network.proxy && !network.bindIp) {
     const baseDir = path.dirname(path.resolve(args.config));
     const usersFile = path.resolve(baseDir, config.usersFile || "users.json");
-    const usersData = await readJson(usersFile, null);
+    const db=mysql?.enabled===true?await (await import("./mysql-store.js")).openUsers(mysql,base):null;
+    let usersData;
+    try { usersData = db ? {users:await db.load()} : await readJson(usersFile, null); }
+    finally { await db?.close(); }
     const accountDef = (config.accounts || []).find((item) => String(item.id) === target.account);
     const owner = accountDef?.owner ? (usersData?.users || []).find((item) => item.id === accountDef.owner) : null;
     const configured = owner?.network || config.network || {};
@@ -115,8 +125,9 @@ async function main() {
     createdAt: Date.now(),
   }, 0o600);
 
-  logger.info("bootstrap", `账号 ${target.account || "main"}：密钥对已生成并注册，secrets 已写入 600 权限文件 ${secretsFile}`);
+  logger.info("bootstrap", "密钥已注册，登录凭据已保存");
   logger.info("bootstrap", "注意：新密钥会替换旧浏览器会话的签名密钥，切换期间不要并行运行旧版程序");
+  } finally { await storage?.close(); }
 }
 
 if (isEntry(import.meta.url)) {
