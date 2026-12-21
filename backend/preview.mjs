@@ -14,7 +14,7 @@ Dashboard.prototype.handle = async function(req, res) {
   const url = new URL(req.url || "/", "http://localhost");
   if (!url.pathname.startsWith("/api/")) return this.json(res,404,{error:"API only"});
   const safe = ["GET", "HEAD"].includes(req.method) ?
-    ["/api/health", "/api/me", "/api/accounts", "/api/status", "/api/signin", "/api/logs",
+    ["/api/health", "/api/me", "/api/accounts", "/api/status", "/api/signin", "/api/gang-boss", "/api/logs",
      "/api/logs/dates", "/api/egress-options", "/api/admin/users", "/api/notify-profiles"].includes(url.pathname) :
     req.method === "POST" && ["/api/login", "/api/logout"].includes(url.pathname);
   if (!safe) return this.json(res, 403, {error:"只读预览，未启动游戏任务"});

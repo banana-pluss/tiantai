@@ -18,6 +18,7 @@ import { UserStore, gameAccountLimit } from "./users.js";
 import { normalizeNetwork } from "./net-client.js";
 
 import { activityService } from "./activity.js";
+import { gangBossService } from "./gang-boss.js";
 
 function parseArgs(argv) {
   const args = { config: "config.json", command: "start" };
@@ -490,10 +491,11 @@ async function main() {
   }
 
   const activity = activityService(accounts,users);
+  const gangBoss = gangBossService(accounts,users,pacer);
   async function transferAccounts(actor,target,count) {
     const owned = accounts.filter(a => a.owner === target.id);
     const defs = (config.accounts || []).filter(d => d.owner === target.id);
-    if (owned.length !== count || defs.length !== count || owned.some(a => a.legacy || activity.busy.has(a)))
+    if (owned.length !== count || defs.length !== count || owned.some(a => a.legacy || activity.busy.has(a) || gangBoss.busy.has(a)))
       throw Error("账号数量已变化或正在签到，请刷新后重新确认");
     const change = async (owner) => {
       if (!count) return;
@@ -549,10 +551,12 @@ async function main() {
       return write;
     },
     activity,
+    gangBoss,
     async deletePanelUser(actorId,body) {
       activity.paused = true;
+      gangBoss.paused = true;
       try { return await users.deletePanelUser(actorId,body,transferAccounts); }
-      finally { activity.paused = false; }
+      finally { activity.paused = false; gangBoss.paused = false; }
     },
     ownedBy(user, accountId) {
       if (!user || !accountId) return null;
@@ -605,7 +609,7 @@ async function main() {
     async relogin(user, accountId, input = {}) {
       const acct = this.ownedBy(user, accountId);
       if (!acct) throw new Error(`账号不存在: ${accountId || ""}`);
-      if (activity.busy.has(acct)) throw Error("正在签到，请稍后再试");
+      if (activity.busy.has(acct) || gangBoss.busy.has(acct)) throw Error("正在执行签到或帮派 Boss，请稍后再试");
       const existing = (await readJson(acct.secretsPath, null)) || {};
       const username = String(input.username || "").trim() || existing.username || acct.username || "";
       const password = String(input.password || "") || existing.password || "";
@@ -688,7 +692,7 @@ async function main() {
     async remove(user, accountId) {
       const acct = this.ownedBy(user, accountId);
       if (!acct) throw new Error(`账号不存在: ${accountId || ""}`);
-      if (activity.busy.has(acct)) throw Error("正在签到，请稍后再试");
+      if (activity.busy.has(acct) || gangBoss.busy.has(acct)) throw Error("正在执行签到或帮派 Boss，请稍后再试");
       if (acct.legacy) throw new Error("旧单账号布局不支持从面板移除");
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       if (storage) {
@@ -731,6 +735,7 @@ async function main() {
   const shutdown = async (signal) => {
     rootLogger.info("main", `收到 ${signal}，正在停止…`);
     activity.stop();
+    await gangBoss.stop();
     for (const acct of accounts) acct.scheduler?.stop();
     await dashboard.close();
     await users.close();

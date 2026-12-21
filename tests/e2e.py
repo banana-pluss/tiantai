@@ -135,6 +135,12 @@ ApiClient.prototype.request=async function(method,path,o){
     except OSError:time.sleep(.1)
    get('/',ok=404);get('/app.js',ok=404)
    admin,A,B,C=[login(u['username']) for u in users]
+   assert len(get('/api/gang-boss',admin)['rows'])==13
+   assert len(get('/api/gang-boss',A)['rows'])==1
+   assert all(not r['enabled'] and not r['useBooks'] for r in get('/api/gang-boss',admin)['rows'])
+   get('/api/gang-boss?account=acc14',A,dict(action='configure',enabled=False,useBooks=True),403 if preview else 404)
+   if not preview:
+    get('/api/gang-boss',admin,dict(action='configure',enabled=False,useBooks=True),404)
    get('/api/me/theme','',{'theme':'night'},403 if preview else 401)
    assert get('/api/me',admin)['theme']=='classic'
    if preview:
@@ -251,6 +257,22 @@ ApiClient.prototype.request=async function(method,path,o){
       screenshot('phone-'+theme)
       pg.set_viewport_size({'width':1400,'height':900})
      print('PASS theme selection, user isolation, reload, mobile layouts and default reset',flush=True)
+     pg.click('[data-tab=boss]')
+     pg.wait_for_selector('#bossRows tr')
+     assert pg.locator('#bossRows tr').count()==13
+     assert not pg.locator('#bossRows .el-switch.is-checked').count()
+     assert not pg.locator('#bossRows .el-checkbox.is-checked').count()
+     pg.locator('#bossRows .el-checkbox').first.click()
+     pg.locator('.el-message-box:visible .el-button--primary').click()
+     pg.wait_for_selector('#bossRows .el-checkbox.is-checked')
+     assert get('/api/gang-boss',admin)['rows'][0]['useBooks']
+     pg.reload()
+     pg.wait_for_selector('#bossRows .el-checkbox.is-checked')
+     pg.locator('#bossRows .el-checkbox').first.click()
+     pg.wait_for_selector('#bossRows .el-checkbox.is-checked',state='hidden')
+     screenshot('gang-boss')
+     pg.click('[data-tab=overview]')
+     pg.wait_for_selector('[data-manage=acc3]')
      pg.set_viewport_size({'width':390,'height':844})
      screenshot('phone')
      assert pg.evaluate("document.documentElement.scrollWidth<=innerWidth")

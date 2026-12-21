@@ -115,11 +115,13 @@ try {
   assert.equal((await request("/api/me")).theme,"classic");
   await assert.rejects(request("/api/me/theme",{theme:"invalid"}),/无效的主题/);
   await request("/api/me/theme",{theme:"night",id:"b"});
+  await request("/api/gang-boss?account=acc0",{action:"configure",enabled:false,useBooks:true});
   await request("/api/farm/control?account=acc0",{enabled:false});
   await request("/api/admin/users/delete",{id:"b",count:1,confirm:"test"});
   await stop();
   await start();
   assert.equal((await request("/api/me")).theme,"night");
+  assert.equal((await request("/api/gang-boss")).rows.find(a=>a.id==="acc0").useBooks,true);
   await stop();
   assert.deepEqual(await readdir(active),["config.json"]);
   store=await openRuntime({...mysql,runtime},active);
@@ -137,6 +139,7 @@ try {
   await store.close();store=null;
   await migrate("export",active,out);
   assert.deepEqual(await json(path.join(out,"themes.json")),{a:"night"});
+  assert.equal((await json(path.join(out,"accounts/acc0/state.json"))).gangBoss.useBooks,true);
   assert.equal((await json(path.join(out,"users.json"))).users.length,1);
   assert.equal((await json(path.join(out,"accounts/acc6/secrets.json"))).token,"new");
   assert.equal((await json(path.join(out,"trash/acc6-removed/secrets.json"))).token,"old");

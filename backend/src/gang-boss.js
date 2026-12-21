@@ -1,0 +1,161 @@
+import { chinaDateKey, isRateLimitError, isSecurityVerificationError } from "./utils.js";
+import { prepareBossEngine } from "./boss-engine.js";
+
+const root = "/qpet/social/gang/boss";
+const minute = 60000, hour = 60*minute;
+export function bossWindow(now=Date.now()) {
+  const date=chinaDateKey(now), start=Date.parse(date+"T08:00:00+08:00"), end=Date.parse(date+"T22:00:00+08:00");
+  return {open:now>=start&&now<end, start,end,next:now<start?start:start+24*hour};
+}
+export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepareBossEngine,timer=true}={}) {
+  const busy=new Set(),retry=new WeakMap();
+  let running=false, stopped=false;
+  const saved=a=>{
+    const s=a.store.get("gangBoss");
+    return s?.identity===a.username?s:{identity:a.username,enabled:false,useBooks:false};
+  };
+  async function save(a,delta) {
+    a.store.update(state=>{state.gangBoss={...saved(a),...delta};});
+    await a.store.flush();
+  }
+  function ready(a) {
+    const owner=a.owner&&users.findById(a.owner);
+    return !stopped&&accounts.includes(a)&&a.mode==="ready"&&a.enabled!==false&&a.api&&a.username&&
+      (!a.owner||(owner&&owner.enabled!==false));
+  }
+  function view(a) {
+    const s=saved(a),window=bossWindow(now()),today=chinaDateKey(now());
+    return {
+      id:a.id,name:a.name,enabled:!!s.enabled,useBooks:!!s.useBooks,ready:!!ready(a),busy:busy.has(a),
+      resting:!window.open,needsReview:!!s.pending, message:s.message||"尚未查询",
+      last:s.last||0,next:s.enabled?(!window.open?window.next:Math.max(s.next||0,window.start)):0,
+      contribution:s.date===today?s.contribution??null:null,limit:s.date===today?s.limit??null:null,
+      books:s.date===today?s.books??null:null,
+      bosses:s.date===today?s.bosses||[]:[],date:s.date||""
+    };
+  }
+  async function status(a) {
+    const r=await pacer.paced(pacer.readGapMs,()=>a.api.get(root+"/status",{}, {label:"帮派 Boss 查询"}));
+    const d=r?.data;
+    if (r?.success!==true||!d||!Array.isArray(d.bossList)) throw Error("帮派 Boss 状态格式异常");
+    if ([d.todayTotalContrib,d.dailyContribLimit,d.challengeBookCount].some(n=>typeof n!=="number"||!Number.isFinite(n)||n<0)||
+      d.bossList.some(b=>!b||b.id===undefined||(b.unlocked&&b.canChallenge&&![true,false,0,1].includes(b.isFirstToday))||
+        ![true,false,0,1].includes(b.unlocked)||![true,false,0,1].includes(b.canChallenge)))
+      throw Error("帮派 Boss 列表格式异常");
+    return d;
+  }
+  function first(b) { return b.isFirstToday===true||b.isFirstToday===1; }
+  function choose(d,s) {
+    if (Number(d.todayTotalContrib)>=Number(d.dailyContribLimit)) return null;
+    const free=d.bossList.find(b=>b.unlocked&&b.canChallenge&&first(b));
+    if (free) return free;
+    return s.useBooks&&Number(d.challengeBookCount)>0?
+      d.bossList.filter(b=>b.unlocked&&b.canChallenge&&!first(b)).at(-1):null;
+  }
+  function snapshot(d) {
+    const number=x=>Number.isFinite(Number(x))?Number(x):null;
+    return {date:chinaDateKey(now()),contribution:number(d.todayTotalContrib),limit:number(d.dailyContribLimit),
+      books:number(d.challengeBookCount),bosses:d.bossList.map(b=>({
+        id:String(b.id),name:String(b.name||b.id),unlocked:!!b.unlocked,
+        canChallenge:!!b.canChallenge,free:first(b)
+      }))};
+  }
+  function summary(d,s) {
+    if (Number(d.todayTotalContrib)>=Number(d.dailyContribLimit)) return "今日帮派贡献已达上限";
+    if (!d.bossList.length) return "没有帮派 Boss，请先确认已加入帮派";
+    if (!s.useBooks) return "暂无免费挑战，等待 Boss 状态更新";
+    if (!(Number(d.challengeBookCount)>0)) return "挑战书不足，等待 Boss 状态更新";
+    return "当前没有可挑战的 Boss";
+  }
+  async function operate(a,action,body={}) {
+    if (busy.has(a)) throw Error("正在处理帮派 Boss，请稍后再试");
+    busy.add(a);
+    try {
+      if (action==="configure") {
+        if(typeof body.enabled!=="boolean"||typeof body.useBooks!=="boolean") throw Error("请提交完整的自动挑战设置");
+        if(body.enabled&&!ready(a)) throw Error("请先启用账号并登录游戏");
+        await save(a,{enabled:body.enabled,useBooks:body.useBooks,next:0});
+        return;
+      }
+      if (action==="resolve") {
+        if (body.confirm!==true) throw Error("请先在官网核对挑战和道具消耗");
+        await save(a,{pending:null,next:0,message:"已确认结果，将重新查询官网状态"});
+        return;
+      }
+      if (!ready(a)) throw Error("请先启用账号并登录游戏");
+      const identity=a.username;
+      const valid=()=>ready(a)&&identity===a.username;
+      if(action!=="refresh"&&!bossWindow(now()).open) throw Error("北京时间 22:00 至次日 08:00 停止挑战");
+      const d=await status(a);
+      if(!valid())return;
+      await save(a,{...snapshot(d),last:now()});
+      if(action==="refresh") {
+        await save(a,{message:saved(a).pending?"有待核对挑战，请先在官网核对结果":choose(d,saved(a))?"有可挑战的 Boss":summary(d,saved(a))});
+        return;
+      }
+      const s=saved(a);
+      if(s.pending)throw Error("上次挑战结果待核对，请先在官网核对后解除暂停");
+      const target=choose(d,s);
+      const window=bossWindow(now());
+      if(!target) {
+        await save(a,{message:summary(d,s),next:now()+2*minute});
+        return;
+      }
+      // Reserve the last minute for an in-flight calculation and settlement.
+      if(!window.open||now()>=window.end-minute) {
+        await save(a,{message:"接近停打时间，下一轮从明早 08:00 开始",next:window.next});
+        return;
+      }
+      const simulate=await engine();
+      const allowed=()=>valid()&&bossWindow(now()).open&&(action!=="auto"||saved(a).enabled);
+      if(!allowed()||now()>=bossWindow(now()).end-minute)return;
+      if(!pacer.canWrite(2)){await save(a,{next:now()+minute});return;}
+      pacer.takeWrite();
+      pacer.takeWrite();
+      // No automatic re-submission after a lost response. This may spend challenge books.
+      await save(a,{pending:{boss:String(target.id),date:chinaDateKey(now())},message:"正在挑战 "+target.name,last:now()});
+      if(!allowed()) {await save(a,{pending:null});return;}
+      const r=await a.api.post(root+"/prepare",{bossId:target.id},{label:"准备帮派 Boss 挑战",retries:0});
+      if(r?.success!==true||typeof r.data?.battleToken!=="string"||!r.data.battleToken)
+        throw Error("准备挑战结果未确认");
+      const atkWon=await simulate(r.data);
+      // Check again after both the network wait and the worker calculation.
+      if(!allowed())throw Error("已到停打时间，挑战待核对");
+      const result=await a.api.post(root+"/settle",{battleToken:r.data.battleToken,atkWon},
+        {label:"帮派 Boss 结算",retries:0});
+      if(result?.success!==true||typeof result.data?.won!=="boolean")throw Error("结算结果未确认");
+      const contribution=Number(result.data.rewards?.contribution);
+      const text=(result.data.bossName||target.name)+(result.data.won?" · 挑战胜利":" · 挑战结束")+
+        (Number.isFinite(contribution)?"，贡献 +"+contribution:"");
+      await save(a,{pending:null,last:now(),message:text,next:now()+5000,failures:0});
+      a.logger.info("gangBoss",text);
+    } catch(error) {
+      const s=saved(a),failures=(s.failures||0)+1;
+      const auth=error.status===401||error.status===403||isSecurityVerificationError(error);
+      const limited=isRateLimitError(error);
+      if(limited)pacer.noteRateLimit();
+      const message=s.pending?"挑战结果待核对，自动挑战已暂停，请先在官网核对":
+        auth?"请先在官网完成验证或重新登录":
+        limited?"请求限流，稍后重试":String(error.message||"帮派 Boss 操作失败").slice(0,160);
+      await save(a,{message,last:now(),failures,next:now()+Math.max(Number(error.retryAfterMs)||0,auth||failures>=4?2*hour:15*minute)});
+      a.logger.warn("gangBoss",message);
+      throw Error(message);
+    } finally {busy.delete(a);}
+  }
+  const service={view,operate,busy,paused:false,tick:async()=>{
+    if(running||service.paused||stopped||!bossWindow(now()).open)return;
+    const a=accounts.find(a=>{const s=saved(a);return s.enabled&&!s.pending&&ready(a)&&!busy.has(a)&&
+      now()>=Math.max(s.next||0,retry.get(a)||0);});
+    if(!a)return;
+    running=true;
+    try {await operate(a,"auto");}
+    catch {retry.set(a,now()+15*minute);}
+    finally {running=false;}
+  },stop:async()=>{
+    stopped=true;clearInterval(handle);
+    while(busy.size)await new Promise(resolve=>setTimeout(resolve,50));
+  }};
+  const handle=timer?setInterval(()=>{void service.tick();},5000):null;
+  handle?.unref();
+  return service;
+}

@@ -33,9 +33,9 @@ export class Pacer {
     this.writeStamps = this.writeStamps.filter((stamp) => stamp > threshold);
   }
 
-  canWrite() {
+  canWrite(count = 1) {
     this.#trim();
-    return Date.now() >= this.cooldownUntil && this.writeStamps.length < this.maxWritesPerMinute;
+    return Date.now() >= this.cooldownUntil && this.writeStamps.length + count <= this.maxWritesPerMinute;
   }
 
   takeWrite() {

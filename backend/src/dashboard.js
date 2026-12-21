@@ -626,6 +626,25 @@ export class Dashboard {
         await this.handleAdmin(request, response, url, user, token);
         return;
       }
+      if (url.pathname === "/api/gang-boss") {
+        const service = this.accountManager.gangBoss;
+        if (method === "GET") {
+          this.json(response,200,{rows:this.userAccounts(user).map(service.view)});
+          return;
+        }
+        if (method !== "POST") {
+          this.json(response,405,{error:"method not allowed"});
+          return;
+        }
+        const body = await readJsonBody(request);
+        const id = url.searchParams.get("account");
+        const a = id && this.findAccountFor(user,id);
+        if (!a) {this.json(response,404,{error:"账号不存在"});return;}
+        if (!["configure","refresh","run","resolve"].includes(body.action)) throw Error("无效的帮派 Boss 操作");
+        await service.operate(a,body.action,body);
+        this.json(response,200,{ok:true,row:service.view(a)});
+        return;
+      }
       if (url.pathname === "/api/signin") {
         const service = this.accountManager.activity;
         if (method === "GET") {

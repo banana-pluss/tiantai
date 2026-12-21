@@ -1,4 +1,11 @@
 .overview-top,.overview-body{display:contents}
+.boss-rules{display:flex;flex-wrap:wrap;gap:10px 24px;margin:18px 0 12px;color:var(--soft);font-size:13px}
+.boss-rules span{display:flex;align-items:center;gap:7px}
+.boss-rules svg{width:16px;height:16px;color:var(--brand)}
+.boss-result{min-width:210px;max-width:310px;white-space:normal}
+.boss-result small{max-width:270px}
+.boss-result .link{margin-top:5px}
+.boss-preview{padding:7px 3px;border-bottom:1px solid var(--line)}
 .theme-trigger,.theme-choices button{display:flex;align-items:center;gap:6px;border-radius:9px}
 .theme-trigger{color:var(--soft);padding:7px;white-space:nowrap}
 .theme-trigger:hover,.theme-choices button:hover,.theme-choices button[aria-pressed=true]{background:var(--light);color:var(--brand)}
@@ -122,13 +129,13 @@
 @media(max-width:960px){[data-theme=night] .trend{display:none}}
 
 /* Top navigation for wide screens. Keep the original drawer on phones. */
-@media(min-width:1200px){
+@media(min-width:1360px){
  :is([data-theme=workbench],[data-theme=pixel]) .workspace{margin-left:0}
  :is([data-theme=workbench],[data-theme=pixel]) aside{
   width:calc(100% - 376px);height:70px;flex-direction:row;align-items:center;white-space:nowrap;
   padding:0 0 0 2vw;border:0;border-bottom:1px solid var(--line);gap:2vw;overflow:visible
  }
- :is([data-theme=workbench],[data-theme=pixel]) nav{display:flex;align-items:center;padding:0;height:100%;gap:clamp(8px,1.2vw,24px)}
+ :is([data-theme=workbench],[data-theme=pixel]) nav{display:flex;align-items:center;padding:0;height:100%;gap:clamp(6px,.8vw,18px)}
  :is([data-theme=workbench],[data-theme=pixel]) nav button{width:auto;margin:0;padding:0 3px;gap:5px;font-size:14px}
  :is([data-theme=workbench],[data-theme=pixel]) :is(nav small,.server,header strong,header .desktop.icon-btn){display:none}
  :is([data-theme=workbench],[data-theme=pixel]) header{padding-right:2vw;gap:10px}
@@ -139,7 +146,7 @@
  [data-theme=pixel] nav button{padding:0 7px;height:38px}
  [data-theme=pixel] nav button.active{background:#ffdc76;box-shadow:0 0 0 2px var(--ink),0 4px var(--ink);border-radius:6px}
 }
-@media(min-width:1200px) and (max-width:1410px){[data-theme=pixel] nav button svg{display:none}}
+@media(min-width:1360px) and (max-width:1540px){[data-theme=pixel] nav button svg{display:none}}
 [data-theme=workbench] .panel{border-radius:10px}
 [data-theme=workbench] .tiles{border:1px solid var(--line);background:white;border-radius:10px;gap:0;padding-block:19px}
 [data-theme=workbench] .metric{flex-direction:row-reverse;justify-content:space-between;padding-block:0;border:0;border-radius:0;box-shadow:none}

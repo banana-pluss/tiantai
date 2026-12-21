@@ -6,7 +6,7 @@ import {ElMessage} from 'element-plus'
 import {me,preview,selected,accounts,detail,stats,current,page,online,init,request,reset,refresh,go,run,busy,ask,confirmAction,message,query,fmt,mode,type Page} from './core'
 import Scenery from './Scenery.vue'
 import {theme} from './core'
-import {Layers,MountainSnow} from 'lucide-vue-next'
+import {Layers,MountainSnow,Swords} from 'lucide-vue-next'
 import ThemePicker from './ThemePicker.vue'
 import Mascot from './Mascot.vue'
 import Overview from './Overview.vue'
@@ -15,12 +15,14 @@ import Notifications from './Notifications.vue'
 import Logs from './Logs.vue'
 import Access from './Access.vue'
 import Signin from './Signin.vue'
+import GangBoss from './GangBoss.vue'
 
 const menu=[
  {id:'overview',title:'账号总览',icon:LayoutDashboard,group:'工作台'},
  {id:'farm',title:'农场',icon:Sprout,group:'游戏功能'},
  {id:'territory',title:'抢地盘',icon:Flag},
  {id:'signin',title:'活动签到',icon:CalendarCheck},
+ {id:'boss',title:'帮派 Boss',icon:Swords},
  {id:'notify',title:'钉钉通知',icon:Bell,group:'管理中心'},
  {id:'network',title:'网络出口',icon:Globe2},
  {id:'logs',title:'任务与日志',icon:ScrollText},
@@ -155,6 +157,7 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
      <Overview v-if="page==='overview'" @open="openGame" @remove="removeGame"/>
      <Access v-else-if="page==='users'||page==='network'" :key="page+selected"/>
      <Signin v-else-if="page==='signin'" :key="selected"/>
+     <GangBoss v-else-if="page==='boss'" :key="selected"/>
      <Logs v-else-if="page==='logs'" :key="selected"/>
      <Notifications v-else-if="page==='notify'&&detail" :key="selected" :data="detail"/>
      <Controls v-else-if="detail" :key="selected" :data="detail"/>

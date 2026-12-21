@@ -5,7 +5,7 @@ import {detail,selected,request,fmt,query,message,me} from './core'
 type Row={id:number;level:string;scope:string;time:string;accountName:string;account:string;message:string}
 const key='log-date-'+me.value?.id
 const date=ref(sessionStorage.getItem(key)||''),dates=ref<{date:string;count:number}[]>([]),level=ref(''),paused=ref(false),error=ref(''),scope=ref('')
-const labels:Record<string,string>={farm:'农场',territory:'抢地盘',signin:'签到',api:'接口',scheduler:'调度',main:'服务',other:'其他'}
+const labels:Record<string,string>={farm:'农场',territory:'抢地盘',signin:'签到',gangBoss:'帮派 Boss',api:'接口',scheduler:'调度',main:'服务',other:'其他'}
 const category=(r:Row)=>Object.hasOwn(labels,r.scope)?r.scope:'other'
 const rows=ref<Row[]>([])
 const shown=computed(()=>rows.value.filter(r=>!scope.value||scope.value===category(r)).slice().reverse())
