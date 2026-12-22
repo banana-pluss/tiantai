@@ -36,8 +36,13 @@ export function parseEntry(payload) {
 
 // Old raid accounts have a lobby token only. Upgrade that session once, keeping
 // credentials in the existing private account store, never in the public view.
-export async function readEntry({apiBase, member, network, now, persist, inUse}) {
-  const url = new URL(apiBase.replace(/\/+$/, "") + "/qpet/raid/bean-status");
+export async function readEntry(options) {
+  return parseEntry(await readGameStatus(options,"raid"));
+}
+
+export async function readGameStatus({apiBase, member, network, now, persist, inUse}, game) {
+  const path = game === "furnace" ? "/qpet/furnace/shop" : "/qpet/raid/bean-status";
+  const url = new URL(apiBase.replace(/\/+$/, "") + path);
   let auth = member;
   async function renew() {
     if (inUse()) throw Error("参战中，暂不重新登录");
@@ -82,7 +87,7 @@ export async function readEntry({apiBase, member, network, now, persist, inUse})
     let payload;
     try { payload = JSON.parse(text); } catch { throw Error("官网返回内容无法解析"); }
     if (payload?.success === false) throw Error("官网未确认攻坚资格，请检查登录状态");
-    return parseEntry(payload);
+    return payload;
   }
   return query();
 }

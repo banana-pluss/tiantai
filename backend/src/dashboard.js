@@ -645,8 +645,8 @@ export class Dashboard {
         this.json(response,200,{ok:true,row:service.view(a)});
         return;
       }
-      if (url.pathname === "/api/luke-raid") {
-        const service = this.accountManager.lukeRaid;
+      if (url.pathname === "/api/luke-raid" || url.pathname === "/api/furnace") {
+        const service = url.pathname === "/api/furnace" ? this.accountManager.furnace : this.accountManager.lukeRaid;
         if (!service) throw Error("光暗核心模块尚未启动");
         if (method === "GET") {
           this.json(response,200,service.view(user));

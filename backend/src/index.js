@@ -19,6 +19,7 @@ import { normalizeNetwork } from "./net-client.js";
 
 import { activityService } from "./activity.js";
 import { gangBossService } from "./gang-boss.js";
+import { furnaceService } from "./furnace.js";
 import { lukeRaidService } from "./luke-raid.js";
 
 function parseArgs(argv) {
@@ -493,6 +494,10 @@ async function main() {
 
   const activity = activityService(accounts,users);
   const gangBoss = gangBossService(accounts,users,pacer);
+  const furnace = await furnaceService({
+    users,storage,networkForOwner,logger:rootLogger,apiBase:globalApiBase,
+    dataFile:path.join(baseDir,"furnace.json")
+  });
   const lukeRaid = await lukeRaidService({
     users,
     storage,
@@ -562,11 +567,13 @@ async function main() {
     activity,
     gangBoss,
     lukeRaid,
+    furnace,
     async deletePanelUser(actorId,body) {
       activity.paused = true;
       gangBoss.paused = true;
       try {
         const count=await users.deletePanelUser(actorId,body,transferAccounts);
+        await furnace.removeUser(body.id);
         await lukeRaid.removeUser(body.id);
         return count;
       }
@@ -750,6 +757,7 @@ async function main() {
     rootLogger.info("main", `收到 ${signal}，正在停止…`);
     activity.stop();
     await gangBoss.stop();
+    await furnace.stopAll();
     await lukeRaid.stopAll();
     for (const acct of accounts) acct.scheduler?.stop();
     await dashboard.close();

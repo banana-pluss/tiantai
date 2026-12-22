@@ -1,0 +1,227 @@
+import {randomUUID as uuid} from "node:crypto";
+import {readJson,writeJsonAtomic,errorMessage} from "./utils.js";
+import {passwordLogin} from "./account-login.js";
+import {readGameStatus} from "./luke-entry.js";
+import {io} from "./luke-socket-client.js";
+import {connectLobby} from "./game-lobby.js";
+import {runFurnace} from "./furnace-room.js";
+
+function check(condition,reason) { if (!condition) throw Error(reason); }
+const count = n => typeof n==="number" && Number.isSafeInteger(n) && n>=0 ? n : null;
+export function qualification(raw,level) {
+  const data=raw?.data ?? raw;
+  const schedule=data?.schedule;
+  const limit=count(data?.dailyLimit ?? schedule?.dailyLimit);
+  const used=count(data?.dailyUsed ?? schedule?.dailyUsed);
+  const remaining=count(data?.dailyRemaining) ?? (limit!==null && used!==null ? Math.max(0,limit-used) : null);
+  const open=schedule?.isOpen ?? data?.isOpen;
+  const conflict=remaining!==null && limit!==null &&
+    (remaining>limit || (used!==null && remaining!==Math.max(0,limit-used)));
+  const reason=open===false ? "熔炉未开放" :
+    remaining===0 ? "今日已用完" :
+    open!==true || remaining===null || conflict || !count(level) ? "官网资格未确认" :
+    level<100 || data?.levelLocked ? "未达到 100 级" : "";
+  return {remaining,limit,level,reason};
+}
+const blank=()=>({members:[],captain:"",teams:[],revision:"",history:[]});
+
+export async function furnaceService({users,storage,dataFile,apiBase,networkForOwner,logger,
+    login=passwordLogin,read=readGameStatus,room=runFurnace,now=Date.now,socketFactory=io}) {
+  const doc=storage?.globalDoc("furnace");
+  let root=await (doc ? doc.readDocument({}) : readJson(dataFile,{}));
+  const active=new Map(), changing=new Set(), locks=new Set(), refreshing=new Map(), entries=new Map();
+  let tail=Promise.resolve(),stopping=false;
+  const get=id=>root[id] ?? blank();
+  function update(id,change) {
+    const task=tail.then(async()=>{
+      const next={...root};
+      if (!change) delete next[id];
+      else {
+        check(users.findById(id),"面板用户已移除");
+        const state=structuredClone(get(id));
+        change(state);
+        next[id]=state;
+      }
+      if (doc) await doc.writeDocument(next);
+      else await writeJsonAtomic(dataFile,next,0o600);
+      root=next;
+    });
+    tail=task.catch(()=>{});
+    return task;
+  }
+  for (const id of Object.keys(root)) {
+    if (get(id).history[0]?.state==="running" && users.findById(id)) await update(id,s=>{
+      Object.assign(s.history[0],{state:"review",stage:"服务重启，请先核对官网房间和出价记录"});
+    });
+  }
+  const network=id=>networkForOwner(id)||{};
+  function view(user) {
+    const s=get(user.id);
+    return {
+      members:s.members.map(m=>({id:m.id,name:m.name,username:m.username,entry:entries.get(m.id)})),
+      teams:s.teams,captain:s.captain,revision:s.revision,history:s.history,
+      active:active.has(user.id),jobId:active.get(user.id)?.id,refreshing:refreshing.has(user.id),
+      mysql:!!doc,review:s.history[0]?.state==="review"
+    };
+  }
+  async function query(id,m) {
+    try {
+      const opts={member:m,apiBase,now,network:network(id),inUse:()=>false,
+        persist:async patch=>{
+          await update(id,s=>{
+            const old=s.members.find(x=>x.id===m.id);
+            check(old && old.token===m.token,"登录状态已更新");
+            Object.assign(old,patch);
+          });
+          Object.assign(m,patch);
+        }};
+      const raw=await read(opts,"furnace");
+      const shop=raw?.data ?? raw;
+      let level=count(shop?.level ?? shop?.character?.level);
+      if (!level) {
+        const raid=await read(opts,"raid");
+        level=count((raid?.data ?? raid)?.level);
+      }
+      return {...qualification(raw,level),at:now()};
+    } catch(e) {
+      const status=errorMessage(e).match(/HTTP \d{3}/)?.[0];
+      return {at:now(),reason:status?"查询失败 "+status:"未确认，请检查登录和网络"};
+    }
+  }
+  async function sync(id,members) {
+    for (const member of members) {
+      check(!stopping && users.findById(id)?.enabled,"服务或用户已停用");
+      const entry=await query(id,member);
+      if (get(id).members.some(m=>m.id===member.id)) entries.set(member.id,entry);
+    }
+  }
+  function refresh(id) {
+    if (refreshing.has(id)) return;
+    const task=sync(id,structuredClone(get(id).members))
+      .catch(e=>logger?.warn("furnace",errorMessage(e))).finally(()=>refreshing.delete(id));
+    refreshing.set(id,task);
+  }
+  async function batch(id,teams,controller) {
+    const signal=controller.signal;
+    for (const team of teams) {
+      if (signal.aborted || stopping) return;
+      const state=get(id);
+      const members=[state.captain,...team.members].map(key=>structuredClone(state.members.find(m=>m.id===key)));
+      const keys=members.map(m=>String(m.userId));
+      const run={id:uuid(),at:now(),team:team.name,names:members.map(m=>m.name),
+        ids:members.map(m=>m.id),state:"running",stage:"查询三人资格",lots:[],rewards:[]};
+      const save=patch=>update(id,s=>{
+        const row=s.history[0];
+        check(row?.id===run.id && row.state==="running","当前队伍已变化");
+        Object.assign(row,structuredClone(patch),{updatedAt:now()});
+      });
+      await update(id,s=>s.history.unshift(run));
+      let reserved=false;
+      try {
+        check(!keys.some(k=>locks.has(k)),"角色正在参加其他熔炉任务");
+        keys.forEach(k=>locks.add(k));
+        reserved=true;
+        await sync(id,members);
+        if (signal.aborted) throw Error("已停止");
+        const statuses=members.map(m=>entries.get(m.id));
+        const stop=statuses.findIndex((e,i)=>!e || now()-e.at>90000 || (e.reason && (i===0 || e.remaining!==0)));
+        if (stop>=0) throw Error(members[stop].name+" · "+(statuses[stop]?.reason||"资格查询过期"));
+        const skip=statuses.findIndex(e=>e.remaining===0);
+        if (skip>=0) {
+          await save({state:"skipped",stage:members[skip].name+" 今日次数已用完"});
+          continue;
+        }
+        await room({members,now,save,signal,
+          connect:m=>connectLobby(apiBase,m,network(id),socketFactory)});
+        await save({state:"done",stage:"本场已结束"});
+        await sync(id,members);
+      } catch(e) {
+        const row=get(id).history[0];
+        if (row?.id===run.id && row.state==="running") await save({
+          state:row.creating?"review":"stopped",stage:errorMessage(e).slice(0,150)
+        });
+        return;
+      } finally {
+        if (reserved) keys.forEach(k=>locks.delete(k));
+      }
+    }
+  }
+  async function operate(user,action,input={}) {
+    const id=user.id,s=get(id);
+    check(!stopping && users.findById(id)?.enabled,"用户不可用");
+    if (action==="stop") {
+      const job=active.get(id);
+      check(job && input.jobId===job.id,"任务已变化，请刷新");
+      job.controller.abort();
+      return view(user);
+    }
+    check(!active.has(id)&&!changing.has(id),"正在运行，请稍后操作");
+    if (action==="refresh") { refresh(id); return view(user); }
+    changing.add(id);
+    try {
+      if (refreshing.has(id)) await refreshing.get(id);
+      check(!stopping,"服务正在关闭");
+      if (action==="review") {
+        check(s.history[0]?.state==="review" && input.runId===s.history[0].id,"待核对记录已变化");
+        await update(id,d=>{d.history[0].state="archived";});
+        return view(user);
+      }
+      check(s.history[0]?.state!=="review","请先核对上场房间");
+      check(s.history[0]?.state!=="running","上场任务存储异常，请先核对记录并重启服务");
+      check(input.revision===s.revision,"账号或分队已变更，请刷新");
+      const edit=change=>update(id,d=>{change(d);d.revision=uuid();});
+      if (action==="add") {
+        const username=String(input.username||"").trim(),password=String(input.password||"");
+        check(username && password && username.length<=80 && password.length<=256,"请填写有效的账号和密码");
+        const loginResult=await login(apiBase,username,password,network(id));
+        const profile=loginResult.user||{}, userId=profile.id??profile.userId??profile.uid;
+        check(userId && !s.members.some(m=>String(m.userId)===String(userId)),"角色重复或未返回角色 ID");
+        const m={id:uuid(),userId,username,password,token:loginResult.token,expiresAt:loginResult.expiresAt,
+          name:(String(input.name||"").trim()||profile.nickname||username).slice(0,40),
+          experience:Number(profile.gameLobbyExp)||0};
+        await edit(d=>d.members.push(m));
+        refresh(id);
+      } else if (action==="remove") {
+        check(!s.teams.some(t=>t.members.includes(input.id)) && s.captain!==input.id,"请先从队伍中移除并保存");
+        await edit(d=>{d.members=d.members.filter(m=>m.id!==input.id);});
+        if(s.members.some(m=>m.id===input.id)) entries.delete(input.id);
+      } else if (action==="save") {
+        const {captain,teams}=input;
+        const ids=new Set(s.members.map(m=>m.id));
+        check(Array.isArray(teams)&&(!captain?!teams.length:ids.delete(captain)),"请选择有效的固定队长");
+        const rows=teams.map((t,index)=>{
+          check(t.members?.length===2 && Array.isArray(t.members) && t.members.every(key=>ids.delete(key)),
+            "每组需两名不同队员，队员不能重复或兼任固定队长");
+          return {name:String(t.name||"").trim().slice(0,25)||"第 "+(index+1)+" 队",members:t.members};
+        });
+        await edit(d=>{d.captain=captain||"";d.teams=rows;});
+      } else if (action==="start") {
+        check(input.bid===true,"请确认每件拍品最多出价 1 经验");
+        const teams=input.index===undefined?s.teams:[s.teams[input.index]];
+        check(teams.length && teams.every(t=>Array.isArray(t?.members)),"请选择已保存队伍");
+        check(!network(id).proxy && !network(id).bindIp,"熔炉需要直连网络出口");
+        const job={controller:new AbortController(),id:uuid()};
+        active.set(id,job);
+        job.task=batch(id,teams,job.controller)
+          .catch(e=>logger?.error("furnace",errorMessage(e)))
+          .finally(()=>active.delete(id));
+      } else throw Error("未知熔炉操作");
+      return view(user);
+    } finally { changing.delete(id); }
+  }
+  async function removeUser(id) {
+    const job=active.get(id);
+    job?.controller.abort();
+    await Promise.allSettled([job?.task,refreshing.get(id)]);
+    get(id).members.forEach(m=>entries.delete(m.id));
+    await update(id,null);
+  }
+  async function stopAll() {
+    stopping=true;
+    const jobs=[...active.values()];
+    jobs.forEach(job=>job.controller.abort());
+    await Promise.allSettled([...jobs.map(j=>j.task),...refreshing.values()]);
+    await tail;
+  }
+  return {operate,view,removeUser,stopAll};
+}

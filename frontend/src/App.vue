@@ -6,7 +6,7 @@ import {ElMessage} from 'element-plus'
 import {me,preview,selected,accounts,detail,stats,current,page,online,init,request,reset,refresh,go,run,busy,ask,confirmAction,message,query,fmt,mode,type Page} from './core'
 import Scenery from './Scenery.vue'
 import {theme} from './core'
-import {Layers,MountainSnow,Swords} from 'lucide-vue-next'
+import {Layers,MountainSnow,Swords,Flame} from 'lucide-vue-next'
 import ThemePicker from './ThemePicker.vue'
 import Mascot from './Mascot.vue'
 import Overview from './Overview.vue'
@@ -16,6 +16,7 @@ import Logs from './Logs.vue'
 import Access from './Access.vue'
 import Signin from './Signin.vue'
 import GangBoss from './GangBoss.vue'
+import Furnace from './Furnace.vue'
 import LukeRaid from './LukeRaid.vue'
 
 const menu=[
@@ -24,6 +25,7 @@ const menu=[
  {id:'territory',title:'抢地盘',icon:Flag},
  {id:'signin',title:'活动签到',icon:CalendarCheck},
  {id:'boss',title:'帮派 Boss',icon:Swords},
+ {id:'furnace',title:'失落熔炉',icon:Flame},
  {id:'lukeRaid',title:'光暗核心攻坚',icon:Sun},
  {id:'notify',title:'钉钉通知',icon:Bell,group:'管理中心'},
  {id:'network',title:'网络出口',icon:Globe2},
@@ -139,9 +141,9 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
   </header>
   <main class="content">
    <div v-if="preview||online" class="warning">{{online||'只读预览 · 游戏任务暂停，无法保存更改'}}</div>
-    <div v-if="!stats&&page!=='lukeRaid'" class="panel muted">正在加载账号信息…</div>
+    <div v-if="!stats&&page!=='lukeRaid'&&page!=='furnace'" class="panel muted">正在加载账号信息…</div>
    <template v-else>
-    <div v-if="page!=='overview'&&page!=='users'&&page!=='lukeRaid'" class="scope panel">
+    <div v-if="page!=='overview'&&page!=='users'&&page!=='lukeRaid'&&page!=='furnace'" class="scope panel">
      <label class="scope-label">游戏账号</label>
      <el-select id="accountSel" :model-value="selected||'__all__'" filterable @change="(id:string)=>switchAccount(id==='__all__'?'':id)">
       <el-option v-if="!single" value="__all__" :label="'全部账号（'+accounts.length+'）'"/>
@@ -152,14 +154,15 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
      <template v-if="current"><el-button :disabled="preview" @click="openGame(selected)"><LogIn/>续登</el-button><el-button :disabled="preview" type="danger" plain @click="removeGame(selected)"><Trash2/>移除</el-button></template>
      <el-button v-if="!current" type="primary" :disabled="preview" @click="openGame()"><Plus/>添加账号</el-button>
     </div>
-    <div v-if="single&&!selected&&page!=='lukeRaid'" class="panel muted">请先添加一个游戏账号。</div>
-    <div v-else-if="selected&&!detail&&page!=='users'&&page!=='lukeRaid'" class="panel muted">正在读取账号数据…</div>
+    <div v-if="single&&!selected&&page!=='lukeRaid'&&page!=='furnace'" class="panel muted">请先添加一个游戏账号。</div>
+    <div v-else-if="selected&&!detail&&page!=='users'&&page!=='lukeRaid'&&page!=='furnace'" class="panel muted">正在读取账号数据…</div>
     <template v-else>
      <div v-if="detail&&single&&detail.mode!=='ready'" class="warning">{{detail.mode==='waiting-bootstrap'?'该账号尚未登录，点击「续登」启动任务。':detail.modeText||mode(detail.mode)}}</div>
      <Overview v-if="page==='overview'" @open="openGame" @remove="removeGame"/>
      <Access v-else-if="page==='users'||page==='network'" :key="page+selected"/>
      <Signin v-else-if="page==='signin'" :key="selected"/>
      <GangBoss v-else-if="page==='boss'" :key="selected"/>
+     <Furnace v-else-if="page==='furnace'"/>
      <LukeRaid v-else-if="page==='lukeRaid'"/>
      <Logs v-else-if="page==='logs'" :key="selected"/>
      <Notifications v-else-if="page==='notify'&&detail" :key="selected" :data="detail"/>
