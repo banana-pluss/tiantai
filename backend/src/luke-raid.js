@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { io } from "socket.io-client";
+import { io } from "./luke-socket-client.js";
 import { passwordLogin } from "./account-login.js";
 import { errorMessage, readJson, writeJsonAtomic, chinaDateKey } from "./utils.js";
 
