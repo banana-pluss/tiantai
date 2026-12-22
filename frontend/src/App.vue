@@ -165,7 +165,7 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
      <Notifications v-else-if="page==='notify'&&detail" :key="selected" :data="detail"/>
      <Controls v-else-if="detail" :key="selected" :data="detail"/>
     </template>
-    <footer>天台 · PID {{stats.pid}} · 已运行 {{stats.uptimeSec}} 秒 <span>服务器时间 {{fmt(stats.serverTime)}}</span></footer>
+    <footer v-if="stats">天台 · PID {{stats.pid}} · 已运行 {{stats.uptimeSec}} 秒 <span>服务器时间 {{fmt(stats.serverTime)}}</span></footer>
    </template>
   </main>
  </div>
