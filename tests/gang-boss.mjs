@@ -17,7 +17,7 @@ const users={findById:()=>({enabled:ownerEnabled})};
 const store={get:k=>state[k],update:fn=>fn(state),flush:async()=>{if(failStorage)throw Error("disk");}};
 const account={id:"a",name:"测试",owner:"owner",username:"game",enabled:true,mode:"ready",store,
  logger:{info(){},warn(){}},api:{
- get:async()=>({success:true,data:structuredClone(game)}),
+ get:async path=>({success:true,data:path==='/qpet/inventory'?{items:[]}:structuredClone(game)}),
  post:async(path,body)=>{
   calls.push([path,body]);
   if(path.endsWith("/prepare")){

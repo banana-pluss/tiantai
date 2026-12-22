@@ -13,7 +13,7 @@ let state={},requests=[];
 const store={get:key=>state[key],update:fn=>fn(state),flush:async()=>{}};
 const account={id:'a',name:'fixture',username:'game',mode:'ready',enabled:true,store,
  logger:{warn(){},info(){}},api:{
-  get:async()=>({success:true,data:structuredClone(game)}),
+  get:async path=>({success:true,data:path==='/qpet/inventory'?{items:[]}:structuredClone(game)}),
   post:async(path,body)=>{
    requests.push({path,body});
    return path.endsWith('/prepare')?{success:true,data:{battleToken:'test',seed:1,attacker:{},defender:{}}}:

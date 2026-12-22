@@ -1,5 +1,6 @@
 import { chinaDateKey, isRateLimitError, isSecurityVerificationError } from "./utils.js";
 import { prepareBossEngine } from "./boss-engine.js";
+import { randomUUID } from "node:crypto";
 
 const root = "/qpet/social/gang/boss";
 const minute = 60000, hour = 60*minute;
@@ -36,6 +37,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       last:s.last||0,next:s.enabled?(!window.open?window.next:Math.max(s.next||0,window.start)):0,
       contribution:s.date===today?s.contribution??null:null,limit:s.date===today?s.limit??null:null,
       books:s.date===today?s.books??null:null,
+      inventoryBooks:s.date===today?s.inventoryBooks??null:null,
       bosses:s.date===today?s.bosses||[]:[],date:s.date||"",
       bookTarget:s.date===today?s.bookTarget||null:null
     };
@@ -51,6 +53,15 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
     return d;
   }
   function first(b) { return b.isFirstToday===true||b.isFirstToday===1; }
+  async function inventoryBooks(a) {
+    const r=await pacer.paced(pacer.readGapMs,()=>a.api.get('/qpet/inventory',{}, {label:'背包帮派挑战书查询'}));
+    if(r?.success!==true||!Array.isArray(r.data?.items))throw Error('背包查询格式异常');
+    const items=r.data.items.filter(item=>item?.item_type==='consumable'&&item.item_id==='challenge_book');
+    if(items.some(item=>!Number.isSafeInteger(Number(item.quantity))||Number(item.quantity)<0))throw Error('背包挑战书数量异常');
+    const count=items.reduce((sum,item)=>sum+Number(item.quantity),0);
+    if(!Number.isSafeInteger(count))throw Error('背包挑战书数量异常');
+    return count;
+  }
   function choose(d,s) {
     if (Number(d.todayTotalContrib)>=Number(d.dailyContribLimit)) return null;
     const free=d.bossList.find(b=>b.unlocked&&b.canChallenge&&first(b));
@@ -72,7 +83,8 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
     if (Number(d.todayTotalContrib)>=Number(d.dailyContribLimit)) return "今日帮派贡献已达上限";
     if (!d.bossList.length) return "没有帮派 Boss，请先确认已加入帮派";
     if (!s.useBooks) return "暂无免费挑战，等待 Boss 状态更新";
-    if (!(Number(d.challengeBookCount)>0)) return "挑战书不足，等待 Boss 状态更新";
+    if (!(Number(d.challengeBookCount)>0)) return Number(s.inventoryBooks)>0?
+      "可用次数为 0，等待自动任务使用背包挑战书":"可用次数和背包挑战书均不足，等待状态更新";
     const highest=highestUnlockedBoss(d.bossList);
     if (!highest) return "Boss 等级数据不完整，暂停使用挑战书";
     if (!highest.canChallenge) return "最高已解锁 Boss「"+highest.name+"」当前不可挑战，等待状态更新";
@@ -97,10 +109,11 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       const identity=a.username;
       const valid=()=>ready(a)&&identity===a.username;
       if(action!=="refresh"&&!bossWindow(now()).open) throw Error("北京时间 22:00 至次日 08:00 停止挑战");
-      const d=await status(a);
+      let d=await status(a);
       if(!valid())return;
       await save(a,{...snapshot(d),last:now()});
       if(action==="refresh") {
+        await save(a,{inventoryBooks:await inventoryBooks(a)});
         await save(a,{message:saved(a).pending?"有待核对挑战，请先在官网核对结果":choose(d,saved(a))?"有可挑战的 Boss":summary(d,saved(a))});
         return;
       }
@@ -108,6 +121,37 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       if(s.pending)throw Error("上次挑战结果待核对，请先在官网核对后解除暂停");
       const target=choose(d,s);
       const window=bossWindow(now());
+      const allowed=()=>valid()&&bossWindow(now()).open&&(action!=="auto"||saved(a).enabled);
+      const free=d.bossList.some(b=>b.unlocked&&b.canChallenge&&first(b));
+      // Inventory items must be used before the Boss endpoint reports extra attempts.
+      if(!target&&!free&&s.useBooks&&d.challengeBookCount===0&&
+          d.todayTotalContrib<d.dailyContribLimit&&highestUnlockedBoss(d.bossList)) {
+        const count=await inventoryBooks(a);
+        if(!valid())return;
+        await save(a,{inventoryBooks:count});
+        if(count>0) {
+          if(!allowed()||now()>=window.end-minute) {
+            await save(a,{message:'夜间停打前停止使用挑战书，明早 08:00 继续',next:window.next});return;
+          }
+          await engine(); // Check battle calculator availability before spending an item.
+          if(!allowed()||now()>=bossWindow(now()).end-minute)return;
+          if(!pacer.canWrite()){await save(a,{next:now()+minute});return;}
+          const clientRequestId='tiantai-gang-book:'+randomUUID();
+          await save(a,{pending:{kind:'book',requestId:clientRequestId,date:chinaDateKey(now())},last:now(),message:'正在使用背包帮派挑战书 ×1'});
+          if(!allowed()){await save(a,{pending:null});return;}
+          pacer.takeWrite();
+          const used=await a.api.post('/qpet/inventory/use',{
+            itemType:'consumable',itemId:'challenge_book',quantity:1,clientRequestId
+          },{label:'使用帮派挑战书',retries:0});
+          if(used?.success!==true)throw Error('挑战书使用结果未确认');
+          d=await status(a);
+          if(!(d.challengeBookCount>0))throw Error('挑战书使用后的可用次数尚未确认');
+          await save(a,{...snapshot(d),inventoryBooks:count-1,pending:null,last:now(),next:now()+5000,
+            failures:0,message:'已使用背包帮派挑战书 ×1，等待下一轮挑战'});
+          a.logger.info('gangBoss','已使用背包帮派挑战书 ×1');
+          return;
+        }
+      }
       if(!target) {
         await save(a,{message:summary(d,s),next:now()+2*minute});
         return;
@@ -118,7 +162,6 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
         return;
       }
       const simulate=await engine();
-      const allowed=()=>valid()&&bossWindow(now()).open&&(action!=="auto"||saved(a).enabled);
       if(!allowed()||now()>=bossWindow(now()).end-minute)return;
       if(!pacer.canWrite(2)){await save(a,{next:now()+minute});return;}
       pacer.takeWrite();
@@ -145,7 +188,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       const auth=error.status===401||error.status===403||isSecurityVerificationError(error);
       const limited=isRateLimitError(error);
       if(limited)pacer.noteRateLimit();
-      const message=s.pending?"挑战结果待核对，自动挑战已暂停，请先在官网核对":
+      const message=s.pending?(s.pending.kind==='book'?'挑战书使用结果待核对，自动挑战已暂停，请先在官网核对':"挑战结果待核对，自动挑战已暂停，请先在官网核对"):
         auth?"请先在官网完成验证或重新登录":
         limited?"请求限流，稍后重试":String(error.message||"帮派 Boss 操作失败").slice(0,160);
       await save(a,{message,last:now(),failures,next:now()+Math.max(Number(error.retryAfterMs)||0,auth||failures>=4?2*hour:15*minute)});
