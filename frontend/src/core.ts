@@ -20,7 +20,7 @@ export interface Profile {id:string;name:string;webhook:string;keyword:string;la
 export interface Notify {enabled:boolean;profileId:string;profiles:Profile[];keyword:string;label:string}
 export interface Detail extends Base {account:string;name:string;ownerId?:string;ownerName?:string;ownerNetwork?:Network;mode:string;modeText:string;jobs:Job[];farmControl:Farm;territoryControl:Territory;notificationControl:Notify;farm:{stats:Numbers;profit:Numbers|null;yesterdayProfit:Numbers|null};territory:{stats:Numbers;results:{mapName:string;slotName:string;rank?:number;status:string;at:number;final:boolean;tone:string;detail:string}[]}}
 export interface Sign {id:string;name:string;enabled:boolean;busy:boolean;ready:boolean;title:string;progress:string;signed:boolean;last:number;message:string;next:number}
-export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'network'|'logs'|'users'|'notify'
+export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'lukeRaid'|'network'|'logs'|'users'|'notify'
 export const me=ref<User>(),overview=shallowRef<Overview>(),detail=shallowRef<Detail>(),page=ref<Page>('overview'),selected=ref(''),online=ref(''),egress=ref<Network[]>([])
 export const accounts=computed(()=>overview.value?.accounts||[])
 export const current=computed(()=>accounts.value.find(a=>a.id===selected.value))

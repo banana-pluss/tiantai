@@ -645,6 +645,22 @@ export class Dashboard {
         this.json(response,200,{ok:true,row:service.view(a)});
         return;
       }
+      if (url.pathname === "/api/luke-raid") {
+        const service = this.accountManager.lukeRaid;
+        if (!service) throw Error("光暗核心模块尚未启动");
+        if (method === "GET") {
+          this.json(response,200,service.view(user));
+          return;
+        }
+        if (method !== "POST" || this.preview) {
+          this.json(response,this.preview?403:405,{error:this.preview?"只读预览":"method not allowed"});
+          return;
+        }
+        const body = await readJsonBody(request);
+        const view = await service.operate(user,String(body.action||""),body);
+        this.json(response,200,{ok:true,...view});
+        return;
+      }
       if (url.pathname === "/api/signin") {
         const service = this.accountManager.activity;
         if (method === "GET") {

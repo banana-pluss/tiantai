@@ -19,6 +19,7 @@ import { normalizeNetwork } from "./net-client.js";
 
 import { activityService } from "./activity.js";
 import { gangBossService } from "./gang-boss.js";
+import { lukeRaidService } from "./luke-raid.js";
 
 function parseArgs(argv) {
   const args = { config: "config.json", command: "start" };
@@ -492,6 +493,14 @@ async function main() {
 
   const activity = activityService(accounts,users);
   const gangBoss = gangBossService(accounts,users,pacer);
+  const lukeRaid = await lukeRaidService({
+    users,
+    storage,
+    dataFile: path.join(baseDir,"luke-raid.json"),
+    apiBase: globalApiBase,
+    networkForOwner,
+    logger: rootLogger,
+  }).init();
   async function transferAccounts(actor,target,count) {
     const owned = accounts.filter(a => a.owner === target.id);
     const defs = (config.accounts || []).filter(d => d.owner === target.id);
@@ -552,10 +561,15 @@ async function main() {
     },
     activity,
     gangBoss,
+    lukeRaid,
     async deletePanelUser(actorId,body) {
       activity.paused = true;
       gangBoss.paused = true;
-      try { return await users.deletePanelUser(actorId,body,transferAccounts); }
+      try {
+        const count=await users.deletePanelUser(actorId,body,transferAccounts);
+        await lukeRaid.removeUser(body.id);
+        return count;
+      }
       finally { activity.paused = false; gangBoss.paused = false; }
     },
     ownedBy(user, accountId) {
@@ -736,6 +750,7 @@ async function main() {
     rootLogger.info("main", `收到 ${signal}，正在停止…`);
     activity.stop();
     await gangBoss.stop();
+    await lukeRaid.stopAll();
     for (const acct of accounts) acct.scheduler?.stop();
     await dashboard.close();
     await users.close();

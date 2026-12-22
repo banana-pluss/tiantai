@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {ref,computed,onMounted,onBeforeUnmount,watch} from 'vue'
-import {LayoutDashboard,Sprout,Flag,CalendarCheck,Globe2,ScrollText,Users,ChevronDown,Menu,KeyRound,LogOut,RefreshCw,Plus,Trash2,UserRound,LockKeyhole,Server,ArrowRight,Bell,LogIn,House,PanelLeft} from 'lucide-vue-next'
+import {LayoutDashboard,Sprout,Flag,CalendarCheck,Globe2,ScrollText,Users,ChevronDown,Menu,KeyRound,LogOut,RefreshCw,Plus,Trash2,UserRound,LockKeyhole,Server,ArrowRight,Bell,LogIn,House,PanelLeft,Sun} from 'lucide-vue-next'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import {ElMessage} from 'element-plus'
 import {me,preview,selected,accounts,detail,stats,current,page,online,init,request,reset,refresh,go,run,busy,ask,confirmAction,message,query,fmt,mode,type Page} from './core'
@@ -16,6 +16,7 @@ import Logs from './Logs.vue'
 import Access from './Access.vue'
 import Signin from './Signin.vue'
 import GangBoss from './GangBoss.vue'
+import LukeRaid from './LukeRaid.vue'
 
 const menu=[
  {id:'overview',title:'账号总览',icon:LayoutDashboard,group:'工作台'},
@@ -23,6 +24,7 @@ const menu=[
  {id:'territory',title:'抢地盘',icon:Flag},
  {id:'signin',title:'活动签到',icon:CalendarCheck},
  {id:'boss',title:'帮派 Boss',icon:Swords},
+ {id:'lukeRaid',title:'光暗核心攻坚',icon:Sun},
  {id:'notify',title:'钉钉通知',icon:Bell,group:'管理中心'},
  {id:'network',title:'网络出口',icon:Globe2},
  {id:'logs',title:'任务与日志',icon:ScrollText},
@@ -30,7 +32,7 @@ const menu=[
 ] as const
 const nav=computed(()=>menu.filter(i=>i.id!=='users'||me.value?.role==='admin'))
 const title=computed(()=>menu.find(i=>i.id===page.value)?.title)
-const single=computed(()=>['farm','territory','notify','network'].includes(page.value))
+const single=computed(()=>['farm','territory','notify','network','lukeRaid'].includes(page.value))
 const sidebar=ref(false),collapse=ref(false),user=ref(''),password=ref(''),loginError=ref(''),loading=ref(true),loginBusy=ref(false)
 const modal=ref(false),target=ref(''),form=ref({username:'',password:'',name:''})
 const accountLabel=computed(()=>accounts.value.find(a=>a.id===target.value)?.name)
@@ -137,9 +139,9 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
   </header>
   <main class="content">
    <div v-if="preview||online" class="warning">{{online||'只读预览 · 游戏任务暂停，无法保存更改'}}</div>
-   <div v-if="!stats" class="panel muted">正在加载账号信息…</div>
+    <div v-if="!stats&&page!=='lukeRaid'" class="panel muted">正在加载账号信息…</div>
    <template v-else>
-    <div v-if="page!=='overview'&&page!=='users'" class="scope panel">
+    <div v-if="page!=='overview'&&page!=='users'&&page!=='lukeRaid'" class="scope panel">
      <label class="scope-label">游戏账号</label>
      <el-select id="accountSel" :model-value="selected||'__all__'" filterable @change="(id:string)=>switchAccount(id==='__all__'?'':id)">
       <el-option v-if="!single" value="__all__" :label="'全部账号（'+accounts.length+'）'"/>
@@ -150,14 +152,15 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
      <template v-if="current"><el-button :disabled="preview" @click="openGame(selected)"><LogIn/>续登</el-button><el-button :disabled="preview" type="danger" plain @click="removeGame(selected)"><Trash2/>移除</el-button></template>
      <el-button v-if="!current" type="primary" :disabled="preview" @click="openGame()"><Plus/>添加账号</el-button>
     </div>
-    <div v-if="single&&!selected" class="panel muted">请先添加一个游戏账号。</div>
-    <div v-else-if="selected&&!detail&&page!=='users'" class="panel muted">正在读取账号数据…</div>
+    <div v-if="single&&!selected&&page!=='lukeRaid'" class="panel muted">请先添加一个游戏账号。</div>
+    <div v-else-if="selected&&!detail&&page!=='users'&&page!=='lukeRaid'" class="panel muted">正在读取账号数据…</div>
     <template v-else>
      <div v-if="detail&&single&&detail.mode!=='ready'" class="warning">{{detail.mode==='waiting-bootstrap'?'该账号尚未登录，点击「续登」启动任务。':detail.modeText||mode(detail.mode)}}</div>
      <Overview v-if="page==='overview'" @open="openGame" @remove="removeGame"/>
      <Access v-else-if="page==='users'||page==='network'" :key="page+selected"/>
      <Signin v-else-if="page==='signin'" :key="selected"/>
      <GangBoss v-else-if="page==='boss'" :key="selected"/>
+     <LukeRaid v-else-if="page==='lukeRaid'"/>
      <Logs v-else-if="page==='logs'" :key="selected"/>
      <Notifications v-else-if="page==='notify'&&detail" :key="selected" :data="detail"/>
      <Controls v-else-if="detail" :key="selected" :data="detail"/>
