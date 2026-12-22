@@ -640,7 +640,7 @@ export class Dashboard {
         const id = url.searchParams.get("account");
         const a = id && this.findAccountFor(user,id);
         if (!a) {this.json(response,404,{error:"账号不存在"});return;}
-        if (!["configure","refresh","run","resolve"].includes(body.action)) throw Error("无效的帮派 Boss 操作");
+        if (!["configure","refresh","run","resolve","verify"].includes(body.action)) throw Error("无效的帮派 Boss 操作");
         await service.operate(a,body.action,body);
         this.json(response,200,{ok:true,row:service.view(a)});
         return;

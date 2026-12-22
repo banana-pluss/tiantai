@@ -4,9 +4,10 @@ import {RefreshCw,Swords,Moon,Clock3,BookOpen} from 'lucide-vue-next'
 import {accounts,selected,preview,request,run,busy,query,fmt,message,confirmAction} from './core'
 
 type Boss={id:string;name:string;unlocked:boolean;canChallenge:boolean;free:boolean}
+type Failure={stage:string;detail:string;httpStatus:number;at:number}
 type Row={id:string;name:string;enabled:boolean;useBooks:boolean;ready:boolean;busy:boolean;resting:boolean;
  needsReview:boolean;message:string;last:number;next:number;contribution:number|null;limit:number|null;books:number|null;inventoryBooks?:number|null;bosses:Boss[];
- bookTarget?:{id:string;name:string;level:number}|null}
+ bookTarget?:{id:string;name:string;level:number}|null;failure?:Failure|null;checkFailure?:Failure|null;checking?:boolean;nextCheck?:number}
 const list=ref<Row[]>([]),error=ref(''),loading=ref(true)
 const rows=computed(()=>list.value.filter(r=>!selected.value||r.id===selected.value))
 let timer:number,version=0
@@ -41,7 +42,7 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
   <span><BookOpen/>每日免费次数优先</span>
  </div>
  <p class="hint">先打完所有 Boss 的免费次数，勾选后再用挑战书打最高已解锁的 Boss。帮派升级解锁更高等级 Boss 后自动切换，例如源大侠 → 马大帅。达到贡献上限后停止挑战。21:59 起停止发起新战斗，预留结算时间。</p>
- <p class="hint">关闭网页后任务仍会运行。挑战结果未确认时自动暂停，请先到官网核对，避免重复消耗道具。</p>
+ <p class="hint">关闭网页后任务仍会运行。挑战书使用结果未确认时暂停消耗并自动查询，确认可用次数增加后恢复。无法确认的结果保留暂停，不会反复使用挑战书。</p>
  <p class="hint">「可用」是 Boss 额外挑战次数，「背包」是尚未使用的帮派挑战书。勾选后，可用次数不足时每次从背包使用一本，确认成功后继续挑战。</p>
  <div class="scroll"><table>
   <thead><tr><th>游戏账号</th><th>挑战状态</th><th>今日贡献 / 上限</th><th>挑战书</th><th>每日自动挑战</th><th>自动使用帮派挑战书</th><th>操作</th></tr></thead>
@@ -50,19 +51,23 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
     <td><b>{{r.name}}</b><small>{{r.id}} {{accounts.find(a=>a.id===r.id)?.ownerName}}</small></td>
     <td class="boss-result">
      <span class="status" :class="{ready:r.ready&&r.enabled&&!r.resting&&!r.needsReview,error:r.needsReview}">
-      {{pending(r)?'处理中':r.needsReview?'结果待核对':!r.ready?'请启用并登录':r.resting?'夜间停打':r.contribution!==null&&r.limit!==null&&r.contribution>=r.limit?'今日贡献已满':r.enabled?'自动任务已开启':'未开启'}}
+      {{pending(r)?'处理中':r.checking?'自动核对中':r.needsReview?'需人工核对':!r.ready?'请启用并登录':r.resting?'夜间停打':r.contribution!==null&&r.limit!==null&&r.contribution>=r.limit?'今日贡献已满':r.enabled?'自动任务已开启':'未开启'}}
      </span>
      <small>{{r.message}}</small><small v-if="r.last">{{fmt(r.last)}}</small>
+     <small v-if="r.failure" class="danger">失败环节 {{r.failure.stage}}<template v-if="r.failure.httpStatus"> · HTTP {{r.failure.httpStatus}}</template><br/>{{r.failure.detail}}</small>
+     <small v-if="r.checkFailure" class="danger">核对查询失败<template v-if="r.checkFailure.httpStatus"> · HTTP {{r.checkFailure.httpStatus}}</template><br/>{{r.checkFailure.detail}}</small>
+     <small v-if="r.checking&&r.nextCheck">下次只读核对 {{fmt(r.nextCheck)}}</small>
      <el-popover v-if="r.bosses.length" placement="bottom" :width="260">
       <template #reference><button class="link">查看 Boss 列表</button></template>
       <div v-for="b in r.bosses" :key="b.id" class="boss-preview"><b>{{b.name}}</b><small>{{!b.unlocked?'未解锁':!b.canChallenge?'当前不可挑战':b.free?'可免费挑战':'需要挑战书'}}</small></div>
      </el-popover>
     </td>
     <td>{{r.contribution??'—'}} / {{r.limit??'—'}}</td><td>可用 {{r.books??'—'}}<small>背包 {{r.inventoryBooks??'未查询'}}</small></td>
-    <td><el-switch :model-value="r.enabled" :aria-label="r.name+'每日自动挑战'" :disabled="preview||pending(r)||(!r.enabled&&!r.ready)" @change="act(r,'configure',{enabled:!r.enabled,useBooks:r.useBooks})"/><small v-if="r.next&&r.ready">下次 {{fmt(r.next)}}</small></td>
+    <td><el-switch :model-value="r.enabled" :aria-label="r.name+'每日自动挑战'" :disabled="preview||pending(r)||(!r.enabled&&!r.ready)" @change="act(r,'configure',{enabled:!r.enabled,useBooks:r.useBooks})"/><small v-if="r.next&&r.ready&&!r.needsReview">下次 {{fmt(r.next)}}</small></td>
     <td><el-checkbox :model-value="r.useBooks" :aria-label="r.name+'自动使用帮派挑战书'" :disabled="preview||pending(r)" @change="act(r,'configure',{enabled:r.enabled,useBooks:!r.useBooks})">自动使用</el-checkbox><small v-if="r.bookTarget">目标 {{r.bookTarget.name}} · Lv.{{r.bookTarget.level}}</small><small v-else>查询状态后显示目标</small></td>
     <td><div class="inline">
      <button class="link" :disabled="preview||pending(r)||!r.ready" @click="act(r,'refresh')">查询状态</button>
+     <el-button v-if="r.checking" plain :disabled="preview||pending(r)||!r.ready" @click="act(r,'verify')">立即核对</el-button>
      <el-button v-if="r.needsReview" type="warning" plain :disabled="preview||pending(r)" @click="act(r,'resolve')">核对后继续</el-button>
      <el-button v-else type="primary" plain data-boss="run" :data-id="r.id" :disabled="preview||pending(r)||!r.ready||r.resting" @click="act(r,'run')">执行一轮</el-button>
     </div></td>

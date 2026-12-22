@@ -130,6 +130,17 @@ try {
   assert.equal((await store.document("acc0","config").readDocument()).farm.enabled,false);
   assert.equal((await store.document("acc0","state").readDocument()).activity.done,"sample");
   assert.equal((await store.document("acc0","secrets").readDocument()).token,token);
+  const bossState=await store.document('acc0','state').readDocument();
+  const pendingBook={kind:'book',beforeCredits:0,beforeInventory:52,requestId:'fixture',submittedAt:123};
+  const bossFailure={stage:'使用后查询可用次数',detail:'上游超时',httpStatus:504,at:123};
+  bossState.gangBoss={...bossState.gangBoss,pending:pendingBook,failure:bossFailure,nextCheck:456};
+  await store.document('acc0','state').writeDocument(bossState);
+  await store.close();store=await openRuntime({...mysql,runtime},active);
+  await store.config();
+  const restoredBoss=(await store.document('acc0','state').readDocument()).gangBoss;
+  assert.deepEqual(restoredBoss.pending,pendingBook);
+  assert.deepEqual(restoredBoss.failure,bossFailure);
+  assert.equal(restoredBoss.nextCheck,456);
   const newDef={id:"acc6",owner:"a",enabled:false};
   await store.add(newDef,{token:"old"});
   const stale=store.document("acc6","secrets");
@@ -140,6 +151,7 @@ try {
   await migrate("export",active,out);
   assert.deepEqual(await json(path.join(out,"themes.json")),{a:"night"});
   assert.equal((await json(path.join(out,"accounts/acc0/state.json"))).gangBoss.useBooks,true);
+  assert.deepEqual((await json(path.join(out,'accounts/acc0/state.json'))).gangBoss.pending,pendingBook);
   assert.equal((await json(path.join(out,"users.json"))).users.length,1);
   assert.equal((await json(path.join(out,"accounts/acc6/secrets.json"))).token,"new");
   assert.equal((await json(path.join(out,"trash/acc6-removed/secrets.json"))).token,"old");
