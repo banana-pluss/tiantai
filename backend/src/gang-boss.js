@@ -3,6 +3,11 @@ import { prepareBossEngine } from "./boss-engine.js";
 
 const root = "/qpet/social/gang/boss";
 const minute = 60000, hour = 60*minute;
+export function highestUnlockedBoss(bosses) {
+  const unlocked=bosses.filter(b=>b.unlocked);
+  if (!unlocked.length || unlocked.some(b=>!Number.isInteger(Number(b.level)) || Number(b.level)<=0)) return null;
+  return unlocked.reduce((highest,b)=>Number(b.level)>Number(highest.level)?b:highest);
+}
 export function bossWindow(now=Date.now()) {
   const date=chinaDateKey(now), start=Date.parse(date+"T08:00:00+08:00"), end=Date.parse(date+"T22:00:00+08:00");
   return {open:now>=start&&now<end, start,end,next:now<start?start:start+24*hour};
@@ -31,7 +36,8 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       last:s.last||0,next:s.enabled?(!window.open?window.next:Math.max(s.next||0,window.start)):0,
       contribution:s.date===today?s.contribution??null:null,limit:s.date===today?s.limit??null:null,
       books:s.date===today?s.books??null:null,
-      bosses:s.date===today?s.bosses||[]:[],date:s.date||""
+      bosses:s.date===today?s.bosses||[]:[],date:s.date||"",
+      bookTarget:s.date===today?s.bookTarget||null:null
     };
   }
   async function status(a) {
@@ -49,15 +55,17 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
     if (Number(d.todayTotalContrib)>=Number(d.dailyContribLimit)) return null;
     const free=d.bossList.find(b=>b.unlocked&&b.canChallenge&&first(b));
     if (free) return free;
-    return s.useBooks&&Number(d.challengeBookCount)>0?
-      d.bossList.filter(b=>b.unlocked&&b.canChallenge&&!first(b)).at(-1):null;
+    const highest=highestUnlockedBoss(d.bossList);
+    return s.useBooks&&Number(d.challengeBookCount)>0&&highest?.canChallenge&&!first(highest)?highest:null;
   }
   function snapshot(d) {
     const number=x=>Number.isFinite(Number(x))?Number(x):null;
+    const target=highestUnlockedBoss(d.bossList);
     return {date:chinaDateKey(now()),contribution:number(d.todayTotalContrib),limit:number(d.dailyContribLimit),
-      books:number(d.challengeBookCount),bosses:d.bossList.map(b=>({
+      books:number(d.challengeBookCount),bookTarget:target?{id:String(target.id),name:String(target.name||target.id),level:Number(target.level)}:null,
+      bosses:d.bossList.map(b=>({
         id:String(b.id),name:String(b.name||b.id),unlocked:!!b.unlocked,
-        canChallenge:!!b.canChallenge,free:first(b)
+        canChallenge:!!b.canChallenge,free:first(b),level:number(b.level)
       }))};
   }
   function summary(d,s) {
@@ -65,6 +73,9 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
     if (!d.bossList.length) return "没有帮派 Boss，请先确认已加入帮派";
     if (!s.useBooks) return "暂无免费挑战，等待 Boss 状态更新";
     if (!(Number(d.challengeBookCount)>0)) return "挑战书不足，等待 Boss 状态更新";
+    const highest=highestUnlockedBoss(d.bossList);
+    if (!highest) return "Boss 等级数据不完整，暂停使用挑战书";
+    if (!highest.canChallenge) return "最高已解锁 Boss「"+highest.name+"」当前不可挑战，等待状态更新";
     return "当前没有可挑战的 Boss";
   }
   async function operate(a,action,body={}) {

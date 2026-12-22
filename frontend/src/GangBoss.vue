@@ -5,7 +5,8 @@ import {accounts,selected,preview,request,run,busy,query,fmt,message,confirmActi
 
 type Boss={id:string;name:string;unlocked:boolean;canChallenge:boolean;free:boolean}
 type Row={id:string;name:string;enabled:boolean;useBooks:boolean;ready:boolean;busy:boolean;resting:boolean;
- needsReview:boolean;message:string;last:number;next:number;contribution:number|null;limit:number|null;books:number|null;bosses:Boss[]}
+ needsReview:boolean;message:string;last:number;next:number;contribution:number|null;limit:number|null;books:number|null;bosses:Boss[];
+ bookTarget?:{id:string;name:string;level:number}|null}
 const list=ref<Row[]>([]),error=ref(''),loading=ref(true)
 const rows=computed(()=>list.value.filter(r=>!selected.value||r.id===selected.value))
 let timer:number,version=0
@@ -23,7 +24,7 @@ function act(r:Row,action:string,extra:Record<string,unknown>={}){
   try{
    if(action==='resolve')await confirmAction('请先在官网核对这次挑战的结果和挑战书消耗。确认后允许继续发起新的挑战。','解除待核对暂停')
    if(action==='configure'&&extra.useBooks===true&&!r.useBooks)
-    await confirmAction('启用后将先用每日免费次数，再消耗已有帮派挑战书，直到贡献达到上限或挑战书用完。不会购买挑战书。','自动使用帮派挑战书')
+    await confirmAction('启用后先打完所有 Boss 的免费次数，再用已有帮派挑战书挑战最高已解锁的 Boss，直到贡献达到上限或挑战书用完。帮派升级解锁更高等级 Boss 后自动切换。不会购买挑战书。','自动使用帮派挑战书')
    await request('gang-boss'+query(r.id),{action,...extra,...(action==='resolve'?{confirm:true}:{})})
   }finally{await load()}
  })
@@ -39,7 +40,7 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
   <span><Moon/>22:00–次日 08:00 停打</span>
   <span><BookOpen/>每日免费次数优先</span>
  </div>
- <p class="hint">按游戏账号单独开启。先挑战已解锁且有免费次数的 Boss，勾选后才会继续消耗帮派挑战书。达到贡献上限后停止挑战。21:59 起停止发起新战斗，预留结算时间。</p>
+ <p class="hint">先打完所有 Boss 的免费次数，勾选后再用挑战书打最高已解锁的 Boss。帮派升级解锁更高等级 Boss 后自动切换，例如源大侠 → 马大帅。达到贡献上限后停止挑战。21:59 起停止发起新战斗，预留结算时间。</p>
  <p class="hint">关闭网页后任务仍会运行。挑战结果未确认时自动暂停，请先到官网核对，避免重复消耗道具。</p>
  <div class="scroll"><table>
   <thead><tr><th>游戏账号</th><th>挑战状态</th><th>今日贡献 / 上限</th><th>挑战书</th><th>每日自动挑战</th><th>自动使用帮派挑战书</th><th>操作</th></tr></thead>
@@ -58,7 +59,7 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
     </td>
     <td>{{r.contribution??'—'}} / {{r.limit??'—'}}</td><td>{{r.books??'—'}}</td>
     <td><el-switch :model-value="r.enabled" :aria-label="r.name+'每日自动挑战'" :disabled="preview||pending(r)||(!r.enabled&&!r.ready)" @change="act(r,'configure',{enabled:!r.enabled,useBooks:r.useBooks})"/><small v-if="r.next&&r.ready">下次 {{fmt(r.next)}}</small></td>
-    <td><el-checkbox :model-value="r.useBooks" :aria-label="r.name+'自动使用帮派挑战书'" :disabled="preview||pending(r)" @change="act(r,'configure',{enabled:r.enabled,useBooks:!r.useBooks})">自动使用</el-checkbox></td>
+    <td><el-checkbox :model-value="r.useBooks" :aria-label="r.name+'自动使用帮派挑战书'" :disabled="preview||pending(r)" @change="act(r,'configure',{enabled:r.enabled,useBooks:!r.useBooks})">自动使用</el-checkbox><small v-if="r.bookTarget">目标 {{r.bookTarget.name}} · Lv.{{r.bookTarget.level}}</small><small v-else>查询状态后显示目标</small></td>
     <td><div class="inline">
      <button class="link" :disabled="preview||pending(r)||!r.ready" @click="act(r,'refresh')">查询状态</button>
      <el-button v-if="r.needsReview" type="warning" plain :disabled="preview||pending(r)" @click="act(r,'resolve')">核对后继续</el-button>

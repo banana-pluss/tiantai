@@ -9,8 +9,8 @@ for(const [time,open] of [["00:00:00",false],["07:59:59",false],["08:00:00",true
  assert(bossWindow(clock).next>clock);
 }
 const initial=()=>({todayTotalContrib:5,dailyContribLimit:200,challengeBookCount:3,
- bossList:[{id:1,name:"一号",unlocked:true,canChallenge:true,isFirstToday:true},
- {id:2,name:"二号",unlocked:true,canChallenge:true,isFirstToday:false}]});
+ bossList:[{id:1,name:"一号",level:10,unlocked:true,canChallenge:true,isFirstToday:true},
+ {id:2,name:"二号",level:20,unlocked:true,canChallenge:true,isFirstToday:false}]});
 let game=initial(),calls=[],lost=false,settleLost=false,cross=false;
 let state={},failStorage=false,ownerEnabled=true;
 const users={findById:()=>({enabled:ownerEnabled})};
