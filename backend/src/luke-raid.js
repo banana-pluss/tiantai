@@ -5,9 +5,11 @@ import { errorMessage, readJson, writeJsonAtomic } from "./utils.js";
 
 import { raidSession } from "./luke-session.js";
 
+import { readEntry } from "./luke-entry.js";
+import { changeTeam, roster, validateTeam } from "./luke-roster.js";
+
 const MAX_MEMBERS = 12;
 const VALID_TEAMS = new Set(["light", "dark"]);
-const OPEN_DAYS = new Set([0, 2, 4]); // 北京时间：周日、周二、周四
 
 function dateParts(now = Date.now()) {
   const parts = new Intl.DateTimeFormat("en-US", {
@@ -46,7 +48,7 @@ function runError(message, stage = "攻坚") {
   return { message: cleanText(message), stage, at: Date.now() };
 }
 
-export function lukeRaidService({ users, storage = null, dataFile, apiBase, networkForOwner, logger, now = Date.now, socketFactory = io }) {
+export function lukeRaidService({ users, storage = null, dataFile, apiBase, networkForOwner, logger, now = Date.now, socketFactory = io, fetchEntry = readEntry }) {
   const doc = storage?.globalDoc("lukeRaid") || null;
   let root = { users: {} };
   let updateQueue = Promise.resolve();
@@ -54,6 +56,8 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
   const active = new Map();
   const accountLocks = new Map();
   const changing = new Set();
+  const entries = new Map();
+  const querying = new Map();
   const save = async next => {
     if (doc) await doc.writeDocument(next);
     else await writeJsonAtomic(dataFile,next,0o600);
@@ -84,7 +88,12 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     const state = ownState(root, user?.id);
     const run = state.run || null;
     return {
-      members: (state.members || []).map(m => ({ ...publicMember(m), quota:quota(m) })),
+      members: (state.members || []).map(m => ({
+        ...publicMember(m), quota:quota(m), entry:entries.get(m.id) || null
+      })),
+      refreshing:querying.has(user.id),
+      presets:state.presets || [],
+      results:state.results || [],
       teamSizes: { light: Number(state.teamSizes?.light) || 0, dark: Number(state.teamSizes?.dark) || 0 },
       running: !!run && !["complete", "failed", "stopped"].includes(run.phase),
       canResume: !!active.get(run?.id)?.canSync,
@@ -123,12 +132,46 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     return service;
   }
   function quota(member) {
-    const today = dateParts(now()).date, week = weekKey(now());
-    const records = Object.values(root.users).flatMap(s => s.attempts || [])
-      .filter(entry => entry.week === week && entry.ids?.includes(String(member.userId)));
-    if (records.some(entry => entry.date === today)) return "今日已参战或待核对";
-    if (records.length >= 3) return "本周已达 3 次";
-    return "";
+    const key = String(member.userId);
+    if (accountLocks.has(key)) return "攻坚中";
+    if (Object.values(root.users).some(s => s.run?.phase === "paused" &&
+        s.attempts?.some(a => a.runId === s.run.id && a.ids?.includes(key)))) return "上场待核对";
+    const entry = entries.get(member.id);
+    return entry ? entry.reason : "待查询";
+  }
+  async function queryMembers(user, members) {
+    const queue = members.slice();
+    async function worker() {
+      while (queue.length && !stopped) {
+        const member = queue.shift();
+        let result;
+        try {
+          ensureUser(user);
+          result = await fetchEntry({
+            apiBase, member, now, network:networkForOwner(user.id) || {},
+            inUse:() => accountLocks.has(String(member.userId)),
+            persist:patch => updateUser(user.id, state => {
+              const current = state.members.find(m => m.id === member.id);
+              if (!current || current.token !== member.token) throw Error("账号已变化，请刷新");
+              Object.assign(current,patch);
+            })
+          });
+        } catch (e) {
+          const reason = errorMessage(e);
+          result = {reason:/HTTP \d{3}/.test(reason) ? "查询失败 · " + reason.match(/HTTP \d{3}/)[0]
+            : /超时|timeout/i.test(reason) ? "官网查询超时" : "查询失败，请检查登录或网络"};
+        }
+        if (getMember(user.id,member.id)) entries.set(member.id,{...result,at:now()});
+      }
+    }
+    await Promise.all([worker(),worker()]);
+  }
+  function refreshEntries(user) {
+    if (querying.has(user.id)) return querying.get(user.id);
+    const task = queryMembers(user,ownState(root,user.id).members)
+      .finally(() => querying.delete(user.id));
+    querying.set(user.id,task);
+    return task;
   }
   function ensureUser(user) {
     const current = users?.findById && user?.id ? users.findById(user.id) : user;
@@ -168,7 +211,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     };
     await updateUser(user.id, next => {
       if (next.members.some(m => String(m.userId) === String(userId))) throw Error("该游戏角色已在攻坚池");
-      for (const team of quota(member) ? [] : VALID_TEAMS) {
+      for (const team of VALID_TEAMS) {
         const rows = next.members.filter(m => m.team === team);
         if (rows.length >= next.teamSizes[team]) continue;
         member.team = team;
@@ -177,6 +220,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
       }
       next.members.push(member);
     });
+    await queryMembers(user,[member]);
     log(user.id, `攻坚账号已添加：${member.displayName}`);
     return userView(user);
   }
@@ -185,7 +229,12 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     await ensureIdle(user.id);
     const member = getMember(user.id, memberId);
     if (!member) throw Error("攻坚账号不存在");
-    await updateUser(user.id, (state) => { state.members = state.members.filter((item) => item.id !== memberId); });
+    await updateUser(user.id, state => {
+      const used = state.presets?.find(p => p.rows.some(r => r.id === memberId));
+      if (used) throw Error("请先修改或删除使用该账号的队伍「" + used.name + "」");
+      state.members = state.members.filter(item => item.id !== memberId);
+    });
+    entries.delete(memberId);
     log(user.id, `已移除攻坚账号：${member.displayName}`);
     return userView(user);
   }
@@ -203,6 +252,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     await updateUser(user.id, (state) => {
       const { light, dark } = state.teamSizes || {};
       const eligible = state.members.filter(m => !quota(m));
+      if (eligible.length < Number(light) + Number(dark)) throw Error("可挑战人数不足，已保留当前队伍");
       for (const m of state.members) { m.team = ""; m.captain = false; }
       eligible.forEach((member, index) => {
         member.team = index < Number(light) ? "light" : index < Number(light) + Number(dark) ? "dark" : "";
@@ -236,22 +286,10 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     });
     return userView(user);
   }
-  function openToday(nowValue = now()) { return OPEN_DAYS.has(dateParts(nowValue).weekday); }
   async function connectMember(user, member) {
     const network = networkForOwner(user.id) || {};
     if (network.proxy || network.bindIp) throw Error("当前攻坚 WebSocket 不支持绕过已配置的代理或绑定 IP；请先为面板用户设置直连网络出口");
-    let credentials = member;
-    const expires = Date.parse(member.expiresAt || "");
-    if (!member.token || (Number.isFinite(expires) && expires - now() < 30 * 60 * 1000)) {
-      const login = await passwordLogin(apiBase, member.username, member.password, network);
-      const refreshedId = login.user?.id ?? login.user?.userId ?? login.user?.uid;
-      if (String(refreshedId) !== String(member.userId)) throw Error("续登后角色身份不一致");
-      credentials = { ...member, token: login.token, expiresAt: login.expiresAt || member.expiresAt };
-      await updateUser(user.id, (state) => {
-        const current = state.members.find((item) => item.id === member.id);
-        if (current) Object.assign(current, credentials);
-      });
-    }
+    const credentials = member;
     const socketUrl = new URL(apiBase).origin;
     const socket = socketFactory(socketUrl, { transports: ["websocket", "polling"], reconnection: false, timeout: 12000 });
     const authenticated = new Promise((resolve, reject) => {
@@ -284,22 +322,25 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
   async function start(user,input) {
     await ensureIdle(user.id);
     if (stopped) throw Error("攻坚服务正在关闭");
-    const state = ownState(root, user.id);
-    const { light, dark } = state.teamSizes || {};
-    const total = Number(light) + Number(dark);
-    if (total < 2 || total > MAX_MEMBERS) throw Error("两队总人数必须为 2–12 人");
-    const members = state.members.filter((member) => VALID_TEAMS.has(member.team));
-    if (members.length !== total) throw Error(`已分组账号数需刚好匹配两队人数（当前 ${members.length}，设定 ${total}）；未分组账号可留作备用`);
-    for (const team of VALID_TEAMS) {
-      const teamMembers = members.filter((member) => member.team === team);
-      if (teamMembers.length !== Number(state.teamSizes[team])) throw Error(`${team === "light" ? "光" : "暗"}队人数与设定不符`);
-      if (teamMembers.filter((member) => member.captain).length !== 1) throw Error(`${team === "light" ? "光" : "暗"}队需要指定且只指定一名队长`);
-    }
-    if (!openToday()) throw Error("光暗核心攻坚仅在北京时间周二、周四、周日开放");
+    const selected = ownState(root,user.id).members.filter(m => VALID_TEAMS.has(m.team));
+    validateTeam(selected);
+    if (input.roster && JSON.stringify(roster(selected)) !== JSON.stringify(input.roster))
+      throw Error("分队已变化，请刷新后重新确认");
+    if (querying.has(user.id)) await querying.get(user.id);
+    await queryMembers(user,ownState(root,user.id).members.filter(m => VALID_TEAMS.has(m.team)));
+    ensureUser(user);
+    if (stopped) throw Error("攻坚服务正在关闭");
+    const state = ownState(root,user.id);
+    const members = state.members.filter(m => VALID_TEAMS.has(m.team));
+    validateTeam(members);
+    const preset = state.presets?.find(p => JSON.stringify(p.rows) === JSON.stringify(roster(members)));
     const today = dateParts(now()).date;
     const ids = members.map(m => String(m.userId));
-    if (new Set(ids).size !== total) throw Error("两队中有重复的游戏角色");
+    if (new Set(ids).size !== members.length) throw Error("两队中有重复的游戏角色");
     for (const member of members) {
+      const entry = entries.get(member.id);
+      if (!entry || now()-entry.at > 90000 || dateParts(entry.at).date !== today)
+        throw Error("本次查询已过期，请重新确认次数");
       const reason = quota(member);
       if (reason) throw Error(member.displayName + " · " + reason);
       if (accountLocks.has(String(member.userId))) throw Error("参战角色已在另一场攻坚中");
@@ -308,7 +349,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     if (!roomName) throw Error("请填写房间名称");
     const runId = id();
     const run = {
-      id:runId, phase:"connecting", message:"正在连接攻坚账号", roomId:"", roomName,
+      id:runId, teamName:preset?.name || "临时分队", phase:"connecting", message:"正在连接攻坚账号", roomId:"", roomName,
       startedAt:now(), updatedAt:now(), pendingActions:{}, nodes:[], startSent:false,
       members:members.map(m => ({id:m.id,name:m.displayName,team:m.team,captain:m.captain}))
     };
@@ -318,15 +359,24 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
       Object.assign(current.run,structuredClone(patch),{updatedAt:now(),message});
       if (patch.phase === "paused" && !("error" in patch)) current.run.error = null;
       if (record) current.history = [{at:now(),message,level:"info"},...(current.history || [])].slice(0,80);
+      if (patch.rewards) {
+        const result = {id:runId,roomName,teamName:run.teamName,at:now(),phase:patch.phase,rows:patch.rewards};
+        current.results = [result,...(current.results || []).filter(r => r.id !== runId)].slice(0,10);
+        delete current.run.rewards;
+      }
       if (undo) current.attempts = current.attempts.filter(a => a.runId !== runId);
     });
     const session = raidSession({
       members, run, now, update,
       connect: member => connectMember(user,member),
-      finish: async (phase,message) => {
-        try { await update({phase,message,completedAt:now(),error:null,pendingActions:{}},true); }
+      finish: async (phase,message,rewards) => {
+        try { await update({phase,message,rewards,completedAt:now(),error:null,pendingActions:{}},true); }
         catch (e) { logger?.error("lukeRaid",errorMessage(e)); }
         finally { release(runId); }
+        if (!stopped) {
+          if (querying.has(user.id)) await querying.get(user.id);
+          await refreshEntries(user);
+        }
       }
     });
     for (const key of ids) accountLocks.set(key,runId);
@@ -382,9 +432,18 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
   }
   async function operate(user,action,input={}) {
     ensureUser(user);
+    if (action === "refresh-entries" && !stopped && !changing.has(user.id)) {
+      refreshEntries(user).catch(e => logger?.error("lukeRaid",errorMessage(e)));
+      return userView(user);
+    }
     if (stopped || changing.has(user.id)) throw Error("正在处理上一项操作，请稍后再试");
     changing.add(user.id);
     try {
+      if (["save-team","load-team","delete-team"].includes(action)) {
+        await ensureIdle(user.id);
+        await updateUser(user.id,state => changeTeam(state,action,input,id));
+        return userView(user);
+      }
       if (action === "add") return await add(user,input);
       if (action === "remove") return await remove(user,String(input.memberId || ""));
       if (action === "team-sizes") return await setTeamSizes(user,input);
@@ -402,6 +461,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
   }
   async function removeUser(userId) {
     release(currentRun(userId)?.id);
+    for (const member of ownState(root,userId).members) entries.delete(member.id);
     const task = updateQueue.then(() => {
       const next = {...root,users:{...root.users}};
       delete next.users[String(userId)];
@@ -410,6 +470,6 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     updateQueue = task.catch(() => {});
     await task;
   }
-  const service = { init, view:userView, operate, stopAll, removeUser, openToday };
+  const service = { init, view:userView, operate, stopAll, removeUser };
   return service;
 }

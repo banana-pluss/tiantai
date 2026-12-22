@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { rewardTracker } from "./luke-rewards.js";
 import { errorMessage } from "./utils.js";
 import { teams, teamName, sameId, rosterMatches, raidSnapshot, completion, routePlan } from "./luke-route.js";
 
@@ -8,6 +9,8 @@ const check = (ok, message) => { if (!ok) throw Error(message); };
 // snapshots from other players. Each participant owns their own replay acknowledgement.
 export function raidSession({ members, run, connect, update, finish, now }) {
   const host = members.find(m => m.team === "light" && m.captain);
+  const rewards = rewardTracker(members);
+  let resultTimer, finalMap, ending = false;
   const sockets = new Map();
   const timers = new Set();
   const playback = new Set();
@@ -20,7 +23,7 @@ export function raidSession({ members, run, connect, update, finish, now }) {
   const captainSocket = team => sockets.get(members.find(m => m.team === team && m.captain).id);
   const owner = () => sockets.get(host.id);
   const connected = () => !closed && sockets.size === members.length && [...sockets.values()].every(s => s.connected);
-  const active = () => started && connected() && !paused && !failure;
+  const active = () => started && !ending && connected() && !paused && !failure;
   const matches = p => !p?.roomId || sameId(p.roomId,room?.id);
   function guard() {
     if (failure) throw failure;
@@ -28,6 +31,7 @@ export function raidSession({ members, run, connect, update, finish, now }) {
   }
   function close() {
     closed = true;
+    clearTimeout(resultTimer);
     waiting?.reject(Error("攻坚连接已结束"));
     clearInterval(poll);
     clearTimeout(scheduled);
@@ -50,7 +54,7 @@ export function raidSession({ members, run, connect, update, finish, now }) {
     await update({ phase: "paused", message: error ? errorMessage(error) : "路线已暂停，继续时将先同步官网状态" }, true);
   }
   function fault(error) {
-    if (closed) return;
+    if (closed || ending) return;
     if (failure) {
       waiting?.reject(Error(errorMessage(error)));
       return;
@@ -94,7 +98,12 @@ export function raidSession({ members, run, connect, update, finish, now }) {
     const reason = payload?.failReason || payload?.message || "官网返回攻坚失败";
     const message = outcome === "complete" ? "光暗核心攻坚已通关" : "攻坚失败 · " + errorMessage(reason);
     close();
-    finish(outcome,message).catch(() => {});
+    rewards.collect(payload);
+    finish(outcome,message,rewards.rows).catch(() => {});
+  }
+  function waitForResults() {
+    if (closed || !finalMap || timers.size || resultTimer) return;
+    resultTimer = setTimeout(() => settle(finalMap.outcome,finalMap.state),10000);
   }
   function onReplay(member, socket, battle) {
     if (!startSent || closed || !battle?.runId || !matches(battle)) return;
@@ -109,6 +118,7 @@ export function raidSession({ members, run, connect, update, finish, now }) {
     playback.add(key);
     const timer = setTimeout(() => {
       timers.delete(timer);
+      waitForResults();
       if (!closed && socket.connected) socket.emit("luke_playback_done", { ...roomId(), runId: battle.runId });
     }, Math.max(0,remaining));
     timers.add(timer);
@@ -124,7 +134,11 @@ export function raidSession({ members, run, connect, update, finish, now }) {
     if (outcome) {
       // Keep the sockets alive through the last replay. The definitive raid_complete
       // event may arrive only after the clients have acknowledged playback.
-      if (!timers.size) return settle(outcome,state);
+      // A terminal map can precede the reward event. Wait for the server's
+      // playerResults, but never invent drops or issue another combat command.
+      ending = true;
+      finalMap = {outcome,state};
+      waitForResults();
       received = now();
       latest = null;
       return;
@@ -149,11 +163,27 @@ export function raidSession({ members, run, connect, update, finish, now }) {
     for (const event of ["raid_prepare","raid_sync_state","luke_raid_state","luke_room_resolved"]) {
       socket.on(event, payload => {
         if (!startSent || closed || !matches(payload)) return;
+        rewards.collect(payload);
         const replays = raidSnapshot(payload)?.activeBattleReplays || payload?.activeBattleReplays;
         if (Array.isArray(replays)) for (const b of replays) onReplay(member,socket,{serverNow:payload.serverNow,...b});
         if (isHost) onState(payload);
       });
     }
+    socket.on("raid_complete", p => {
+      if (closed || !startSent || !matches(p)) return;
+      rewards.collect(p);
+      const outcome = completion(p) || (Array.isArray(p?.playerResults) ? "complete" : null);
+      if (!outcome) {
+        if (isHost && !ending) fault("官网已结束攻坚，未确认胜负，请核对结算");
+        return;
+      }
+      if (isHost || !ending || finalMap) {
+        finalMap = null;
+        ending = true;
+        clearTimeout(resultTimer);
+        resultTimer = setTimeout(() => settle(outcome,p),1000);
+      }
+    });
     if (!isHost) return;
     socket.on("game_room_updated", p => {
       if (!sameId(p?.room?.id,room?.id) || closed) return;
@@ -170,13 +200,7 @@ export function raidSession({ members, run, connect, update, finish, now }) {
       if (matches(p) && members.some(m => sameId(m.userId,p.playerId))) fault("队员已离开房间，请核对官网");
     });
     socket.on("game_room_closed", p => {
-      if (room && matches(p)) fault("官网房间已关闭，请核对结算");
-    });
-    socket.on("raid_complete", p => {
-      if (!startSent || !matches(p)) return;
-      const outcome = completion(p) || (Array.isArray(p?.playerResults) ? "complete" : null);
-      if (outcome) settle(outcome,p);
-      else fault("官网已结束攻坚，未确认胜负，请核对结算");
+      if (!ending && room && matches(p)) fault("官网房间已关闭，请核对结算");
     });
   }
 
@@ -357,7 +381,7 @@ export function raidSession({ members, run, connect, update, finish, now }) {
   }
   return {
     start, sync, pause, close,
-    get canSync() { return started && connected(); },
+    get canSync() { return started && !ending && connected(); },
     get created() { return createSent; },
     get startSent() { return startSent; },
     get closed() { return closed; }
