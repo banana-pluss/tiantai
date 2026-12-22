@@ -1,0 +1,365 @@
+import crypto from "node:crypto";
+import { errorMessage } from "./utils.js";
+import { teams, teamName, sameId, rosterMatches, raidSnapshot, completion, routePlan } from "./luke-route.js";
+
+const check = (ok, message) => { if (!ok) throw Error(message); };
+
+// One controller per room. Only the host stream drives routes, avoiding out-of-order
+// snapshots from other players. Each participant owns their own replay acknowledgement.
+export function raidSession({ members, run, connect, update, finish, now }) {
+  const host = members.find(m => m.team === "light" && m.captain);
+  const sockets = new Map();
+  const timers = new Set();
+  const playback = new Set();
+  const roomId = () => ({ roomId: room?.id });
+  let room, failure, closed = false, paused = false, started = false, startSent = false;
+  let waiting, poll, scheduled, driving = false, dirty = false;
+  let latest, received = 0, serverNow = 0, lastServerTime = 0;
+  let pending = run.pendingActions || {};
+  let lastProgress = "", progressAt = now(), sharedWait = null;
+  const captainSocket = team => sockets.get(members.find(m => m.team === team && m.captain).id);
+  const owner = () => sockets.get(host.id);
+  const connected = () => !closed && sockets.size === members.length && [...sockets.values()].every(s => s.connected);
+  const active = () => started && connected() && !paused && !failure;
+  const matches = p => !p?.roomId || sameId(p.roomId,room?.id);
+  function guard() {
+    if (failure) throw failure;
+    check(!closed && !paused, "攻坚流程已中止");
+  }
+  function close() {
+    closed = true;
+    waiting?.reject(Error("攻坚连接已结束"));
+    clearInterval(poll);
+    clearTimeout(scheduled);
+    for (const timer of timers) clearTimeout(timer);
+    for (const socket of sockets.values()) socket.disconnect();
+    sockets.clear();
+  }
+  function recordFailure(error) {
+    paused = true;
+    failure = Error(errorMessage(error));
+    waiting?.reject(failure);
+    return failure;
+  }
+  async function pause(error) {
+    if (closed) return;
+    paused = true;
+    clearTimeout(scheduled);
+    scheduled = null;
+    clearInterval(poll);
+    await update({ phase: "paused", message: error ? errorMessage(error) : "路线已暂停，继续时将先同步官网状态" }, true);
+  }
+  function fault(error) {
+    if (closed) return;
+    if (failure) {
+      waiting?.reject(Error(errorMessage(error)));
+      return;
+    }
+    const reason = recordFailure(error);
+    if (started) pause(reason).catch(() => close());
+  }
+  function signal() {
+    if (waiting?.ready()) waiting.resolve();
+  }
+  function until(ready, message, send) {
+    check(!closed && !waiting, "房间正在处理上一条指令");
+    return new Promise((resolve, reject) => {
+      const done = (fn, arg) => {
+        clearTimeout(timer);
+        waiting = null;
+        fn(arg);
+      };
+      const timer = setTimeout(() => done(reject, Error(message)), 12000);
+      waiting = { ready, resolve: () => done(resolve), reject: err => done(reject, err) };
+      try { send(); signal(); } catch (e) { if (waiting) done(reject,e); }
+    });
+  }
+  async function command(socket, event, response, data, accept) {
+    let result;
+    const receive = p => { if (accept(p)) { result = p; signal(); } };
+    socket.on(response, receive);
+    try {
+      await until(() => !!result, event + " 未收到确认，请核对房间", () => {
+        guard();
+        check(socket.connected, "队员已掉线");
+        socket.emit(event, data);
+      });
+      guard();
+      return result;
+    } finally { socket.off(response, receive); }
+  }
+
+  function settle(outcome, payload) {
+    if (closed) return;
+    const reason = payload?.failReason || payload?.message || "官网返回攻坚失败";
+    const message = outcome === "complete" ? "光暗核心攻坚已通关" : "攻坚失败 · " + errorMessage(reason);
+    close();
+    finish(outcome,message).catch(() => {});
+  }
+  function onReplay(member, socket, battle) {
+    if (!startSent || closed || !battle?.runId || !matches(battle)) return;
+    if (battle.squadIds?.length && !battle.squadIds.includes(member.team)) return;
+    if (!battle.completed && !battle.failed) return;
+    const key = member.id + ":" + battle.runId;
+    if (playback.has(key)) return;
+    const duration = Number(battle.playbackMs || 4000);
+    const end = Number(battle.playbackStartedAt || battle.serverNow || now()) + duration;
+    const remaining = end - Number(battle.serverNow || now());
+    if (!(duration > 0) || !Number.isFinite(remaining) || remaining > 2147483000) return;
+    playback.add(key);
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      if (!closed && socket.connected) socket.emit("luke_playback_done", { ...roomId(), runId: battle.runId });
+    }, Math.max(0,remaining));
+    timers.add(timer);
+  }
+  function onState(payload) {
+    if (closed || !startSent || !matches(payload)) return;
+    const state = raidSnapshot(payload);
+    if (!state || !matches(state)) return;
+    const timestamp = Number(payload.serverNow || state.serverNow || 0);
+    if (timestamp && timestamp < lastServerTime) return;
+    if (timestamp) lastServerTime = timestamp;
+    const outcome = completion(state);
+    if (outcome) {
+      // Keep the sockets alive through the last replay. The definitive raid_complete
+      // event may arrive only after the clients have acknowledged playback.
+      if (!timers.size) return settle(outcome,state);
+      received = now();
+      latest = null;
+      return;
+    }
+    if (!rosterMatches(members, state.squads)) return fault("官网战斗分队或队长与设置不符，已停止推进");
+    latest = state;
+    received = now();
+    serverNow = timestamp || received;
+    signal();
+    schedule();
+  }
+  function attach(member, socket) {
+    const isHost = member.id === host.id;
+    const reject = e => {
+      if (!matches(e) || closed) return;
+      fault(member.displayName + " · " + errorMessage(e));
+    };
+    socket.on("game_error", reject);
+    socket.on("raid_error", reject);
+    socket.on("disconnect", () => fault(member.displayName + " 已掉线，官网远征不支持断线重连，请核对本局"));
+    socket.on("luke_room_battle_started", p => onReplay(member,socket,p));
+    for (const event of ["raid_prepare","raid_sync_state","luke_raid_state","luke_room_resolved"]) {
+      socket.on(event, payload => {
+        if (!startSent || closed || !matches(payload)) return;
+        const replays = raidSnapshot(payload)?.activeBattleReplays || payload?.activeBattleReplays;
+        if (Array.isArray(replays)) for (const b of replays) onReplay(member,socket,{serverNow:payload.serverNow,...b});
+        if (isHost) onState(payload);
+      });
+    }
+    if (!isHost) return;
+    socket.on("game_room_updated", p => {
+      if (!sameId(p?.room?.id,room?.id) || closed) return;
+      room = { ...room, ...p.room };
+      signal();
+    });
+    socket.on("game_player_ready_changed", p => {
+      if (!matches(p) || !room || closed) return;
+      const player = room.players?.find(m => sameId(m.id,p.playerId));
+      if (player) player.isReady = p.isReady;
+      signal();
+    });
+    socket.on("game_player_left", p => {
+      if (matches(p) && members.some(m => sameId(m.userId,p.playerId))) fault("队员已离开房间，请核对官网");
+    });
+    socket.on("game_room_closed", p => {
+      if (room && matches(p)) fault("官网房间已关闭，请核对结算");
+    });
+    socket.on("raid_complete", p => {
+      if (!startSent || !matches(p)) return;
+      const outcome = completion(p) || (Array.isArray(p?.playerResults) ? "complete" : null);
+      if (outcome) settle(outcome,p);
+      else fault("官网已结束攻坚，未确认胜负，请核对结算");
+    });
+  }
+
+  function schedule() {
+    if (!active() || !latest) return;
+    if (driving) { dirty = true; return; }
+    if (scheduled) return;
+    scheduled = setTimeout(async () => {
+      scheduled = null;
+      if (!active() || !latest) return;
+      driving = true;
+      try { await drive(); }
+      catch (error) { fault(error); }
+      finally {
+        driving = false;
+        if (dirty) { dirty = false; schedule(); }
+      }
+    }, 150);
+  }
+  function mapNodes(snapshot) {
+    return snapshot.mapInstance.nodes.map(n => ({
+      id: String(n.id), name: String(n.name || n.id).slice(0,80), owner: n.owner,
+      status: n.battleStatus || n.status, cleared: !!n.cleared
+    }));
+  }
+  async function drive() {
+    const snapshot = latest;
+    const plan = routePlan(snapshot, pending, serverNow + now() - received, now());
+    const nodes = mapNodes(snapshot);
+    const firstAck = nodes.find(n => n.owner === "shared" && !n.cleared &&
+      Object.keys(snapshot.sharedConfirmations?.[n.id] || {}).length === 1);
+    if (sharedWait && plan.commands.some(c => sameId(c.node.id, sharedWait.id)) && firstAck?.id !== sharedWait.id) {
+      throw Error("双队确认已失效，请核对官网后再继续");
+    }
+    if (!firstAck) sharedWait = null;
+    else if (firstAck.id !== sharedWait?.id) sharedWait = { id:firstAck.id, at:now() };
+    else check(now() - sharedWait.at < 30000, "双队确认已超时，请核对王座协议和队伍状态");
+    const progress = JSON.stringify([nodes,snapshot.sharedConfirmations,snapshot.phase2Puzzle?.protocol?.id]);
+    const changed = progress !== lastProgress;
+    if (changed) { lastProgress = progress; progressAt = now(); }
+    if (!plan.commands.length && !changed && now() - progressAt > 90000 &&
+        !Object.values(snapshot.squadBusyUntil || {}).some(t => t > serverNow)) {
+      throw Error("路线超过 90 秒没有进展，请核对官网战况");
+    }
+    const message = plan.commands.length ? plan.commands.map(({team,node}) =>
+      teamName(team) + "申请进入 " + (node.name || node.id)).join(" · ") :
+      plan.message || "同步路线 · 已完成 " + nodes.filter(n => n.cleared).length + "/" + nodes.length;
+    const next = plan.pending;
+    for (const { team,node } of plan.commands) {
+      next[node.id + ":" + team] = {nodeId:String(node.id),team:node.owner,captainTeam:team,at:now()};
+    }
+    if (!changed && !plan.commands.length && JSON.stringify(next) === JSON.stringify(pending)) return;
+    await update({ nodes, pendingActions:next, message }, !!plan.commands.length);
+    pending = next;
+    if (closed) return;
+    if (!active() || snapshot !== latest) {
+      // A newer map arrived during persistence. Discard only commands not yet sent.
+      for (const {team,node} of plan.commands) delete pending[node.id + ":" + team];
+      await update({ pendingActions:pending });
+      return;
+    }
+    for (const {team,node} of plan.commands) {
+      guard();
+      captainSocket(team).emit("luke_start_node", { ...roomId(), nodeId:node.id });
+    }
+  }
+  function watch() {
+    clearInterval(poll);
+    progressAt = now();
+    poll = setInterval(() => {
+      if (!active()) return;
+      if (now() - (received || progressAt) > 20000) return fault("未收到官网地图状态，已暂停，请查询房间");
+      if (now() - received >= 4000) owner().emit("raid_sync",roomId());
+    }, 2000);
+  }
+  async function sync(resume = false) {
+    check(started && connected(), "远征连接已结束或尚未开战，无法同步");
+    if (resume) check(paused, "请先暂停当前路线");
+    const before = latest;
+    await until(() => latest && latest !== before, "官网地图同步超时", () => owner().emit("raid_sync",roomId()));
+    check(connected(), "房间已断开");
+    if (!resume && paused) {
+      await update({nodes:mapNodes(latest)});
+      return;
+    }
+    if (resume) {
+      routePlan(latest, pending, serverNow + now() - received, now());
+      failure = null;
+      sharedWait = null;
+      await update({ phase:"running", nodes:mapNodes(latest), message:"已重新核对分队，继续自动路线", error:null },true);
+      if (failure || closed) throw failure || Error("房间已断开");
+      paused = false;
+      if (active()) { watch(); schedule(); }
+    }
+  }
+  function checkLobby() {
+    check(room?.gameType === "raid" && room.raidVersion === "luke" &&
+      (room.lukeDifficulty ?? room.raidDifficulty) === "hard" && room.lukeAntuenBonusEnabled,
+      "官网未确认困难光暗核心和安图恩奖励，未启动");
+    check(room.players?.length === members.length && members.every(m =>
+      room.players.some(p => sameId(p.id,m.userId))), "房间成员与选定名单不符");
+  }
+  async function prepare() {
+    const socket = owner();
+    checkLobby();
+    await update({phase:"assigning",message:"正在核对光暗分队和队长"});
+    guard();
+    const assigned = () => rosterMatches(members,room.lukeTeams,true,false);
+    const configured = () => rosterMatches(members,room.lukeTeams,true);
+    await until(assigned, "官网未确认光暗分队", () => {
+      for (const member of members) {
+        if (room.lukeTeams?.[member.team]?.some(m => sameId(m.userId,member.userId))) continue;
+        socket.emit("luke_assign_team", { ...roomId(), targetUserId:member.userId, team:member.team });
+      }
+    });
+    guard();
+    await until(configured, "官网未确认两队队长", () => {
+      for (const team of teams) {
+        const captain = members.find(m => m.team === team && m.captain);
+        if (room.lukeTeams[team].some(m => m.isCaptain && sameId(m.userId,captain.userId))) continue;
+        socket.emit("luke_set_captain", { ...roomId(), targetUserId:captain.userId, team });
+      }
+    });
+    await update({phase:"readying",message:"等待全部队员准备完成"});
+    guard();
+    const ready = m => m.id === host.id || room.players.some(p => sameId(p.id,m.userId) && p.isReady);
+    await until(() => members.every(ready), "官网未确认全员准备", () => {
+      for (const m of members) if (!ready(m)) sockets.get(m.id).emit("game_player_ready",
+        { ...roomId(), userId:m.userId, isReady:true });
+    });
+    guard();
+    await update({phase:"starting",message:"全员就绪，正在启动攻坚",startSent:true});
+    guard();
+    checkLobby();
+    check(configured() && members.every(ready) && connected(), "分队或准备状态已变化，未启动");
+    startSent = true;
+    const event = await command(socket,"game_start","game_started",{ ...roomId(),userId:host.userId },
+      p => matches(p) && (!p.gameType || p.gameType === "raid"));
+    if (!latest) onState(event.gameData);
+    guard();
+    await update({phase:"running",message:"困难攻坚已启动，正在同步地图",confirmedStart:true},true);
+    guard();
+    started = true;
+    watch();
+    owner().emit("raid_sync",roomId());
+    schedule();
+  }
+
+  let createSent = false;
+  async function start() {
+    for (const member of members) {
+      guard();
+      const socket = await connect(member);
+      if (closed || failure) { socket.disconnect(); guard(); }
+      sockets.set(member.id,socket);
+      attach(member,socket);
+    }
+    await update({phase:"creating",message:"正在创建困难房间"});
+    guard();
+    check(connected(), "队员连接已断开");
+    const password = crypto.randomBytes(9).toString("base64url");
+    createSent = true;
+    const created = await command(owner(),"game_create_room","game_room_created",{
+      userId:host.userId, username:host.username, roomName:run.roomName, gameType:"raid", betAmount:0,
+      maxPlayers:members.length, raidVersion:"luke", raidDifficulty:"hard", lukeAntuenBonusEnabled:true,
+      roomPassword:password
+    },p => !!p?.room?.id);
+    room = created.room;
+    await update({roomId:room.id,phase:"joining",message:"正在加入困难房间"});
+    for (const m of members) {
+      if (m.id === host.id) continue;
+      const joined = await command(sockets.get(m.id),"game_join_room","game_room_joined",{
+        ...roomId(),userId:m.userId,username:m.username,experience:Number(m.gameLobbyExp)||0,roomPassword:password
+      },p => sameId(p?.room?.id,room.id));
+      room = { ...room,...joined.room };
+    }
+    await prepare();
+  }
+  return {
+    start, sync, pause, close,
+    get canSync() { return started && connected(); },
+    get created() { return createSent; },
+    get startSent() { return startSent; },
+    get closed() { return closed; }
+  };
+}
