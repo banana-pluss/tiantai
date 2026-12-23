@@ -345,6 +345,7 @@ ApiClient.prototype.request=async function(method,path,o){
      assert '3 / 4' in pg.locator('.dungeon .team').inner_text()
      assert '剩余需 70 体力 · 缺 35' in pg.locator('.dungeon .budget').inner_text()
      pg.locator('.dungeon .potion').click()
+     pg.get_by_label('游戏房间名',exact=True).fill('测试小分队')
      pg.locator('.dungeon .pair .el-select').last.click()
      pg.locator('.el-select-dropdown__item:visible').filter(has_text='勇者').first.click()
      with pg.expect_response(lambda r:'/api/dungeon' in r.url and r.request.method=='POST') as raid:
@@ -354,6 +355,7 @@ ApiClient.prototype.request=async function(method,path,o){
      pg.reload()
      pg.wait_for_selector('.dungeon .team')
      assert '勇者' in pg.locator('.dungeon .team').inner_text()
+     assert pg.get_by_label('游戏房间名',exact=True).input_value()=='测试小分队'
      assert get('/api/dungeon',A)['teams']==[]
      pg.set_viewport_size({'width':390,'height':844})
      assert pg.evaluate("document.documentElement.scrollWidth<=innerWidth"),'dungeon'

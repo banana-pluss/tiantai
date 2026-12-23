@@ -5,7 +5,7 @@ import {passwordLogin} from "./account-login.js";
 import {readGameStatus} from "./luke-entry.js";
 import {connectLobby} from "./game-lobby.js";
 import {io} from "./luke-socket-client.js";
-import {runDungeon} from "./dungeon-room.js";
+import {dungeonSession,defaultRoomName} from "./dungeon-room.js";
 import {prepareDungeonEngine} from "./boss-engine.js";
 import {ApiClient} from "./api-client.js";
 import {Signer} from "./signer.js";
@@ -85,8 +85,8 @@ function privateApi(m,apiBase,logger){
   return new ApiClient({apiBase,logger,signer:new Signer(m),network:m.network,store:{get:()=>clock}});
 }
 export async function dungeonService({users,storage,dataFile,available,networkForOwner,logger,apiBase,
-    timer=true,now=Date.now,login=passwordLogin,read=readGameStatus,makeApi=privateApi,room=runDungeon,
-    prepare=room===runDungeon?prepareDungeonEngine:null,delay=sleep,socketFactory=io}){
+    timer=true,now=Date.now,login=passwordLogin,read=readGameStatus,makeApi=privateApi,room,
+    prepare=room?null:prepareDungeonEngine,delay=sleep,socketFactory=io}){
   const file=storage?.globalDoc("dungeon")??dataFile;
   let root=await readJson(file,{}),tail=Promise.resolve(),stopping=false;
   const active=new Map(),editing=new Set(),locks=new Set(),reservations=new Set();
@@ -124,7 +124,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
       return {...m,status:m.ready&&cached?.username===m.username?cached?.status:undefined};
     });
     return {members,types,difficulties,normal:Object.keys(normal),refreshing:refreshing.has(user.id),
-      revision:s.revision,teams:s.teams.map(({identities,...team})=>team),history:s.history,
+      revision:s.revision,teams:s.teams.map(({identities,...team})=>({...team,defaultRoom:defaultRoomName(team.id)})),history:s.history,
       active:!!job,jobId:job?.id,review:s.history[0]?.state==="review"};
   }
   function remember(user,key,username,status){
@@ -187,7 +187,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
   }
   async function execute(user,team,job,scheduled){
     const id=user.id,day=chinaDateKey(now()),signal=job.controller.signal;
-    const row={id:job.id,at:now(),team:team.name,type:team.type,difficulty:team.difficulty,
+    const row={id:job.id,at:now(),team:team.name,roomName:team.roomName||defaultRoomName(team.id),type:team.type,difficulty:team.difficulty,
       state:"running",stage:"检查队伍资格",scheduled,rounds:0,results:[],players:[]};
     const save=patch=>update(id,s=>{
       check(s.history[0]?.id===job.id,"任务记录已变更");
@@ -198,6 +198,8 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
       s.history.unshift(row);s.history.length=Math.min(30,s.history.length);
     });
     let held=[],previous=null,rounds=0;
+    const session=room?null:dungeonSession({save,signal,engine:prepare,
+      connect:m=>connectLobby(apiBase,m,m.network,socketFactory,true)});
     const doses=new Map();
     function guard(){
       check(!signal.aborted&&!stopping,"已停止");
@@ -242,7 +244,9 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           await save({players:players(),state:"done",stage});
           return;
         }
-        const validate=()=>{guard();for(const m of members)m.valid?.();};
+        const roundTeam={...team,type};
+        const validate=()=>{guard();session?.guard();for(const m of members)m.valid?.();};
+        await session?.resume(roundTeam,members);
         const refresh=async()=>{
           for(const m of members){
             validate();
@@ -260,10 +264,10 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           remember(user,m.key,m.username,{entries:m.entries,stamina:m.stamina,cap:m.cap});
         }
         previous={type,values:members.map(m=>m.remaining)};
-        await save({players:players(),stage:"连接游戏大厅 · "+types[type]});
+        await save({players:players(),stage:(rounds?"原房间续战 · ":"连接游戏大厅 · ")+types[type]});
         validate();
-        const result=await room({team:{...team,type},members,save,signal,beforeStart:validate,
-          connect:m=>connectLobby(apiBase,m,m.network,socketFactory,true)});
+        const play=room??session.play;
+        const result=await play({team:roundTeam,members,save,signal,beforeStart:validate});
         const results=[{round:++rounds,type,at:now(),...result},...get(id).history[0].results].slice(0,20);
         await save({results,rounds,creating:false,stage:"本轮已结算，重新查询次数"});
         if(signal.aborted)throw Error("已停止");
@@ -273,7 +277,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
       const {creating,pendingPotion}=get(id).history[0];
       await save({state:creating||pendingPotion?"review":"stopped",stage:signal.aborted?
         "任务已停止"+(pendingPotion?"，请核对 "+pendingPotion:""):errorMessage(e).slice(0,160)});
-    }finally{held.forEach(x=>locks.delete(x));}
+    }finally{held.forEach(x=>locks.delete(x));session?.close();}
   }
   function launch(user,team,scheduled){
     const id=user.id;
@@ -339,7 +343,9 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           const startDay=prior?.enabled&&prior.time===t.time?prior.startDay:
             (clock(day,t.time)+60000<=time?chinaDateKey(time+86400000):day);
           const identities=Object.fromEntries(t.members.map(k=>[k,pool.find(m=>m.id===k).username]));
-          return {id:prior?.id||uuid(),name:String(t.name||"").trim().slice(0,24)||"第 "+(i+1)+" 队",identities,
+          const roomName=String(t.roomName??prior?.roomName??"").trim();
+          check(roomName.length<=20&&!/[\u0000-\u001f\u007f]/.test(roomName),"房间名最多 20 个字符，不能包含控制字符");
+          return {id:prior?.id||uuid(),roomName,name:String(t.name||"").trim().slice(0,24)||"第 "+(i+1)+" 队",identities,
             members:t.members,type:t.type,autoPotion:t.autoPotion===true,difficulty:t.difficulty,enabled:t.enabled,time:t.time,lastDay,startDay};
         });
         await edit(d=>{d.teams=teams;});

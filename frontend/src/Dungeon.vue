@@ -7,10 +7,10 @@ import {preview,request,message,confirmAction,fmt} from './core'
 type Entry={locked?:boolean;error?:string;remaining?:number;daily?:number|null;cost?:number;tickets?:number|null;ticketCost?:number}
 type Status={entries?:Record<string,Entry>;at:number;error?:string;energyError?:string;stamina?:number;cap?:number}
 type Member={id:string;name:string;username:string;private?:boolean;ready:boolean;status?:Status}
-type Team={id?:string;name:string;members:string[];type:string;difficulty:string;time:string;enabled:boolean;autoPotion?:boolean}
+type Team={id?:string;name:string;roomName?:string;defaultRoom?:string;members:string[];type:string;difficulty:string;time:string;enabled:boolean;autoPotion?:boolean}
 type Result={round:number;type?:string;at:number;floors:number|null;died:boolean;rewards:{name:string;items:string[];reported:boolean}[]}
 type Log={id:string;team:string;stage:string;at:number;state:string;scheduled:boolean;rounds:number;type:string;difficulty:string;
- current?:string;players:{name:string;remaining:number;tickets:number|null;used?:number;stamina?:number;needed?:number}[];results:Result[]}
+ current?:string;roomId?:string;roomName?:string;players:{name:string;remaining:number;tickets:number|null;used?:number;stamina?:number;needed?:number}[];results:Result[]}
 type View={members:Member[];teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Log[];
  normal:string[];refreshing:boolean;types:Record<string,string>;difficulties:Record<string,string>}
 const data=ref<View>(),teams=ref<Team[]>([]),revision=ref(''),tab=ref(0),dirty=ref(false)
@@ -146,6 +146,10 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
      <div class="toolbar"><el-input v-model="t.name" maxlength="24" :disabled="locked" aria-label="队伍名称" @input="dirty=true"/>
       <b>{{t.members.length}} / 4</b><button class="link danger" :disabled="locked" title="移除队伍，保存后生效" @click="teams.splice(i,1);dirty=true"><Trash2/></button>
      </div>
+     <label>游戏房间名
+      <el-input v-model="t.roomName" maxlength="20" clearable show-word-limit :disabled="locked" aria-label="游戏房间名"
+       :placeholder="t.defaultRoom||'留空默认使用天台秘境-六位编号'" @input="dirty=true"/>
+     </label>
      <label>队伍成员
       <el-select class="members" v-model="t.members" multiple filterable :multiple-limit="4" placeholder="选择 2～4 个账号" :disabled="locked" @change="dirty=true">
        <el-option v-for="m in data.members" :key="m.id" :value="m.id" :label="label(m)"/>
@@ -210,6 +214,7 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
    <p v-if="!data.history.length" class="empty">暂无挑战记录</p>
    <details v-for="(r,i) in data.history" :key="r.id" :open="i===0">
     <summary>{{summary(r)}} · {{r.rounds}} 轮 · {{r.scheduled?'定时':'手动'}}　{{fmt(r.at)}}</summary>
+    <p v-if="r.roomName">房间 {{r.roomName}} <small v-if="r.roomId">· {{r.roomId}}</small></p>
     <p :class="{danger:r.state==='review'||r.state==='stopped'}">{{r.stage}}</p>
     <div class="toolbar"><b v-if="r.current">{{data.types[r.current]}}</b><span v-for="m in r.players" :key="m.name">{{m.name}}　剩 {{m.remaining}} 次 {{m.tickets==null?'':' · '+m.tickets+' 票'}}{{m.used?' · 已用药 '+m.used+' 瓶':''}}</span></div>
     <div v-for="v in r.results" :key="v.round" class="round">

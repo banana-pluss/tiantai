@@ -22,12 +22,18 @@ function drops(packet,members) {
   });
 }
 
-export async function runDungeon({team,members,connect,save,signal,beforeStart=()=>{},engine=prepareDungeonEngine,delay=sleep,now=Date.now}) {
-  const calculate=await engine();
-  const sockets=[],joined=new Set(),leader=members[0];
-  let room,fault,prepared,started=false,submitted=false,complete;
+export function defaultRoomName(id){
+  return "天台秘境-"+id.slice(-6);
+}
+
+// One connection set per task, with a separate battle token for each round.
+export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,delay=sleep,now=Date.now}) {
+  const sockets=[],joined=new Set(),settled=new Set();
+  let room,fault,prepared,started=false,submitted=false,complete,reset=false,closed=false;
+  let initial,expectedType;
   const fail=message=>{fault??=Error(message);};
   function guard() {
+    check(!closed,"房间已关闭");
     if(signal.aborted)throw Error("任务已停止");
     if(fault)throw fault;
     check(sockets.every(s=>s.connected),"队员连接已断开");
@@ -45,15 +51,15 @@ export async function runDungeon({team,members,connect,save,signal,beforeStart=(
       await delay(120);
     }
   }
-  function listen(s,i) {
-    const m=members[i];
+  function listen(s,i,m) {
     function on(name,handle) {
       s.on(name,(p={})=>{
-        if(complete||fault||signal.aborted||p?.roomId!=null&&room&&!same(p.roomId,room.id))return;
+        if(closed||fault||signal.aborted||p?.roomId!=null&&room&&!same(p.roomId,room.id))return;
         try{handle(p);}catch(e){fault=e;}
       });
     }
     on("disconnect",()=>fail(m.name+" 连接断开"));
+    on("game_you_were_kicked",()=>fail(m.name+" 已被移出房间"));
     for(const event of ["game_error","team_dungeon_error"])on(event,p=>fail(m.name+" · "+String(p.message||"官网拒绝操作").slice(0,100)));
     on("game_room_joined",p=>{
       if(!same(p.room?.id,room?.id))return fail("加入的房间不符");
@@ -61,32 +67,53 @@ export async function runDungeon({team,members,connect,save,signal,beforeStart=(
     });
     if(i!==0)return;
     on("game_room_created",p=>{if(!room)room=p.room;});
-    on("game_room_updated",p=>{if(same(room?.id,p.room?.id))room=p.room;});
+    on("game_room_updated",p=>{
+      if(!same(room?.id,p.room?.id))return;
+      room=p.room;
+      if(submitted&&room.status==="waiting")reset=true;
+    });
+    on("game_room_reset",p=>{
+      if(!room||!same(p.roomId,room.id))return;
+      if(started&&!submitted)return fail("战斗中房间意外重置");
+      if(p.players?.length)room.players=p.players;
+      else for(const player of room.players)player.isReady=!!player.isHost;
+      room.status="waiting";
+      if(submitted)reset=true;
+    });
+    on("team_dungeon_type_changed",p=>{
+      if(p.dungeonType&&p.dungeonType!==expectedType)fail("秘境被意外切换");
+    });
     on("game_player_joined",p=>{
       if(same(room?.id,p.roomId)&&!room.players.some(x=>same(playerId(x),playerId(p.player))))room.players.push(p.player);
     });
-    for(const event of ["game_host_changed","game_player_left","game_room_closed","game_room_disbanded","team_dungeon_type_changed"])
+    for(const event of ["game_host_changed","game_player_left","game_room_closed","game_room_disbanded"])
       on(event,()=>{if(room)fail("房间或成员发生变化，已暂停");});
     on("game_player_ready_changed",p=>{
       const player=room?.players?.find(x=>same(playerId(x),p.playerId));
       if(player)player.isReady=p.isReady;
     });
     on("team_dungeon_prepare",p=>{
+      if(settled.has(p.battleToken))return;
       if(!started||!p.battleToken)return fail("未确认本轮战斗");
       if(prepared&&prepared.battleToken!==p.battleToken)return fail("战斗已变化");
       prepared??=p;
     });
-    on("team_dungeon_complete",p=>{if(submitted)complete=p;});
+    on("team_dungeon_complete",p=>{
+      if(submitted&&!complete&&(!p.battleToken||p.battleToken===prepared.battleToken))complete=p;
+    });
   }
-  try {
+  async function open(team,members){
+    initial=members;
+    const leader=members[0];
+    expectedType=team.type;
     for(const [i,m] of members.entries()){
       guard();
       const socket=await connect(m);
-      sockets.push(socket);listen(socket,i);
+      sockets.push(socket);listen(socket,i,m);
     }
     const roomPassword=randomBytes(10).toString("base64url");
     await save({stage:"队长创建密码房",creating:true});
-    send(0,"game_create_room",{userId:leader.userId,username:leader.username,roomName:"天台秘境-"+now().toString().slice(-6),
+    send(0,"game_create_room",{userId:leader.userId,username:leader.username,roomName:team.roomName||defaultRoomName(team.id),
       gameType:"team_dungeon",roomPassword,betAmount:0,maxPlayers:4,dungeonType:team.type,difficulty:team.difficulty});
     await wait(()=>room,"建房超时");
     validate(room,team,[leader]);
@@ -97,6 +124,36 @@ export async function runDungeon({team,members,connect,save,signal,beforeStart=(
       await wait(()=>joined.has(i),m.name+" 入房超时");
       validate(room,team,members.slice(0,i+1));
     }
+  }
+  async function resume(team,members){
+    guard();
+    if(!room)return;
+    check(initial.length===members.length&&members.every((m,i)=>same(m.userId,initial[i].userId)&&m.token===initial[i].token),
+      "秘境队员或登录状态发生变化");
+    await save({stage:"等待原房间返回准备状态"});
+    await wait(()=>reset&&room.status==="waiting","官网未确认原房间可继续，已停止，未重新建房",20000);
+    validate(room,{...team,type:expectedType},members);
+    if(team.type!==expectedType){
+      expectedType=team.type;
+      await save({stage:"队长在原房间切换秘境"});
+      send(0,"team_dungeon_change_type",{dungeonType:expectedType});
+      await wait(()=>room.status==="waiting"&&room.dungeonType===expectedType,"原房间切换秘境未确认，已停止");
+    }
+    validate(room,team,members);
+  }
+  async function play({team,members,beforeStart=()=>{}}){
+    const calculate=await engine();
+    const reused=!!room;
+    if(!reused)await open(team,members);
+    else{
+      guard();
+      check(reset&&room.status==="waiting","房间尚未返回准备状态");
+      validate(room,team,members);
+      await save({creating:true,stage:"原房间重新准备"});
+    }
+    const leader=members[0];
+    prepared=complete=undefined;
+    started=submitted=reset=false;
     const ready=m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady);
     for(let i=1;i<members.length;i++)if(!ready(members[i]))send(i,"game_player_ready",{userId:members[i].userId,isReady:true});
     await wait(()=>members.slice(1).every(ready),"等待准备超时");
@@ -106,7 +163,8 @@ export async function runDungeon({team,members,connect,save,signal,beforeStart=(
     for(const p of room.players){
       const m=members.find(x=>same(x.userId,playerId(p)));
       if(m.cost>0){
-        const stamina=p.teamDungeonProfile?.stamina;
+        // The reset packet can still contain the profile from before a refill.
+        const stamina=reused?m.stamina:p.teamDungeonProfile?.stamina;
         if(stamina!=null&&Number(stamina)<m.cost){
           await save({creating:false});
           throw Error(m.name+" 体力不足，本次任务结束");
@@ -126,13 +184,19 @@ export async function runDungeon({team,members,connect,save,signal,beforeStart=(
     submitted=true;
     send(0,"team_dungeon_settle",{battleToken:prepared.battleToken,secure});
     await wait(()=>complete,"结算超时，请核对官网",45000);
-    return {rewards:drops(complete,members),floors:complete.floorsCleared??null,died:complete.died===true};
-  } finally {
+    settled.add(prepared.battleToken);
+    return {roomId:room.id,rewards:drops(complete,members),floors:complete.floorsCleared??null,died:complete.died===true};
+  }
+  function close(){
+    if(closed)return;
+    closed=true;
     for(let i=sockets.length-1;i>=0;i--){
       const s=sockets[i];
-      if(room&&s.connected&&(complete||!started)&&(i===0||joined.has(i)))
-        s.emit("game_leave_room",{roomId:room.id,userId:members[i].userId});
-      s.disconnect();
+      try{
+        if(room&&s.connected&&(complete||!started)&&(i===0||joined.has(i)))
+          s.emit("game_leave_room",{roomId:room.id,userId:initial[i].userId});
+      }finally{s.disconnect();}
     }
   }
+  return {resume,play,close,guard};
 }

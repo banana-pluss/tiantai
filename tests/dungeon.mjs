@@ -2,7 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import {EventEmitter} from "node:events";
 import {quota,dungeonService} from "../backend/src/dungeon.js";
-import {runDungeon} from "../backend/src/dungeon-room.js";
+import {dungeonSession,defaultRoomName} from "../backend/src/dungeon-room.js";
 import {nextDose,refilling} from "../backend/src/dungeon-stamina.js";
 import {connectLobby} from "../backend/src/game-lobby.js";
 
@@ -78,45 +78,99 @@ test("uncertain room survives restart and prevents automatic retry",async()=>{
   f.fail=false;f.stale=true;await f.tick();
   assert.equal(f.runs,2);assert.match(f.view().history[0].stage,/未减少/);
 });
-async function simulate(size,wrong=false,tired=false){
-  const members=Array.from({length:size},(_,i)=>({userId:i+1,name:"p"+i,username:"test",cost:2}));
-  let room,password,settles=0,starts=0;
+async function simulate(size,wrong=false,tired=false,mode="normal"){
+  const members=Array.from({length:size},(_,i)=>({userId:i+1,name:"p"+i,username:"test",cost:2,stamina:5}));
+  let room,password,settles=0,starts=0,creates=0,joins=0,changes=0,leaves=0,clock=0,ready=0;
   const sockets=members.map(m=>{
     const s=new EventEmitter();
     s.connected=true;s.disconnect=()=>{s.connected=false;};
     const player={id:m.userId,isHost:m.userId===1,teamDungeonProfile:{stamina:tired?1:5}};
     s.on("game_create_room",v=>{
+      creates++;assert.equal(v.roomName,"月光小队");
       password=v.roomPassword;
       room={id:"R",players:[player],hasPassword:!!password,gameType:v.gameType,dungeonType:v.dungeonType,difficulty:wrong?"king":v.difficulty};
       s.emit("game_room_created",{room});
     });
     s.on("game_join_room",v=>{
+      joins++;
       assert.equal(v.roomPassword,password);room.players.push(player);s.emit("game_room_joined",{room});
     });
-    s.on("game_player_ready",v=>sockets[0].emit("game_player_ready_changed",{playerId:v.userId,roomId:"R",isReady:true}));
+    s.on("game_player_ready",v=>{ready++;sockets[0].emit("game_player_ready_changed",{playerId:v.userId,roomId:"R",isReady:true});});
+    s.on("game_leave_room",()=>leaves++);
+    s.on("team_dungeon_change_type",v=>{
+      changes++;
+      assert.equal(v.roomId,"R");assert.equal(m.userId,1);
+      s.emit("team_dungeon_type_changed",v);
+      if(mode!=="unconfirmed"){
+        room={...room,dungeonType:v.dungeonType};
+        s.emit("game_room_updated",{room});
+      }
+    });
     s.on("game_start",()=>{
       starts++;
-      const payload={battleToken:"fixture",roomId:"R",teamFighters:members,dungeonType:"gold",difficulty:"brave"};
+      const payload={battleToken:"fixture"+starts,roomId:"R",teamFighters:members,dungeonType:room.dungeonType,difficulty:"brave"};
+      if(starts>1)s.emit("team_dungeon_prepare",{...payload,battleToken:"fixture1"});
       s.emit("team_dungeon_prepare",payload);s.emit("team_dungeon_prepare",payload);
     });
     s.on("team_dungeon_settle",v=>{
       settles++;assert.equal(v.secure,"calculated");
+      assert.equal(v.battleToken,"fixture"+starts);
+      if(starts>1)s.emit("team_dungeon_complete",{roomId:"R",battleToken:"fixture1"});
       s.emit("team_dungeon_complete",{roomId:"R",lootSummaries:[{userId:1,loot:[{name:"装备",quantity:2}]}]});
+      if(mode==="missing")return;
+      if(mode==="left"){s.emit("game_player_left",{roomId:"R"});return;}
+      if(starts===2){
+        room={...room,status:"waiting",players:room.players.map(p=>({...p,isReady:false}))};
+        s.emit("game_room_updated",{room});
+      }else s.emit("game_room_reset",{roomId:"R"});
     });
     return s;
   });
-  const task=runDungeon({team,members,connect:async m=>sockets[m.userId-1],save:async()=>{},
-    signal:new AbortController().signal,engine:async()=>async()=>"calculated"});
-  if(wrong)await assert.rejects(task,/难度/);
-  else if(tired)await assert.rejects(task,/体力不足/);
-  else assert.deepEqual((await task).rewards[0].items,["装备 ×2"]);
-  assert.equal(starts,wrong||tired?0:1);assert.equal(settles,starts);
+  const session=dungeonSession({connect:async m=>sockets[m.userId-1],save:async()=>{},
+    now:()=>clock,delay:async()=>{clock+=1000;},signal:new AbortController().signal,engine:async()=>async()=>"calculated"});
+  const round=async type=>{
+    const options={...team,type,roomName:"月光小队"};
+    await session.resume(options,members);
+    return session.play({team:options,members});
+  };
+  try{
+    if(wrong)await assert.rejects(round("gold"),/难度/);
+    else if(tired)await assert.rejects(round("gold"),/体力不足/);
+    else if(mode==="missing"||mode==="unconfirmed"){
+      await round("gold");await assert.rejects(round("platinum"),/未确认/);
+      assert.equal(starts,1);
+    }else if(mode==="left")await assert.rejects(round("gold"),/成员发生变化/);
+    else{
+      for(const key of ["gold","gold","platinum"]){
+        const result=await round(key);
+        assert.deepEqual(result.rewards[0].items,["装备 ×2"]);
+        assert.equal(result.roomId,"R");assert.equal(leaves,0);
+      }
+      assert.equal(starts,3);assert.equal(changes,1);assert.equal(ready,3*(size-1));
+    }
+  }finally{session.close();}
+  assert.equal(creates,1);assert.equal(settles,starts);
+  if(!wrong)assert.equal(joins,size-1);
   assert(sockets.every(s=>!s.connected));
 }
 test("password rooms, ready and single settlement for 2, 3 and 4 players",async()=>{
   for(const size of [2,3,4])await simulate(size);
   await simulate(2,true);
   await simulate(3,false,true);
+});
+test("no recreation if waiting, type or party cannot be confirmed",async()=>{
+  for(const mode of ["missing","unconfirmed","left"])await simulate(3,false,false,mode);
+});
+test("independent custom room names, stable defaults and clearing",async()=>{
+  const f=await fixture();
+  const v=await f.op("save",{teams:[{...team,roomName:"  一队  "},team]});
+  assert.equal(v.teams[0].roomName,"一队");
+  assert.equal(v.teams[1].defaultRoom,defaultRoomName(v.teams[1].id));
+  await f.restart();
+  assert.deepEqual(f.view().teams,v.teams);
+  await assert.rejects(f.op("save",{teams:[{...team,roomName:"a".repeat(21)}]}),/房间名/);
+  const edit=await f.op("save",{teams:[{...v.teams[0],roomName:""}]});
+  assert.equal(edit.teams[0].roomName,"");assert.equal(edit.teams[0].defaultRoom,v.teams[0].defaultRoom);
 });
 test("dungeon sockets keep the selected proxy and isolate connections",async()=>{
   const factory=(_,opts)=>{
@@ -129,7 +183,7 @@ test("dungeon sockets keep the selected proxy and isolate connections",async()=>
 
 const levels=["bronze","silver","gold","platinum","diamond","master","legend"];
 const ordinary={...team,type:"sequence",autoPotion:true};
-async function campaign(){
+async function campaign(overrides={}){
   const user={id:"u",enabled:true},rooms=[],uses=[],db={};
   const actors=[0,1].map(i=>({
     stamina:i?90:0,small:2,medium:1,large:2,
@@ -177,7 +231,7 @@ async function campaign(){
         a.stamina-=a.costs[j];assert.ok(a.stamina>=0);
       }
       return {rewards:[]};
-    }});
+    },...overrides});
   return {actors,rooms,uses,service,user,async run(t=ordinary){
     await service.operate(user,"save",{revision:"",teams:[t]});
     time+=60000;
@@ -247,4 +301,79 @@ test("never spends tickets in sequence or uses a potion with enough stamina for 
   };
   assert.match((await g.run()).stage,/不消耗门票/);
   assert.deepEqual(g.uses,[]);assert.deepEqual(g.rooms,[]);
+});
+test("45 missing with 2 small bottles: run two 15-point rounds without rounding both away",async()=>{
+  const f=await campaign();
+  for(const a of f.actors){
+    a.left=[0,0,0,0,3,0,0];a.costs[4]=15;
+    a.stamina=0;a.small=2;a.medium=a.large=0;
+  }
+  const log=await f.run();
+  assert.deepEqual(f.rooms,["diamond","diamond"]);
+  assert.equal(f.uses.length,4);
+  assert.match(log.stage,/没有可用.*背包 小瓶0/);
+});
+test("separates stock, daily allowance and overflow; no hard-coded ten bottle cutoff",async()=>{
+  const f=await campaign();
+  const a=f.actors[0];
+  a.small=99;a.limit=0;a.medium=a.large=0;
+  assert.match((await f.run()).stage,/今日额度已用完.*小瓶99（今日余 0）/);
+  const g=await campaign();
+  g.actors[1].left=[1,0,0,0,0,0,0];
+  assert.match((await g.run()).stage,/剩余只缺 10 点，最小可用药水恢复 20 点/);
+  const h=await campaign();
+  for(const m of h.actors){
+    m.left=[0,0,0,0,11,0,0];m.costs[4]=20;
+    m.stamina=0;m.small=m.limit=11;m.medium=m.large=0;
+  }
+  const log=await h.run();
+  assert.equal(log.state,"done");assert.equal(log.players[0].used,11);
+});
+test("do not spend a large bottle if the other member only has one playable round",async()=>{
+  const f=await campaign();
+  const [a,b]=f.actors;
+  a.small=0;b.small=b.medium=b.large=0;b.stamina=10;
+  const log=await f.run();
+  assert.match(log.stage,/避免溢出/);assert.deepEqual(f.uses,[]);
+});
+test("scheduled task refills and rotates tiers inside the same password room",async()=>{
+  let lobby,host,creates=0,rounds=0,connections=0,leaves=0;
+  const f=await campaign({room:undefined,apiBase:"https://fixture.invalid",prepare:async()=>async()=>"ok",
+    socketFactory(){
+      const s=new EventEmitter(),id=++connections;
+      s.connected=true;s.disconnect=()=>{s.connected=false;};
+      queueMicrotask(()=>s.emit("authenticated",{success:true}));
+      const player={id,isHost:id===1,teamDungeonProfile:{stamina:10}};
+      s.on("game_create_room",v=>{
+        creates++;host=s;
+        assert.match(v.roomName,/^天台秘境-[a-f0-9]{6}$/);
+        lobby={id:"one",players:[player],gameType:v.gameType,hasPassword:!!v.roomPassword,
+          difficulty:v.difficulty,dungeonType:v.dungeonType,status:"waiting"};
+        s.emit("game_room_created",{room:lobby});
+      });
+      s.on("game_join_room",()=>{lobby.players.push(player);s.emit("game_room_joined",{room:lobby});});
+      s.on("game_player_ready",()=>host.emit("game_player_ready_changed",{roomId:"one",playerId:id,isReady:true}));
+      s.on("team_dungeon_change_type",v=>{
+        lobby={...lobby,dungeonType:v.dungeonType};
+        s.emit("game_room_updated",{room:lobby});
+      });
+      s.on("game_start",()=>s.emit("team_dungeon_prepare",{battleToken:"t"+(++rounds),roomId:"one",
+        teamFighters:lobby.players.map(p=>({userId:p.id})),difficulty:lobby.difficulty,dungeonType:lobby.dungeonType}));
+      s.on("team_dungeon_settle",()=>{
+        for(const a of f.actors){
+          const j=levels.indexOf(lobby.dungeonType);
+          a.left[j]--;a.stamina-=a.costs[j];
+        }
+        s.emit("team_dungeon_complete",{roomId:"one"});
+        s.emit("game_room_reset",{roomId:"one"});
+      });
+      s.on("game_leave_room",()=>leaves++);
+      return s;
+    }});
+  f.actors[0].stamina=10;
+  const log=await f.run();
+  assert.equal(log.state,"done",log.stage);
+  assert.equal(creates,1);assert.equal(connections,2);assert.equal(leaves,2);
+  assert.equal(rounds,5);assert.equal(f.uses.length,2);
+  assert(log.results.every(result=>result.roomId==="one"));
 });
