@@ -179,11 +179,18 @@ async function main() {
     return accounts.find((item) => item.id === id) || null;
   }
 
-  /** 网络出口按面板用户配置：该用户名下所有游戏账号共用；无属主/旧布局用根 config.network */
+  /** 未指定独立出口时跟随面板用户，无属主/旧布局用根 config.network。 */
   function networkForOwner(ownerId) {
     const owner = ownerId ? users.findById(ownerId) : null;
     if (owner) return normalizeNetwork(owner.network || {});
     return normalizeNetwork(config.network || {});
+  }
+
+  function gameNetwork(acct, exit = acct.doc?.localExit) {
+    if (!exit) return networkForOwner(acct.owner);
+    if (exit.port === 0) return normalizeNetwork({});
+    if (!Number.isInteger(exit.port) || exit.port < 23000 || exit.port > 26999) throw Error("本机节点端口无效");
+    return normalizeNetwork({proxy:"socks5://127.0.0.1:"+exit.port});
   }
 
   function syncUserNetwork(userId, network) {
@@ -191,7 +198,10 @@ async function main() {
     if (!user) return;
     const normalized = normalizeNetwork(network || {});
     for (const acct of accounts) {
-      if (acct.owner === userId || (!acct.owner && user.role === "admin")) acct.api?.setNetwork(normalized);
+      if (!acct.doc?.localExit && (acct.owner === userId || (!acct.owner && user.role === "admin"))) {
+        acct.network = normalized;
+        acct.api?.setNetwork(normalized);
+      }
     }
   }
 
@@ -250,7 +260,7 @@ async function main() {
 
     let network;
     try {
-      network = networkForOwner(acct.owner);
+      network = gameNetwork(acct);
       acct.network = network;
     } catch (error) {
       acct.mode = "error";
@@ -514,14 +524,13 @@ async function main() {
       throw Error("账号数量已变化或正在签到，请刷新后重新确认");
     const change = async (owner) => {
       if (!count) return;
-      const network = networkForOwner(owner);
       const next = config.accounts.map(d => defs.includes(d) ? {...d,owner} : d);
       if (!storage) await writeJsonAtomic(configPath,{...config,accounts:next},0o640);
       config.accounts = next;
       for (const a of owned) {
         a.owner = owner;
-        a.network = network;
-        a.api?.setNetwork(network);
+        a.network = gameNetwork(a);
+        a.api?.setNetwork(a.network);
         applyNotifier(a);
       }
     };
@@ -532,7 +541,7 @@ async function main() {
       config.accounts = previous;
       for (const a of owned) {
         a.owner = target.id;
-        a.network = networkForOwner(target.id);
+        a.network = gameNetwork(a);
         a.api?.setNetwork(a.network);
         applyNotifier(a);
       }
@@ -637,7 +646,7 @@ async function main() {
       const password = String(input.password || "") || existing.password || "";
       if (!username || !password) throw new Error("该账号没有保存账号密码，请填写账号和密码");
       const apiBase = acct.runtime.apiBase || globalApiBase;
-      const network = networkForOwner(acct.owner || user.id);
+      const network = acct.doc?.localExit ? gameNetwork(acct) : networkForOwner(acct.owner || user.id);
       const secrets = await loginAndBind(apiBase, username, password, network);
       const merged = { ...existing, ...secrets, updatedAt: Date.now(), createdAt: existing.createdAt || Date.now() };
       await writeJsonAtomic(acct.secretsPath, merged, 0o600);
@@ -656,6 +665,22 @@ async function main() {
     },
     applyUserNetwork(userId, network) {
       syncUserNetwork(userId, network);
+    },
+    gameNetwork,
+    async setLocalExit(acct, exit) {
+      if (acct.legacy || acct.savingExit) throw Error("旧版单账号或正在保存，暂不能更改");
+      if (activity.busy.has(acct) || gangBoss.busy.has(acct)) throw Error("签到或帮派 Boss 执行中，请稍后重试");
+      acct.savingExit = true;
+      const old = acct.doc.localExit;
+      try {
+        acct.doc.localExit = exit;
+        await writeJsonAtomic(acct.docPath, acct.doc, 0o640);
+      } catch (e) {
+        acct.doc.localExit = old;
+        throw e;
+      } finally { acct.savingExit = false; }
+      acct.network = gameNetwork(acct);
+      acct.api?.setNetwork(acct.network);
     },
     listNotifyProfiles(user) {
       if (!user) throw new Error("请先登录面板");

@@ -80,7 +80,7 @@ try {
   await write(path.join(input,"config.json"),cfg);
   await write(path.join(input,"users.json"),{users:[{id:"stale"}]});
   await write(path.join(input,"notify-profiles.json"),{version:1,owners:{a:[]}});
-  await write(path.join(input,"egress-options.json"),[{label:"local",proxy:""}]);
+  await write(path.join(input,"egress-options.json"),[{label:"local",proxy:"socks5://127.0.0.1:23001"}]);
   const token=random();
   for(const a of accounts){
     const d=path.join(input,"accounts",a.id);
@@ -118,11 +118,16 @@ try {
   await assert.rejects(request("/api/me/theme",{theme:"invalid"}),/无效的主题/);
   await request("/api/me/theme",{theme:"night",id:"b"});
   await request("/api/gang-boss?account=acc0",{action:"configure",enabled:false,useBooks:true});
+  await request("/api/account/exit?account=acc0",{port:23001});
+  await request("/api/account/exit?account=acc1",{port:0});
   await request("/api/farm/control?account=acc0",{enabled:false});
   await request("/api/admin/users/delete",{id:"b",count:1,confirm:"test"});
   await stop();
   await start();
   assert.equal((await request("/api/me")).theme,"night");
+  assert.match((await request("/api/status?account=acc0")).exitSummary,/23001/);
+  assert.equal((await request("/api/status?account=acc1")).localExit.port,0);
+  assert.equal((await request("/api/status?account=acc2")).localExit,null);
   assert.equal((await request("/api/gang-boss")).rows.find(a=>a.id==="acc0").useBooks,true);
   await stop();
   assert.deepEqual(await readdir(active),["config.json"]);

@@ -52,6 +52,7 @@ const features=computed<Feature[]>(()=>{
    </div>
   </el-popover>
  </div>
+ <button class="exit-label" :title="account.exitSummary" @click="go('network',account.id)"><Globe2/>{{account.localExit?.label||('跟随默认 · '+(account.exitSummary||'未连接'))}}</button>
  <div class="feature-list">
   <button v-for="f in features" :key="f.id" :data-feature="f.id" :title="f.tip||f.info" @click="go(f.id,account.id)">
    <i :class="f.tone"><component :is="f.icon"/></i>
@@ -69,7 +70,10 @@ const features=computed<Feature[]>(()=>{
 </template>
 
 <style scoped>
-.account-card{padding:18px 19px 11px;font-variant-numeric:tabular-nums}
+.account-card{padding:18px 19px 11px;font-variant-numeric:tabular-nums;display:flex;flex-direction:column}
+.exit-label{color:var(--brand);font-size:12px;white-space:nowrap;text-align:left;overflow:hidden;text-overflow:ellipsis;margin-top:9px}
+.exit-label svg{width:14px;height:14px;vertical-align:middle;margin-right:5px}
+.account-card .shortcuts{margin-top:auto}
 .account-card:hover{box-shadow:0 5px 20px #34366d0c}
 .identity{gap:9px}
 .identity i{width:42px;height:42px;border-radius:13px}

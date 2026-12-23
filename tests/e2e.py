@@ -131,6 +131,7 @@ ApiClient.prototype.request=async function(method,path,o){
   if i in (0,2,3):
    state['gangBoss']=dict(identity=a['id'],date=day,contribution={0:80,2:150,3:0}[i],limit=150)
   (path/'state.json').write_text(json.dumps(state))
+ (d/'egress-options.json').write_text(json.dumps([{'label':'模拟节点','proxy':'socks5://127.0.0.1:23001'}]))
  for preview in (True,False):
   with socket.socket() as sock:
    sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -178,10 +179,30 @@ ApiClient.prototype.request=async function(method,path,o){
    assert get('/api/me',admin)['ownedCount']==2
    assert [u['accountCount'] for u in get('/api/admin/users',admin)['users']]==[2,1,2,8]
    if preview:
+    get('/api/account/exit?account=acc3',admin,{'port':23001},403)
     get('/api/farm/control?account=acc14',admin,{'enabled':False},403)
     print("PASS preview 13/1/2/8, logs, read-only and admin identity checks",flush=True)
     continue
    print('PASS full panel 13/1/2/8, overview, status, individual logs and date filters',flush=True)
+   get('/api/account/exit?account=acc3',B,{'port':23001},404)
+   get('/api/account/exit',admin,{'port':23001},404)
+   get('/api/account/exit?account=acc3',A,{'port':23002},400)
+   get('/api/account/exit?account=acc3',A,{'port':'23001'},400)
+   get('/api/account/exit?account=acc2',admin,{'port':23001})
+   def route(account):
+    return get('/api/status?account='+account,admin)['exitSummary']
+   assert '23001' in route('acc2') and '直连' in route('acc6')
+   get('/api/account/exit?account=acc6',admin,{'port':0})
+   get('/api/me/network',admin,{'proxy':'socks5://127.0.0.1:23000','bindIp':''})
+   assert '23001' in route('acc2') and '直连' in route('acc6')
+   get('/api/account/exit?account=acc6',admin,{'port':None})
+   assert '23000' in route('acc6')
+   get('/api/me/network',admin,{'proxy':'','bindIp':''})
+   assert '23001' in route('acc2') and '直连' in route('acc6')
+   assert get('/api/status?account=acc2',admin)['localExit']==dict(label='模拟节点',port=23001)
+   assert get('/api/status?account=acc6',admin)['localExit'] is None
+   assert get('/api/account/exit?account=acc2',admin,{'port':None})['exit'] is None
+   print("PASS per-account exits, permissions, allowlist, inheritance",flush=True)
    assert get('/api/me',admin)['maxAccounts'] is None
    assert get('/api/me',A)['maxAccounts']==12
    path='/api/admin/users/delete'
@@ -339,9 +360,20 @@ ApiClient.prototype.request=async function(method,path,o){
      pg.click('[data-tab=notify]')
      pg.wait_for_selector('#notifySave')
      pg.click('[data-tab=network]')
+     pg.locator('.el-select').filter(has=pg.locator('#gameExit')).click()
+     pg.locator('.el-select-dropdown__item:visible').filter(has_text='模拟节点').first.click()
+     with pg.expect_response(lambda r:'/api/account/exit?' in r.url) as saved:
+      pg.click('#saveGameExit')
+     assert saved.value.ok
+     pg.wait_for_selector('label b:text("模拟节点")')
+     screenshot('account-network')
      with pg.expect_response(lambda r:'/api/admin/users/network' in r.url) as net:
-      pg.get_by_text('保存网络出口').click()
+      pg.get_by_text('保存用户默认出口',exact=True).click()
+      pg.locator('.el-message-box:visible .el-button--primary').click()
      assert net.value.ok
+     assert get('/api/status?account=acc3',A)['localExit']['port']==23001
+     assert json.loads((d/'accounts/acc3/config.json').read_text())['localExit']['port']==23001
+     get('/api/account/exit?account=acc3',A,{'port':None})
      pg.click('[data-tab=logs]')
      with pg.expect_download() as result:pg.get_by_text('导出',exact=True).click()
      assert result.value.suggested_filename.endswith('.txt')

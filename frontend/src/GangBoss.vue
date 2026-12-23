@@ -53,9 +53,9 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
      <span class="status" :class="{ready:r.ready&&r.enabled&&!r.resting&&!r.needsReview,error:r.needsReview}">
       {{pending(r)?'处理中':r.checking?'自动核对中':r.needsReview?'需人工核对':!r.ready?'请启用并登录':r.resting?'夜间停打':r.contribution!==null&&r.limit!==null&&r.contribution>=r.limit?'今日贡献已满':r.enabled?'自动任务已开启':'未开启'}}
      </span>
-     <small>{{r.message}}</small><small v-if="r.last">{{fmt(r.last)}}</small>
-     <small v-if="r.failure" class="danger">失败环节 {{r.failure.stage}}<template v-if="r.failure.httpStatus"> · HTTP {{r.failure.httpStatus}}</template><br/>{{r.failure.detail}}</small>
-     <small v-if="r.checkFailure" class="danger">核对查询失败<template v-if="r.checkFailure.httpStatus"> · HTTP {{r.checkFailure.httpStatus}}</template><br/>{{r.checkFailure.detail}}</small>
+     <small v-if="r.message!==r.failure?.detail">{{r.message}}</small><small v-if="r.last&&!r.failure&&!r.checkFailure">最近更新 {{fmt(r.last)}}</small>
+     <small v-if="r.failure" class="danger">失败环节 {{r.failure.stage}}<template v-if="r.failure.httpStatus"> · HTTP {{r.failure.httpStatus}}</template><br/>{{fmt(r.failure.at)}} · {{r.failure.detail}}</small>
+     <small v-if="r.checkFailure" class="danger">核对查询失败<template v-if="r.checkFailure.httpStatus"> · HTTP {{r.checkFailure.httpStatus}}</template><br/>{{fmt(r.checkFailure.at)}} · {{r.checkFailure.detail}}</small>
      <small v-if="r.checking&&r.nextCheck">下次只读核对 {{fmt(r.nextCheck)}}</small>
      <el-popover v-if="r.bosses.length" placement="bottom" :width="260">
       <template #reference><button class="link">查看 Boss 列表</button></template>

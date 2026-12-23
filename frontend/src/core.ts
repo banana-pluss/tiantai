@@ -10,6 +10,8 @@ export const theme=computed<Theme>(()=>{
  return key&&Object.hasOwn(themes,key)?key:'classic'
 })
 export interface Account {
+ localExit?:{port:number;label:string}|null
+ exitSummary?:string
  id:string;name:string;username:string;ownerName?:string;ownerId?:string;tokenExpiresAt?:string;mode:string;modeText:string
  farmEnabled:boolean;farmStats:Numbers;territoryStats:Numbers;territorySummary:string
  territoryMode?:'paused'|'auto'|'watch'|null;notifyEnabled?:boolean

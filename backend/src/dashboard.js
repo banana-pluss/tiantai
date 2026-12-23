@@ -253,6 +253,8 @@ export class Dashboard {
     return {
       ...base,
       account: acct.id,
+      localExit: acct.doc?.localExit || null,
+      exitSummary: acct.api?.network || acct.network ? describeNetwork(acct.api?.network || acct.network) : "",
       name: acct.name,
       enabled: acct.enabled !== false,
       username: acct.username || "",
@@ -319,6 +321,8 @@ export class Dashboard {
           enabled: acct.enabled !== false,
           hasSecrets: Boolean(acct.hasSecrets),
           username: payload.username || "",
+          localExit: payload.localExit,
+          exitSummary: payload.exitSummary,
           tokenExpiresAt: payload.tokenExpiresAt || "",
           mode: payload.mode,
           modeText: payload.modeText,
@@ -611,6 +615,40 @@ export class Dashboard {
         this.sessions.destroyUser(user.id, token);
         this.logger?.info("dashboard", `面板用户 ${user.username} 修改了密码`);
         this.json(response, 200, { ok: true });
+        return;
+      }
+      if (url.pathname === "/api/account/exit" || url.pathname === "/api/account/exit/test") {
+        if (method !== "POST" || this.preview) {
+          this.json(response,this.preview?403:405,{error:"当前操作不可用"});
+          return;
+        }
+        const id = url.searchParams.get("account");
+        const acct = id && this.findAccountFor(user,id);
+        if (!acct) {
+          this.json(response,404,{error:"游戏账号不存在或无权操作"});
+          return;
+        }
+        const body = await readJsonBody(request);
+        const port = body.port;
+        let exit = null;
+        if (port === 0) {
+          exit = {port:0, label:"服务器直连"};
+        } else if (port !== null) {
+          if (!Number.isInteger(port) || port < 23000 || port > 26999) throw Error("节点端口无效");
+          const proxy = "socks5://127.0.0.1:"+port;
+          const node = (await this.readEgressOptions()).find(o=>o.proxy===proxy && !o.bindIp);
+          if (!node) throw Error("该节点不在当前列表，请刷新");
+          exit = {port, label: node.label};
+        }
+        if (url.pathname.endsWith("/test")) {
+          const route = this.accountManager.gameNetwork(acct,exit);
+          const {ip,status,ok} = await probeEgress(route,{url:this.egressTestUrl});
+          if (!ok || !ip) throw Error("节点未返回有效出口 IP，请换节点重试");
+          this.json(response,200,{ok:true,ip,status});
+        } else {
+          await this.accountManager.setLocalExit(acct,exit);
+          this.json(response,200,{ok:true,exit});
+        }
         return;
       }
       if (url.pathname === "/api/me/network") {

@@ -2,12 +2,30 @@
 import {ref,computed,onMounted} from 'vue'
 import {Globe2,Users,Plus,RefreshCw,Save,Activity} from 'lucide-vue-next'
 import {ElMessage} from 'element-plus'
-import {page,me,detail,preview,run,busy,ask,confirmAction,latency,changeNetwork,testNetwork,refresh,request,type User,type Network} from './core'
+import {page,me,detail,current,egress,preview,run,busy,ask,confirmAction,latency,changeNetwork,testNetwork,refresh,request,type User,type Network} from './core'
 import RouteSelect from './RouteSelect.vue'
 const users=ref<User[]>([]),creating=ref(false),ips=ref<Record<string,string>>({})
 const owner=computed(()=>detail.value?.ownerId&&detail.value.ownerId!==me.value?.id?detail.value.ownerId:'')
 const direct=()=>({proxy:'',bindIp:''})
 const route=ref<Network>(detail.value?.ownerNetwork||me.value?.network||direct())
+const localPort=ref(current.value?.localExit?.port??-1)
+const localIp=ref('')
+const localOptions=computed(()=>egress.value.flatMap(n=>{
+ const match=/^socks5:\/\/127\.0\.0\.1:(2[3-6]\d{3})$/.exec(n.proxy)
+ return match&&!n.bindIp?[{port:Number(match[1]),label:n.label}]:[]
+}))
+function localAction(test:boolean){
+ const account=current.value
+ if(!account)return
+ const port=localPort.value===-1?null:localPort.value
+ localIp.value=''
+ run('localExit',async()=>{
+  const url='account/exit'+(test?'/test':'')+'?account='+encodeURIComponent(account.id)
+  const response=await request<{ip?:string}>(url,{port})
+  if(test)localIp.value=response.ip||''
+  else await refresh()
+ },test?'':'已保存「'+account.name+'」的出口')
+}
 const empty=()=>({username:'',password:'',maxAccounts:4,role:'user',network:direct() as Network})
 const draft=ref(empty())
 const canEdit=(u:User)=>u.username!=='admin'||me.value?.managesAll
@@ -27,7 +45,7 @@ function edit(u:User,action:string,n?:Network){
  const id=u.id
  run('user'+id,async()=>{
   if(action==='delete'){
-    await confirmAction('将永久删除「'+u.username+'」并注销登录。其名下 '+u.accountCount+' 个游戏账号将转给 admin 并使用 admin 的网络出口，原用户通知配置不转移。','删除面板用户')
+    await confirmAction('将永久删除「'+u.username+'」并注销登录。其名下 '+u.accountCount+' 个游戏账号将转给 admin，独立出口保持不变，跟随默认的账号改用 admin 的出口。原用户通知配置不转移。','删除面板用户')
     const confirm=await ask('再次确认','输入用户名 '+u.username+' 确认删除')
     if(confirm!==u.username)throw Error('用户名不匹配，已取消删除')
     await request('admin/users/delete',{id,confirm,count:u.accountCount})
@@ -56,12 +74,32 @@ onMounted(()=>{
 </script>
 <template>
 <section class="panel" v-if="page==='network'">
- <div class="head"><h2><Globe2/>网络出口 · {{detail?.ownerName||me?.username}}</h2><el-button :disabled="preview" :loading="busy.has('latency')" @click="run('latency',latency)"><RefreshCw/>刷新延迟</el-button></div>
- <p class="hint">同一面板用户名下的所有游戏账号共用出口。保存后从下一次请求起生效，测试使用已保存的节点。</p>
+ <template v-if="current">
+  <div class="head"><h2><Globe2/>游戏账号 · {{current.name}}</h2><sup>仅此账号</sup></div>
+  <p class="hint">单独选择的节点优先于用户默认出口。节点离线时请求会失败，不自动切回直连。</p>
+  <div class="grid two">
+   <label>账号出口
+    <el-select id="gameExit" v-model="localPort" filterable :disabled="preview||busy.has('localExit')" @change="localIp=''">
+     <el-option label="跟随用户默认出口" :value="-1"/>
+     <el-option label="服务器直连" :value="0"/>
+     <el-option v-for="node in localOptions" :key="node.port" :label="node.label" :value="node.port"/>
+    </el-select>
+   </label>
+   <label>已保存的出口<b>{{current.localExit?.label||'跟随用户默认出口'}}</b><small v-if="current.exitSummary">当前线路　{{current.exitSummary}}</small></label>
+  </div>
+  <p v-if="localIp" class="hint good">所选出口 IP　{{localIp}}</p>
+  <div class="actions">
+   <el-button :disabled="preview||busy.has('localExit')" @click="localAction(true)"><Activity/>测试所选节点</el-button>
+   <el-button type="primary" id="saveGameExit" :disabled="preview||busy.has('localExit')" @click="localAction(false)"><Save/>保存此账号出口</el-button>
+  </div>
+  <hr style="border:0;border-top:1px solid var(--line);margin:24px 0"/>
+ </template>
+ <div class="head"><h2><Globe2/>用户默认出口 · {{detail?.ownerName||me?.username}}</h2><el-button :disabled="preview" :loading="busy.has('latency')" @click="run('latency',latency)"><RefreshCw/>刷新延迟</el-button></div>
+ <p class="hint">影响该用户名下所有跟随默认出口的账号。失落熔炉和光暗核心攻坚开团需要用户默认出口保持直连。</p>
  <div class="grid two"><label>出口节点<RouteSelect v-model="route"/></label><label>当前出口<b>{{detail?.ownerNetwork?.summary||me?.network.summary||'直连'}}</b></label></div>
  <p v-if="ips[owner]" class="hint good">{{ips[owner]}}</p>
  <div class="actions"><el-button :disabled="preview" :loading="busy.has('test'+owner)" @click="test(owner)"><Activity/>测试出口 IP</el-button>
- <el-button type="primary" :disabled="preview" :loading="busy.has('network')" @click="run('network',async()=>{await changeNetwork(owner,route);delete ips[owner]},'出口已保存')"><Save/>保存网络出口</el-button></div>
+ <el-button :disabled="preview" :loading="busy.has('network')" @click="run('network',async()=>{await confirmAction('将同时更改该用户名下所有跟随默认出口的游戏账号。已单独指定直连或节点的账号不受影响。','保存用户默认出口');await changeNetwork(owner,route);delete ips[owner]},'用户默认出口已保存')"><Save/>保存用户默认出口</el-button></div>
 </section>
 <section v-else class="panel list">
  <div class="head"><h2><Users/>面板用户 <sup>{{users.length}}</sup></h2><div class="push"/><el-button :disabled="preview" :loading="busy.has('latency')" @click="run('latency',latency)"><RefreshCw/>刷新延迟</el-button><el-button type="primary" :disabled="preview" @click="creating=true"><Plus/>创建用户</el-button></div>

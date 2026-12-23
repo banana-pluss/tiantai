@@ -4,6 +4,10 @@ import { randomUUID } from "node:crypto";
 
 const root = "/qpet/social/gang/boss";
 const minute = 60000, hour = 60*minute;
+const capMessage = "今日帮派贡献已达上限";
+function capped(s,today) {
+  return s.date===today && Number.isFinite(s.contribution) && Number.isFinite(s.limit) && s.contribution>=s.limit;
+}
 export function highestUnlockedBoss(bosses) {
   const unlocked=bosses.filter(b=>b.unlocked);
   if (!unlocked.length || unlocked.some(b=>!Number.isInteger(Number(b.level)) || Number(b.level)<=0)) return null;
@@ -30,12 +34,15 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       (!a.owner||(owner&&owner.enabled!==false));
   }
   function view(a) {
-    const s=saved(a),window=bossWindow(now()),today=chinaDateKey(now());
+    const s=saved(a),time=now(),window=bossWindow(time),today=chinaDateKey(time);
+    const full=capped(s,today)&&!s.pending;
+    // Older versions merged a successful cap message without removing the preceding GET error.
+    const oldTimeout=!s.pending&&s.message===capMessage&&s.failure?.stage==='查询帮派 Boss 状态'&&s.failure.at<=s.last;
     return {
       id:a.id,name:a.name,enabled:!!s.enabled,useBooks:!!s.useBooks,ready:!!ready(a),busy:busy.has(a),
-      resting:!window.open,needsReview:!!s.pending, message:s.message||"尚未查询",
-      failure:s.failure||null,checkFailure:s.checkFailure||null,checking:!!s.pending&&s.pending.kind==='book',nextCheck:s.pending?.kind==='book'?s.nextCheck||0:0,
-      last:s.last||0,next:s.enabled?(!window.open?window.next:Math.max(s.next||0,window.start)):0,
+      resting:!window.open,needsReview:!!s.pending, message:s.message===capMessage&&s.date!==today?"今日尚未查询":s.message||"尚未查询",
+      failure:oldTimeout?null:s.failure||null,checkFailure:s.checkFailure||null,checking:!!s.pending&&s.pending.kind==='book',nextCheck:s.pending?.kind==='book'?s.nextCheck||0:0,
+      last:s.last||0,next:s.enabled?(full?window.start+24*hour:!window.open?window.next:Math.max(s.next||0,window.start)):0,
       contribution:s.date===today?s.contribution??null:null,limit:s.date===today?s.limit??null:null,
       books:s.date===today?s.books??null:null,
       inventoryBooks:s.date===today?s.inventoryBooks??null:null,
@@ -81,7 +88,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       }))};
   }
   function summary(d,s) {
-    if (Number(d.todayTotalContrib)>=Number(d.dailyContribLimit)) return "今日帮派贡献已达上限";
+    if (Number(d.todayTotalContrib)>=Number(d.dailyContribLimit)) return capMessage;
     if (!d.bossList.length) return "没有帮派 Boss，请先确认已加入帮派";
     if (!s.useBooks) return "暂无免费挑战，等待 Boss 状态更新";
     if (!(Number(d.challengeBookCount)>0)) return Number(s.inventoryBooks)>0?
@@ -153,8 +160,11 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       await save(a,{...snapshot(d),last:now()});
       if(action==='refresh'||action==='verify') {
         stage='查询背包挑战书';
-        await save(a,{inventoryBooks:await inventoryBooks(a)});
-        await save(a,{message:saved(a).pending?"有待核对挑战，请先在官网核对结果":choose(d,saved(a))?"有可挑战的 Boss":summary(d,saved(a))});
+        const count=await inventoryBooks(a);
+        if(!valid())return;
+        const refreshed={...saved(a),inventoryBooks:count};
+        await save(a,{inventoryBooks:count,last:now(),failure:null,checkFailure:null,failures:0,
+          message:choose(d,refreshed)?"有可挑战的 Boss":summary(d,refreshed)});
         return;
       }
       const s=saved(a);
@@ -198,12 +208,13 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
         }
       }
       if(!target) {
-        await save(a,{message:summary(d,s),next:now()+2*minute});
+        await save(a,{message:summary(d,saved(a)),failure:null,checkFailure:null,failures:0,
+          next:d.todayTotalContrib>=d.dailyContribLimit?0:now()+2*minute});
         return;
       }
       // Reserve the last minute for an in-flight calculation and settlement.
       if(!window.open||now()>=window.end-minute) {
-        await save(a,{message:"接近停打时间，下一轮从明早 08:00 开始",next:window.next});
+        await save(a,{message:"接近停打时间，下一轮从明早 08:00 开始",failure:null,failures:0,next:window.next});
         return;
       }
       stage='加载战斗计算模块';
@@ -258,8 +269,10 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
     // These checks never submit book-use or battle requests, including during night hours.
       const checking=accounts.find(a=>{const s=saved(a);return s.pending?.kind==='book'&&ready(a)&&!busy.has(a)&&now()>=Math.max(s.nextCheck||0,retry.get(a)||0);});
     if(checking){running=true;try{await operate(checking,'verify');}catch{retry.set(checking,now()+minute);}finally{running=false;}return;}
-    if(!bossWindow(now()).open)return;
-    const a=accounts.find(a=>{const s=saved(a);return s.enabled&&!s.pending&&ready(a)&&!busy.has(a)&&
+    const time=now();
+    if(!bossWindow(time).open)return;
+    const today=chinaDateKey(time);
+    const a=accounts.find(a=>{const s=saved(a);return s.enabled&&!s.pending&&!capped(s,today)&&ready(a)&&!busy.has(a)&&
       now()>=Math.max(s.next||0,retry.get(a)||0);});
     if(!a)return;
     running=true;
