@@ -258,12 +258,11 @@ test("ordinary sequence follows team minima, skips locked/empty types, spends ex
   assert.equal(f.actors[0].stamina,0);assert.equal(log.players[0].used,1);
   assert.equal(log.results[0].type,"master");
 });
-test("no refill with exhausted ally, insufficient daily allowance, oversize potion or disabled switch",async()=>{
-  for(const scenario of ["ally","oversize","limit","off","busy"]){
+test("no refill with exhausted ally, insufficient daily allowance or disabled switch",async()=>{
+  for(const scenario of ["ally","limit","off","busy"]){
     const f=await campaign(),[a,b]=f.actors;
     if(scenario==="ally"){b.stamina=0;b.medium=b.small=b.large=0;}
-    if(scenario==="oversize"){b.left=[1,0,0,0,0,0,0];}
-    if(scenario==="limit"){a.medium=0;a.limit=0;}
+    if(scenario==="limit"){a.medium=a.large=0;a.limit=0;}
     if(scenario==="busy")refilling.add(a.api);
     const log=await f.run({...ordinary,autoPotion:scenario!=="off"});
     assert.equal(log.state,"stopped",scenario);assert.equal(f.uses.length,0);assert.equal(f.rooms.length,0);
@@ -320,7 +319,8 @@ test("separates stock, daily allowance and overflow; no hard-coded ten bottle cu
   assert.match((await f.run()).stage,/今日额度已用完.*小瓶99（今日余 0）/);
   const g=await campaign();
   g.actors[1].left=[1,0,0,0,0,0,0];
-  assert.match((await g.run()).stage,/剩余只缺 10 点，最小可用药水恢复 20 点/);
+  assert.equal((await g.run()).state,"done");
+  assert.deepEqual(g.uses,["stamina_small"]);
   const h=await campaign();
   for(const m of h.actors){
     m.left=[0,0,0,0,11,0,0];m.costs[4]=20;
@@ -329,12 +329,30 @@ test("separates stock, daily allowance and overflow; no hard-coded ten bottle cu
   const log=await h.run();
   assert.equal(log.state,"done");assert.equal(log.players[0].used,11);
 });
-test("do not spend a large bottle if the other member only has one playable round",async()=>{
+test("select the least surplus for the playable team prefix",async()=>{
   const f=await campaign();
   const [a,b]=f.actors;
   a.small=0;b.small=b.medium=b.large=0;b.stamina=10;
   const log=await f.run();
-  assert.match(log.stage,/避免溢出/);assert.deepEqual(f.uses,[]);
+  assert.equal(log.rounds,1);assert.deepEqual(f.uses,["stamina_medium"]);
+});
+test("last 50-point challenge uses minimum sufficient dose without exceeding 300",async()=>{
+  for(const [start,item,left] of [[6,"medium",6],[36,"small",6],[49,"small",19],[0,"medium",0]]){
+    const f=await campaign();
+    for(const m of f.actors){
+      m.left=[0,0,0,0,0,1,0];m.costs[5]=50;m.stamina=start;
+      m.small=800;m.limit=3;m.medium=454;m.large=1925;
+    }
+    const log=await f.run();
+    assert.equal(log.state,"done",log.stage);
+    assert.deepEqual(f.uses,Array(2).fill("stamina_"+item));
+    assert.ok(f.actors.every(m=>m.stamina===left));
+  }
+  const f=await campaign(),a=f.actors[0];
+  a.stamina=10;a.costs[0]=50;f.actors[1].left=[1,0,0,0,0,0,0];
+  assert.equal((await f.run()).state,"done");
+  assert.deepEqual(f.uses,["stamina_small","stamina_small"]);
+  assert.equal(a.stamina,0);
 });
 test("scheduled task refills and rotates tiers inside the same password room",async()=>{
   let lobby,host,creates=0,rounds=0,connections=0,leaves=0;
@@ -343,7 +361,7 @@ test("scheduled task refills and rotates tiers inside the same password room",as
       const s=new EventEmitter(),id=++connections;
       s.connected=true;s.disconnect=()=>{s.connected=false;};
       queueMicrotask(()=>s.emit("authenticated",{success:true}));
-      const player={id,isHost:id===1,teamDungeonProfile:{stamina:10}};
+      const player={id,isHost:id===1,teamDungeonProfile:{stamina:0}};
       s.on("game_create_room",v=>{
         creates++;host=s;
         assert.match(v.roomName,/^天台秘境-[a-f0-9]{6}$/);
@@ -352,7 +370,10 @@ test("scheduled task refills and rotates tiers inside the same password room",as
         s.emit("game_room_created",{room:lobby});
       });
       s.on("game_join_room",()=>{lobby.players.push(player);s.emit("game_room_joined",{room:lobby});});
-      s.on("game_player_ready",()=>host.emit("game_player_ready_changed",{roomId:"one",playerId:id,isReady:true}));
+      s.on("game_player_ready",()=>{
+        if(!rounds)f.actors[0].stamina=0;
+        host.emit("game_player_ready_changed",{roomId:"one",playerId:id,isReady:true});
+      });
       s.on("team_dungeon_change_type",v=>{
         lobby={...lobby,dungeonType:v.dungeonType};
         s.emit("game_room_updated",{room:lobby});
@@ -374,6 +395,6 @@ test("scheduled task refills and rotates tiers inside the same password room",as
   const log=await f.run();
   assert.equal(log.state,"done",log.stage);
   assert.equal(creates,1);assert.equal(connections,2);assert.equal(leaves,2);
-  assert.equal(rounds,5);assert.equal(f.uses.length,2);
+  assert.equal(rounds,5);assert.deepEqual(f.uses,["stamina_medium"]);
   assert(log.results.every(result=>result.roomId==="one"));
 });

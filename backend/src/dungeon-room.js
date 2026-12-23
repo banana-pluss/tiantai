@@ -141,7 +141,7 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
     }
     validate(room,team,members);
   }
-  async function play({team,members,beforeStart=()=>{}}){
+  async function play({team,members,beforeStart}){
     const calculate=await engine();
     const reused=!!room;
     if(!reused)await open(team,members);
@@ -160,7 +160,11 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
     await save({stage:"准备开战"});
     validate(room,team,members);
     check(members.slice(1).every(ready),"队员准备状态发生变化");
-    for(const p of room.players){
+    // The room snapshot can predate a refill. Prefer a fresh character query.
+    if(beforeStart){
+      try{await beforeStart();}
+      catch(e){await save({creating:false});throw e;}
+    }else for(const p of room.players){
       const m=members.find(x=>same(x.userId,playerId(p)));
       if(m.cost>0){
         // The reset packet can still contain the profile from before a refill.
@@ -172,7 +176,9 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
         check(stamina!=null&&Number(stamina)>=m.cost,m.name+" 体力未确认");
       }
     }
-    beforeStart();
+    guard();
+    validate(room,team,members);
+    check(members.slice(1).every(ready),"体力复查时准备状态已变化");
     started=true;
     send(0,"game_start",{userId:leader.userId});
     await wait(()=>prepared,"等待战斗数据超时",30000);

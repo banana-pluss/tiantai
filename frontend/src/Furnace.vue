@@ -1,15 +1,16 @@
 <script setup lang="ts">
+import RaidAccounts from './RaidAccounts.vue'
 import {computed,onBeforeUnmount,onMounted,ref} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import {Flame,RefreshCw,Plus,Trash2,Play,ArrowLeftRight,ShieldCheck,Gavel} from 'lucide-vue-next'
 import {preview,request,message} from './core'
 
-type Member={id:string;name:string;username:string;entry?:{reason:string;level?:number;remaining?:number;limit?:number;at:number}}
+type Member={id:string;name:string;username:string;linked?:boolean;entry?:{reason:string;level?:number;remaining?:number;limit?:number;at:number}}
 type Team={name:string;members:string[]}
 type Item={name:string;count:number|null}
 type Lot={lotId:string;item:string;quantity:number|null;at:number;bidder:string;requestedAt?:number;reserved?:boolean;winner?:string;price?:number;won?:boolean;status:string;dividends?:{name:string;amount:number}[]}
 type Run={ids?:string[];id:string;roomId?:string;at:number;team:string;names:string[];stage:string;state:string;lots:Lot[];rewards:{name:string;confirmed:boolean;rewarded?:boolean;items:Item[];medals:Item[]}[]}
-type View={members:Member[];captain:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean}
+type View={choices?:{id:string;name:string;username:string}[];members:Member[];captain:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean}
 const data=ref<View>({members:[],teams:[],captain:'',revision:'',active:false,review:false,history:[],refreshing:false,mysql:false})
 const tabs=['账号管理','队伍管理','自动攻坚','竞拍记录','收益统计']
 const tab=ref(0),busy=ref(false),err=ref(''),dialog=ref(false)
@@ -66,7 +67,9 @@ async function call(action='',input:Record<string,unknown>={}){
   if(action==='add'){form.value={username:'',password:'',name:''};dialog.value=false}
   if(action==='start')tab.value=2
   if(action==='save')ElMessage.success('已保存固定队长和分组顺序')
+  if(action==='link')ElMessage.success('已加入熔炉名单，正在查询资格')
   err.value=''
+  return true
  }catch(e){if(epoch===serial){err.value=message(e);if(action)ElMessage.error(err.value)}}
  finally{if(action)busy.value=false}
 }
@@ -117,11 +120,12 @@ function start(index?:number){
  </div>
  <nav><button v-for="(title,i) in tabs" :key="title" :class="{chosen:tab===i}" @click="tab=i">{{title}}</button></nav>
  <div v-if="tab===0" class="stack">
-  <header><p>独立熔炉账号池 · 官网次数按角色显示，查询失败不会当作零次。</p>
+  <header><p>熔炉账号 · 可选择天台已登录账号或单独录入。</p>
+   <RaidAccounts :disabled="locked||dirty" :choices="data.choices" :apply="ids=>call('link',{ids})"/>
    <el-button type="primary" :disabled="locked||dirty" @click="dialog=true"><Plus/>录入账号</el-button></header>
   <div class="scroll"><table><thead><tr><th>角色</th><th>等级</th><th>今日剩余</th><th>挑战资格</th><th>查询时间</th><th>操作</th></tr></thead>
   <tbody><tr v-for="m in data.members" :key="m.id">
-   <td><b>{{m.name}}</b><small>{{m.username}}</small></td><td>{{m.entry?.level??'—'}}</td>
+   <td><b>{{m.name}}</b><small>{{m.username}} · {{m.linked?'天台账号':'单独录入'}}</small></td><td>{{m.entry?.level??'—'}}</td>
    <td>{{m.entry?.remaining??'—'}} / {{m.entry?.limit??'—'}}</td>
    <td><el-tag :type="m.entry&&!m.entry.reason?'success':'warning'">{{m.entry?m.entry.reason||'可挑战':'待查询'}}</el-tag></td>
    <td>{{m.entry?format(m.entry.at):'—'}}</td>

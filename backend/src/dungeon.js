@@ -86,10 +86,10 @@ function privateApi(m,apiBase,logger){
 }
 export async function dungeonService({users,storage,dataFile,available,networkForOwner,logger,apiBase,
     timer=true,now=Date.now,login=passwordLogin,read=readGameStatus,makeApi=privateApi,room,
-    prepare=room?null:prepareDungeonEngine,delay=sleep,socketFactory=io}){
+    prepare=room?null:prepareDungeonEngine,delay=sleep,socketFactory=io,reservations=new Set()}){
   const file=storage?.globalDoc("dungeon")??dataFile;
   let root=await readJson(file,{}),tail=Promise.resolve(),stopping=false;
-  const active=new Map(),editing=new Set(),locks=new Set(),reservations=new Set();
+  const active=new Map(),editing=new Set(),locks=new Set();
   const snapshots=new Map(),refreshing=new Map(),reading=new Map();
   const get=id=>root[id]??blank();
   function update(id,change){
@@ -267,7 +267,19 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
         await save({players:players(),stage:(rounds?"原房间续战 · ":"连接游戏大厅 · ")+types[type]});
         validate();
         const play=room??session.play;
-        const result=await play({team:roundTeam,members,save,signal,beforeStart:validate});
+        const beforeStart=async()=>{
+          validate();
+          // Time spent waiting for the team can overlap other stamina use.
+          await Promise.all(members.map(async m=>Object.assign(m,await energy(m.api))));
+          if(members.some(m=>m.stamina<m.cost)){
+            await prepareEnergy({members,enabled:team.autoPotion===true,guard:validate,save,refresh,players});
+            for(const m of members)doses.set(m.key,m.used);
+            previous.values=members.map(m=>m.remaining);
+            await save({players:players(),stage:"体力复查完成，准备开战"});
+          }
+          validate();
+        };
+        const result=await play({team:roundTeam,members,save,signal,beforeStart});
         const results=[{round:++rounds,type,at:now(),...result},...get(id).history[0].results].slice(0,20);
         await save({results,rounds,creating:false,stage:"本轮已结算，重新查询次数"});
         if(signal.aborted)throw Error("已停止");
@@ -281,7 +293,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
   }
   function launch(user,team,scheduled){
     const id=user.id;
-    check(!team.members.some(k=>reservations.has(k)),"队员正在其他秘境任务中");
+    check(!team.members.some(k=>reservations.has(k)),"队员正在其他组队任务中");
     team.members.forEach(k=>reservations.add(k));
     const job={id:uuid(),controller:new AbortController()};
     active.set(id,job);

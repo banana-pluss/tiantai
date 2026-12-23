@@ -20,6 +20,7 @@ import { normalizeNetwork } from "./net-client.js";
 import { activityService } from "./activity.js";
 import { gangBossService } from "./gang-boss.js";
 import { dungeonService } from "./dungeon.js";
+import { raidAccounts } from "./raid-accounts.js";
 import { furnaceService } from "./furnace.js";
 import { lukeRaidService } from "./luke-raid.js";
 
@@ -506,16 +507,21 @@ async function main() {
 
   const activity = activityService(accounts,users);
   const gangBoss = gangBossService(accounts,users,pacer);
+  const reservations=new Set();
+  const available=user=>accounts.filter(a=>mayManageAccount(user,a));
+  const linked=raidAccounts({users,available,apiBase:globalApiBase,reservations});
   const dungeon = await dungeonService({
     users,storage,networkForOwner,logger:rootLogger,apiBase:globalApiBase,
     timer:config.previewOnly!==true,
-    available:user=>accounts.filter(a=>mayManageAccount(user,a)),dataFile:path.join(baseDir,"dungeon.json")
+    available,reservations,dataFile:path.join(baseDir,"dungeon.json")
   });
   const furnace = await furnaceService({
+    linked,
     users,storage,networkForOwner,logger:rootLogger,apiBase:globalApiBase,
     dataFile:path.join(baseDir,"furnace.json")
   });
   const lukeRaid = await lukeRaidService({
+    linked,
     users,
     storage,
     dataFile: path.join(baseDir,"luke-raid.json"),
@@ -648,7 +654,7 @@ async function main() {
     async relogin(user, accountId, input = {}) {
       const acct = this.ownedBy(user, accountId);
       if (!acct) throw new Error(`账号不存在: ${accountId || ""}`);
-      if (dungeon.busy(acct)) throw Error("秘境任务中，请稍后再试");
+      if (dungeon.busy(acct)) throw Error("组队任务中，请稍后再试");
       if (activity.busy.has(acct) || gangBoss.busy.has(acct)) throw Error("正在执行签到或帮派 Boss，请稍后再试");
       const existing = (await readJson(acct.secretsPath, null)) || {};
       const username = String(input.username || "").trim() || existing.username || acct.username || "";
@@ -678,7 +684,7 @@ async function main() {
     gameNetwork,
     async setLocalExit(acct, exit) {
       if (acct.legacy || acct.savingExit) throw Error("旧版单账号或正在保存，暂不能更改");
-      if (dungeon.busy(acct)) throw Error("秘境任务中，请稍后再试");
+      if (dungeon.busy(acct)) throw Error("组队任务中，请稍后再试");
       if (activity.busy.has(acct) || gangBoss.busy.has(acct)) throw Error("签到或帮派 Boss 执行中，请稍后重试");
       acct.savingExit = true;
       const old = acct.doc.localExit;
@@ -749,7 +755,7 @@ async function main() {
     async remove(user, accountId) {
       const acct = this.ownedBy(user, accountId);
       if (!acct) throw new Error(`账号不存在: ${accountId || ""}`);
-      if (dungeon.busy(acct)) throw Error("秘境任务中，请稍后再试");
+      if (dungeon.busy(acct)) throw Error("组队任务中，请稍后再试");
       if (activity.busy.has(acct) || gangBoss.busy.has(acct)) throw Error("正在执行签到或帮派 Boss，请稍后再试");
       if (acct.legacy) throw new Error("旧单账号布局不支持从面板移除");
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");

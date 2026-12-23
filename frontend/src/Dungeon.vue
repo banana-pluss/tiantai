@@ -180,7 +180,7 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
       </div>
      </div>
      <el-checkbox v-model="t.autoPotion" :disabled="locked" class="potion" @change="dirty=true">自动使用体力药水</el-checkbox>
-     <small v-if="t.autoPotion" class="rule">仅在下一轮体力不足时用药。超过剩余所需或 300 上限时停用，不买药。</small>
+     <small v-if="t.autoPotion" class="rule">仅在下一轮体力不足时用药。优先打完，尽量少剩体力，最多补到 300，不买药。</small>
      <div class="toolbar schedule"><Clock3/>每日<el-switch v-model="t.enabled" aria-label="每日定时" :disabled="locked" @change="dirty=true"/>
       <input type="time" v-model="t.time" :disabled="locked" aria-label="北京时间" @input="dirty=true"/>
       <div class="push"/><el-button plain type="primary" :disabled="locked||dirty||!t.id" @click="act('start',{id:t.id,confirm:true},'立即运行「'+t.name+'」？'+prompt)"><Play/>立即打</el-button>

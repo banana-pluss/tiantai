@@ -6,7 +6,7 @@ import { errorMessage, readJson, writeJsonAtomic } from "./utils.js";
 
 import { raidSession } from "./luke-session.js";
 
-import { readEntry } from "./luke-entry.js";
+import { readEntry, parseEntry } from "./luke-entry.js";
 import { changeTeam, roster, validateTeam } from "./luke-roster.js";
 
 const MAX_MEMBERS = 12;
@@ -49,12 +49,13 @@ function runError(message, stage = "攻坚") {
   return { message: cleanText(message), stage, at: Date.now() };
 }
 
-export function lukeRaidService({ users, storage = null, dataFile, apiBase, networkForOwner, logger, now = Date.now, socketFactory = io, fetchEntry = readEntry }) {
+export function lukeRaidService({ users, storage = null, dataFile, apiBase, networkForOwner, linked, logger, now = Date.now, socketFactory = io, fetchEntry = readEntry }) {
   const doc = storage?.globalDoc("lukeRaid") || null;
   let root = { users: {} };
   let updateQueue = Promise.resolve();
   let stopped = false;
   const active = new Map();
+  const reservations = new Map();
   const accountLocks = new Map();
   const changing = new Set();
   const entries = new Map();
@@ -98,8 +99,9 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     const state = ownState(root, user?.id);
     const run = state.run || null;
     return {
+      choices:linked?.choices(user.id,state.members||[])??[],
       members: (state.members || []).map(m => ({
-        ...publicMember(m), quota:quota(m), entry:entries.get(m.id) || null
+        ...publicMember(m), linked:!!m.accountId, quota:quota(m), entry:entries.get(m.id) || null
       })),
       refreshing:querying.has(user.id),
       presets:state.presets || [],
@@ -157,7 +159,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
         let result;
         try {
           ensureUser(user);
-          result = await fetchEntry({
+          result = member.accountId ? parseEntry(await linked.read(user.id,member,"/qpet/raid/bean-status")) : await fetchEntry({
             apiBase, member, now, network:networkForOwner(user.id) || {},
             inUse:() => accountLocks.has(String(member.userId)),
             persist:patch => updateUser(user.id, state => {
@@ -168,7 +170,8 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
           });
         } catch (e) {
           const reason = errorMessage(e);
-          result = {reason:/HTTP \d{3}/.test(reason) ? "查询失败 · " + reason.match(/HTTP \d{3}/)[0]
+          result = {reason:member.accountId ? "天台账号资格未确认，请检查角色、权限、登录和出口" :
+            /HTTP \d{3}/.test(reason) ? "查询失败 · " + reason.match(/HTTP \d{3}/)[0]
             : /超时|timeout/i.test(reason) ? "官网查询超时" : "查询失败，请检查登录或网络"};
         }
         if (getMember(user.id,member.id)) entries.set(member.id,{...result,at:now()});
@@ -219,20 +222,25 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
       team: "", captain: false, level: Number(profile.level || profile.character?.level) || 0,
       gameLobbyExp: Number(profile.gameLobbyExp || 0), status: "已登录", connected: false,
     };
-    await updateUser(user.id, next => {
-      if (next.members.some(m => String(m.userId) === String(userId))) throw Error("该游戏角色已在攻坚池");
-      for (const team of VALID_TEAMS) {
-        const rows = next.members.filter(m => m.team === team);
-        if (rows.length >= next.teamSizes[team]) continue;
-        member.team = team;
-        member.captain = !rows.some(m => m.captain);
-        break;
-      }
-      next.members.push(member);
-    });
+    await insertMembers(user,[member]);
     await queryMembers(user,[member]);
     log(user.id, `攻坚账号已添加：${member.displayName}`);
     return userView(user);
+  }
+  async function insertMembers(user,members){
+    await updateUser(user.id,next=>{
+      for (const member of members) {
+        if (next.members.some(m => String(m.userId) === String(member.userId))) throw Error("该游戏角色已在攻坚池");
+        for (const team of VALID_TEAMS) {
+          const rows = next.members.filter(m => m.team === team);
+          if (rows.length >= next.teamSizes[team]) continue;
+          member.team = team;
+          member.captain = !rows.some(m => m.captain);
+          break;
+        }
+        next.members.push(member);
+      }
+    });
   }
   async function remove(user, memberId) {
     ensureUser(user);
@@ -297,9 +305,12 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     return userView(user);
   }
   function connectMember(user, member) {
-    return connectLobby(apiBase,member,networkForOwner(user.id) || {},socketFactory);
+    if(member.accountId)return linked.connect(user.id,member,socketFactory);
+    return connectLobby(apiBase,member,networkForOwner(user.id) || {},socketFactory,true);
   }
   function release(runId) {
+    reservations.get(runId)?.();
+    reservations.delete(runId);
     active.get(runId)?.close();
     active.delete(runId);
     for (const [key, owner] of accountLocks) if (owner === runId) accountLocks.delete(key);
@@ -316,7 +327,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     ensureUser(user);
     if (stopped) throw Error("攻坚服务正在关闭");
     const state = ownState(root,user.id);
-    const members = state.members.filter(m => VALID_TEAMS.has(m.team));
+    const members = state.members.filter(m => VALID_TEAMS.has(m.team)).map(m=>({...m}));
     validateTeam(members);
     const preset = state.presets?.find(p => JSON.stringify(p.rows) === JSON.stringify(roster(members)));
     const today = dateParts(now()).date;
@@ -364,6 +375,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
         }
       }
     });
+    if(linked)reservations.set(runId,linked.reserve(members));
     for (const key of ids) accountLocks.set(key,runId);
     active.set(runId,session);
     try {
@@ -430,6 +442,15 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
         return userView(user);
       }
       if (action === "add") return await add(user,input);
+      if(action==="link"&&linked){
+        await ensureIdle(user.id);
+        if(querying.has(user.id))await querying.get(user.id);
+        const rows=await linked.link(user.id,ownState(root,user.id).members,input.ids);
+        ensureUser(user);
+        await insertMembers(user,rows.map(({name,...m})=>({...m,id:id(),displayName:name,team:"",captain:false})));
+        refreshEntries(user).catch(e=>logger?.warn("lukeRaid",errorMessage(e)));
+        return userView(user);
+      }
       if (action === "remove") return await remove(user,String(input.memberId || ""));
       if (action === "team-sizes") return await setTeamSizes(user,input);
       if (action === "auto-assign") return await autoAssign(user);

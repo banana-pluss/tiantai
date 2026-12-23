@@ -44,14 +44,24 @@ function maximum([small,medium,large],limit) {
   return best;
 }
 
-function plan(m,limit) {
-  let best={gain:0};
+// Each denomination is a multiple of 10. The least sufficient combination
+// overshoots by less than one largest bottle, independent of the route length.
+function plan(m,need) {
+  let best={gain:Infinity};
   for(const [i,bottle] of bottles.entries()){
-    if(!m.stock[i]||bottle.restore>limit||m.stamina+bottle.restore>m.cap)continue;
+    if(!m.stock[i]||m.stamina+bottle.restore>m.cap)continue;
     const stock=m.stock.slice();
     stock[i]--;
-    const gain=bottle.restore+maximum(stock,limit-bottle.restore);
-    if(gain>=best.gain)best={bottle,gain};
+    const after=m.stamina+bottle.restore;
+    if(after+maximum(stock,m.cap-after)<m.cost)continue;
+    for(let gain=Math.ceil(need/10)*10;gain<need+100&&gain<=best.gain;gain+=10){
+      const rest=gain-bottle.restore;
+      if(rest<0||maximum(stock,rest)!==rest)continue;
+      // At equal total recovery prefer the smallest single bottle that
+      // already covers this round, otherwise progress with the largest.
+      if(gain<best.gain||m.stamina+best.bottle.restore<m.cost)best={bottle,gain};
+      break;
+    }
   }
   return best;
 }
@@ -66,7 +76,7 @@ export function demand(m,rounds){
   return total;
 }
 
-function shortage(m,limit) {
+function shortage(m) {
   const available=bottles.filter((_,i)=>m.stock[i]>0);
   const fits=available.filter(b=>b.restore+m.stamina<=m.cap);
   const supply=m.supply?.map(({quantity,daily},i)=>
@@ -74,19 +84,15 @@ function shortage(m,limit) {
   let reason;
   if(!available.length)reason=m.supply?.some(b=>b.quantity>0)?"有库存的药水今日额度已用完":"没有可用的小、中、大瓶药水";
   else if(!fits.length)reason="使用任一可用药水都会超过体力上限 "+m.cap;
-  else if(fits[0].restore>limit)reason="剩余只缺 "+limit+" 点，最小可用药水恢复 "+fits[0].restore+" 点，避免溢出已停";
-  else reason="可用药水无法在上限和剩余需求内补足本轮";
+  else reason="背包和今日额度内的药水无法在体力上限内补足本轮";
   return Error(m.name+" 体力 "+m.stamina+"/"+m.cap+"，本轮需 "+m.cost+"，全程剩余需 "+m.needed+
     "。"+reason+(supply?"。背包 "+supply:""));
 }
 
-// Compute each player's coverage against the actual remaining route once.
-// Feeding the rounded-down coverage back into the same player's budget
-// repeatedly would discard usable doses when costs aren't multiples of 20.
+// First maximize the playable team prefix, then minimize unused stamina.
 export function nextDose(members){
   const coverage=members.map(m=>{
-    const limit=demand(m,Infinity)-m.stamina;
-    const {gain}=plan(m,limit);
+    const gain=m.stock.reduce((sum,n,i)=>sum+n*bottles[i].restore,0);
     let value=m.stamina+gain,possible=0;
     for(const s of m.route){
       const n=s.cost?Math.min(s.rounds,Math.floor(value/s.cost)):s.rounds;
@@ -94,19 +100,16 @@ export function nextDose(members){
       if(n<s.rounds)break;
       value-=n*s.cost;
     }
-    if(!possible)throw shortage(m,limit);
+    if(!possible)throw shortage(m);
     return possible;
   });
   const common=Math.min(...coverage);
   let dose;
-  for(const [i,m] of members.entries()){
+  for(const m of members){
     if(m.stamina>=m.cost)continue;
-    const limit=demand(m,Infinity)-m.stamina;
-    const budget=demand(m,common)-m.stamina;
-    const exact=plan(m,budget);
-    const choice=exact.gain>=budget||coverage[i]>common?exact:plan(m,limit);
-    if(!choice.bottle||choice.gain+m.stamina<m.cost)throw shortage(m,coverage[i]>common?budget:limit);
-    dose??={m,bottle:choice.bottle};
+    const {bottle}=plan(m,demand(m,common)-m.stamina);
+    if(!bottle)throw shortage(m);
+    dose??={m,bottle};
   }
   return dose;
 }

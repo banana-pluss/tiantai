@@ -25,7 +25,7 @@ export function qualification(raw,level) {
 }
 const blank=()=>({members:[],captain:"",teams:[],revision:"",history:[]});
 
-export async function furnaceService({users,storage,dataFile,apiBase,networkForOwner,logger,
+export async function furnaceService({users,storage,dataFile,apiBase,networkForOwner,logger,linked,
     login=passwordLogin,read=readGameStatus,room=runFurnace,now=Date.now,socketFactory=io}) {
   const doc=storage?.globalDoc("furnace");
   let root=await (doc ? doc.readDocument({}) : readJson(dataFile,{}));
@@ -62,7 +62,8 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
   function view(user) {
     const s=get(user.id);
     return {
-      members:s.members.map(m=>({id:m.id,name:m.name,username:m.username,entry:entries.get(m.id)})),
+      choices:linked?.choices(user.id,s.members)??[],
+      members:s.members.map(m=>({id:m.id,name:m.name,username:m.username,linked:!!m.accountId,entry:entries.get(m.id)})),
       teams:s.teams,captain:s.captain,revision:s.revision,history:s.history,
       active:active.has(user.id),jobId:active.get(user.id)?.id,refreshing:refreshing.has(user.id),
       mysql:!!doc,review:s.history[0]?.state==="review"
@@ -79,15 +80,16 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
           });
           Object.assign(m,patch);
         }};
-      const raw=await read(opts,"furnace");
+      const raw=m.accountId?await linked.read(id,m,"/qpet/furnace/shop"):await read(opts,"furnace");
       const shop=raw?.data ?? raw;
       let level=count(shop?.level ?? shop?.character?.level);
       if (!level) {
-        const raid=await read(opts,"raid");
+        const raid=m.accountId?await linked.read(id,m,"/qpet/raid/bean-status"):await read(opts,"raid");
         level=count((raid?.data ?? raid)?.level);
       }
       return {...qualification(raw,level),at:now()};
     } catch(e) {
+      if(m.accountId)return {at:now(),reason:"天台账号资格未确认，请检查角色、权限、登录和出口"};
       const status=errorMessage(e).match(/HTTP \d{3}/)?.[0];
       return {at:now(),reason:status?"查询失败 "+status:"未确认，请检查登录和网络"};
     }
@@ -120,9 +122,10 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         Object.assign(row,structuredClone(patch),{updatedAt:now()});
       });
       await update(id,s=>s.history.unshift(run));
-      let reserved=false;
+      let reserved=false,release;
       try {
         check(!keys.some(k=>locks.has(k)),"角色正在参加其他熔炉任务");
+        release=linked?.reserve(members);
         keys.forEach(k=>locks.add(k));
         reserved=true;
         await sync(id,members);
@@ -136,7 +139,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
           continue;
         }
         await room({members,now,save,signal,
-          connect:m=>connectLobby(apiBase,m,network(id),socketFactory)});
+          connect:m=>m.accountId?linked.connect(id,m,socketFactory):connectLobby(apiBase,m,network(id),socketFactory,true)});
         await save({state:"done",stage:"本场已结束"});
         await sync(id,members);
       } catch(e) {
@@ -146,6 +149,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         });
         return;
       } finally {
+        release?.();
         if (reserved) keys.forEach(k=>locks.delete(k));
       }
     }
@@ -174,7 +178,11 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       check(s.history[0]?.state!=="running","上场任务存储异常，请先核对记录并重启服务");
       check(input.revision===s.revision,"账号或分队已变更，请刷新");
       const edit=change=>update(id,d=>{change(d);d.revision=uuid();});
-      if (action==="add") {
+      if(action==="link"&&linked){
+        const rows=await linked.link(id,s.members,input.ids);
+        await edit(d=>d.members.push(...rows.map(m=>({...m,id:uuid()}))));
+        refresh(id);
+      } else if (action==="add") {
         const username=String(input.username||"").trim(),password=String(input.password||"");
         check(username && password && username.length<=80 && password.length<=256,"请填写有效的账号和密码");
         const loginResult=await login(apiBase,username,password,network(id));
@@ -203,7 +211,6 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         check(input.bid===true,"请确认每件拍品最多出价 1 经验");
         const teams=input.index===undefined?s.teams:[s.teams[input.index]];
         check(teams.length && teams.every(t=>Array.isArray(t?.members)),"请选择已保存队伍");
-        check(!network(id).proxy && !network(id).bindIp,"熔炉需要直连网络出口");
         const job={controller:new AbortController(),id:uuid()};
         active.set(id,job);
         job.task=batch(id,teams,job.controller)

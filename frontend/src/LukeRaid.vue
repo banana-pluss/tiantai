@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import RaidAccounts from './RaidAccounts.vue'
 import {computed,onBeforeUnmount,onMounted,ref} from 'vue'
 import {Sun,Users,RefreshCw,Plus,Trash2,Play,Pause,ShieldCheck,Route,Clock3} from 'lucide-vue-next'
 import {ElMessage,ElMessageBox} from 'element-plus'
@@ -9,10 +10,10 @@ type Entry={daily?:Limit|null;weekly?:Limit|null;antuenDaily?:Limit|null;antuenW
 type Preset={id:string;revision:string;name:string;rows:{id:string;team:string;captain:boolean}[]}
 type Drop={id:string;name:string;team:string;beans?:number;energy?:number;phaseOne?:string;completion?:string;bonus?:{shards:number|null;beans:number|null};skipped?:boolean}
 type Result={id:string;roomName:string;teamName:string;at:number;phase:string;rows:Drop[]}
-type Member={entry:Entry|null;quota:string;id:string;username:string;displayName:string;userId:string|number;team:''|'light'|'dark';captain:boolean;level:number;connected:boolean;status:string}
+type Member={linked?:boolean;entry:Entry|null;quota:string;id:string;username:string;displayName:string;userId:string|number;team:''|'light'|'dark';captain:boolean;level:number;connected:boolean;status:string}
 type Node={id:string;name:string;owner:string;status:string;cleared:boolean}
 type Run={id:string;phase:string;message:string;roomId:string;roomName:string;startedAt:number;updatedAt:number;error?:{stage:string;message:string;at:number}|null;members:{id:string;name:string;team:string;captain:boolean;status:string}[];nodes:Node[]}
-type View={presets:Preset[];results:Result[];refreshing:boolean;members:Member[];teamSizes:{light:number;dark:number};running:boolean;canResume:boolean;canRelease:boolean;run:Run|null;history:{at:number;message:string;level:string}[]}
+type View={choices?:{id:string;name:string;username:string}[];presets:Preset[];results:Result[];refreshing:boolean;members:Member[];teamSizes:{light:number;dark:number};running:boolean;canResume:boolean;canRelease:boolean;run:Run|null;history:{at:number;message:string;level:string}[]}
 const data=ref<View>({presets:[],results:[],refreshing:false,members:[],teamSizes:{light:4,dark:4},running:false,canResume:false,canRelease:false,run:null,history:[]})
 const loading=ref(true),error=ref(''),adding=ref(false),working=ref(false),dialog=ref(false)
 const form=ref({username:'',password:'',displayName:''})
@@ -76,6 +77,7 @@ async function act(action:string,input:Record<string,unknown>={}){
   if(action==='start')resultId.value=''
   const tips:Record<string,string>={start:'攻坚流程已启动',stop:'路线已暂停',resume:'已同步并继续',refresh:'房间状态已同步','auto-assign':'已按可用账号重新分组'}
   ElMessage.success(tips[action]||'设置已保存')
+  return true
  }
  catch(e){error.value=message(e);ElMessage.error(error.value)}finally{working.value=false;await load()}
 }
@@ -146,7 +148,13 @@ onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
 </script>
 <template>
 <section class="panel luke-raid">
- <div class="lr-head"><div><h2><Sun/>光暗核心攻坚战 <sup>{{data.members.length}} 个攻坚账号</sup></h2><p>独立攻坚账号池 · 困难模式 · 按服务器开放路线推进</p></div><div class="lr-actions"><el-button :loading="loading||data.refreshing" :disabled="working||adding" @click="load(true)"><RefreshCw/>{{data.refreshing?'同步官网次数':'刷新次数'}}</el-button><el-button type="primary" :disabled="preview||working||data.running||dirty" @click="openAdd"><Plus/>添加攻坚账号</el-button></div></div>
+ <div class="lr-head"><div><h2><Sun/>光暗核心攻坚战 <sup>{{data.members.length}} 个攻坚账号</sup></h2><p>困难模式 · 按服务器开放路线推进</p></div>
+  <div class="lr-actions">
+   <el-button :loading="loading||data.refreshing" :disabled="working||adding" @click="load(true)"><RefreshCw/>{{data.refreshing?'同步官网次数':'刷新次数'}}</el-button>
+   <RaidAccounts :disabled="!editable||dirty" :choices="data.choices" :apply="ids=>act('link',{ids})"/>
+   <el-button type="primary" :disabled="preview||working||data.running||dirty" @click="openAdd"><Plus/>添加攻坚账号</el-button>
+  </div>
+ </div>
  <div class="lr-rules">
   <span><Users/>建议 8 人双队协作；队伍人数可配置</span><span><Clock3/>周二、周四、周日开放 · 每日 1 次 · 每周 3 次</span><span><ShieldCheck/>困难模式 · 通关时使用安图恩次数</span>
  </div>
@@ -182,7 +190,7 @@ onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
    <header><h3><span>{{team.name}}</span><small>{{counts[team.id]}} 人</small></h3><small>队长 {{data.members.find(m=>m.team===team.id&&m.captain)?.displayName||'未指定'}}</small></header>
    <div v-if="!membersFor(team.id).length" class="lr-empty">还没有分配账号</div>
    <div v-for="m in membersFor(team.id)" :key="m.id" class="lr-member">
-    <div class="lr-member-name"><b>{{m.displayName}}</b><small>{{m.username}} · Lv.{{m.entry?.level||m.level||'?'}}</small></div>
+    <div class="lr-member-name"><b>{{m.displayName}}</b><small>{{m.username}} · {{m.linked?'天台账号':'单独录入'}} · Lv.{{m.entry?.level||m.level||'?'}}</small></div>
     <el-tag v-if="m.captain" type="warning" effect="plain">队长</el-tag>
     <el-select :model-value="m.team" :disabled="preview||working||data.running" placeholder="未分组" @change="(value:string)=>assign(m,value)">
      <el-option label="未分组" value=""/><el-option label="光队" value="light"/><el-option label="暗队" value="dark"/>

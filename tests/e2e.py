@@ -101,6 +101,9 @@ const now=Date.now;
 Date.now=()=>Math.floor(now()/86400000)*86400000+now()%3600000;
 ApiClient.prototype.request=async function(method,path,o){
  const token=this.signer.token;
+ if(method==="GET"&&path==="/user/profile")return {data:{user:{id:Number(token.slice(3)),username:token}}};
+ if(method==="GET"&&path==="/qpet/furnace/shop")return {data:{level:100,isOpen:true,dailyLimit:1,dailyRemaining:1}};
+ if(method==="GET"&&path==="/qpet/raid/bean-status")return {data:{level:100,lukeEntry:{isOpen:true,dailyLimit:1,dailyUsed:0,weeklyLimit:3,weeklyUsed:1}}};
  if(method==="GET"&&path==="/qpet/character")return {data:{stamina:35,max_stamina:300}};
  if(method==="GET"&&path==="/qpet/dungeon/status")return {data:{dungeons:[
    ...["bronze","silver","gold","platinum","diamond","master","legend"].map(key=>({key,unlocked:true,dailyRemaining:2,staminaCost:5})),
@@ -124,9 +127,9 @@ ApiClient.prototype.request=async function(method,path,o){
 };''')
  # Cached progress for the fake Beijing day in offline.mjs. Raid accounts are personal.
  day=time.strftime('%Y-%m-%d',time.gmtime())
- roster=[dict(id='raid'+str(i)) for i in range(8)]
- (d/'furnace.json').write_text(json.dumps({users[0]['id']:dict(members=roster[:3],teams=[{}],history=[])}))
- (d/'luke-raid.json').write_text(json.dumps(dict(users={users[0]['id']:dict(members=roster,presets=[{},{}])})))
+ roster=[dict(id='raid'+str(i),username='offline'+str(i),userId=100+i,name='test',displayName='test') for i in range(8)]
+ (d/'furnace.json').write_text(json.dumps({users[0]['id']:dict(members=roster[:3],teams=[dict(name='test',members=['raid1','raid2'])],captain='raid0',history=[],revision='')}))
+ (d/'luke-raid.json').write_text(json.dumps(dict(users={users[0]['id']:dict(members=roster,teamSizes=dict(light=4,dark=4),presets=[dict(id=str(i),name=str(i),rows=[]) for i in range(2)])})))
  for i,a in enumerate(accts):
   path=d/'accounts'/a['id']
   path.mkdir(parents=True)
@@ -362,6 +365,18 @@ ApiClient.prototype.request=async function(method,path,o){
      screenshot('dungeon')
      pg.set_viewport_size({'width':1400,'height':900})
      print('PASS dungeon auto-group, three players, difficulty, persistence, isolation and mobile',flush=True)
+     for page,endpoint in [('furnace','furnace'),('lukeRaid','luke-raid')]:
+      pg.click('[data-tab='+page+']')
+      pg.get_by_role('button',name='选择已登录账号').click()
+      pg.locator('.picker .el-checkbox').filter(has_text='acc3').click()
+      pg.locator('.picker .el-checkbox').filter(has_text='acc4').click()
+      with pg.expect_response(lambda r:'/api/'+endpoint in r.url and r.request.method=='POST' and r.request.post_data_json['action']=='link') as linked:
+       pg.get_by_role('button',name='加入名单（2）').click()
+      assert linked.value.ok and sum(m['linked'] for m in linked.value.json()['members'])==2
+      pg.locator('.picker').wait_for(state='hidden')
+      pg.get_by_text('天台账号',exact=False).first.wait_for()
+      assert get('/api/'+endpoint,A)['members']==[]
+     print('PASS logged-in multi-select in furnace and light/dark, isolated roster',flush=True)
      pg.click('[data-tab=overview]')
      pg.wait_for_selector('[data-manage=acc3]')
      pg.set_viewport_size({'width':390,'height':844})
