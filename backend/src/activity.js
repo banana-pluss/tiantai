@@ -120,6 +120,9 @@ export function activityService(accounts, users) {
     finally { running = false; }
   }, 5000);
   timer.unref();
-  const service = {view,operate,busy,paused:false,stop:()=>clearInterval(timer)};
+  const service = {view,operate,busy,paused:false,async stop() {
+    clearInterval(timer);
+    while (busy.size) await new Promise(resolve => setTimeout(resolve, 50));
+  }};
   return service;
 }

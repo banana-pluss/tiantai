@@ -1,4 +1,25 @@
 import { chinaDateKey, readJson, writeJsonAtomic } from "./utils.js";
+import { statSync } from "node:fs";
+
+// The optional disk guard refreshes this file every five minutes. Never let a
+// stale warning delay writes indefinitely. Explicit flushes always bypass it.
+function diskPressure() {
+  if (process.platform !== "linux") return false;
+  try {
+    const flag = statSync("/run/tiantai-binlog/pressure");
+    return Date.now() - flag.mtimeMs < 12 * 60_000;
+  } catch { return false; }
+}
+
+// Only durable fields participate in change detection. Keep the document
+// format compatible with older versions, even when loading a legacy snapshot.
+function durableState(state) {
+  const { updatedAt, ...doc } = state;
+  doc.territory = { ...doc.territory, clockOffsetMs: 0, lastFetchAt: {}, nextResultPollAt: 0 };
+  doc.meta = { ...doc.meta };
+  delete doc.meta.jobs;
+  return JSON.stringify(doc);
+}
 
 function defaultState() {
   const date = chinaDateKey();
@@ -39,9 +60,16 @@ function defaultState() {
 }
 
 export class Store {
-  constructor(file, logger) {
+  constructor(file, logger, { interval = 30_000, pressure = diskPressure } = {}) {
     this.file = file;
     this.logger = logger;
+    this.interval = interval;
+    this.deferredMs = 0;
+    this.pressure = pressure;
+    this.timer = null;
+    this.closed = false;
+    this.dirty = false;
+    this.lastSaved = null;
     this.writeQueue = Promise.resolve();
     this.state = defaultState();
   }
@@ -55,6 +83,7 @@ export class Store {
         farm: { ...defaultState().farm, ...(loaded.farm || {}) },
         territory: { ...defaultState().territory, ...(loaded.territory || {}) },
       };
+      this.lastSaved = durableState(this.state);
     }
     this.resetDaily();
     await this.save();
@@ -62,8 +91,10 @@ export class Store {
 
   resetDaily() {
     const date = chinaDateKey();
+    let changed = false;
     for (const key of ["farm", "territory"]) {
       if (this.state[key].date !== date) {
+        changed = true;
         this.state[key].date = date;
         if (key === "territory") {
           this.state.territory.attackedSlots = [];
@@ -77,6 +108,7 @@ export class Store {
     }
     const profit = this.state.farm.profit;
     if (!profit || profit.date !== date) {
+      changed = true;
       const prev = chinaDateKey(Date.now() - 24 * 3600 * 1000);
       if (profit && profit.date === prev) {
         this.state.farm.yesterdayProfit = { ...profit };
@@ -85,6 +117,7 @@ export class Store {
       }
       this.state.farm.profit = { date, harvestIncome: 0, seedExpenses: 0, doubleExpenses: 0, accelerateExpenses: 0, updatedAt: 0 };
     }
+    if (changed) this.#schedule();
   }
 
   get(section) {
@@ -93,20 +126,62 @@ export class Store {
   }
 
   update(mutator) {
+    if (this.closed) throw Error("账号状态已关闭");
     this.resetDaily();
     const result = mutator(this.state);
-    this.state.updatedAt = Date.now();
-    this.save().catch((error) => this.logger.error("store", `保存状态失败: ${error.message}`));
+    this.#schedule();
     return result;
   }
 
-  save() {
-    const snapshot = JSON.parse(JSON.stringify(this.state));
-    this.writeQueue = this.writeQueue.catch(() => {}).then(() => writeJsonAtomic(this.file, snapshot, 0o600));
+  #schedule() {
+    if (this.closed) return;
+    this.dirty = true;
+    // Fixed deadline from the first mutation, even under continuous updates.
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      if (this.deferredMs + this.interval < 300_000 && this.pressure()) {
+        this.deferredMs += this.interval;
+        this.#schedule();
+        return;
+      }
+      this.save().catch(() => this.logger.error("store", "状态写入失败，将重试最新状态"));
+    }, this.interval);
+    this.timer.unref();
+  }
+
+  async save() {
+    if (this.closed) throw Error("账号状态已关闭");
+    clearTimeout(this.timer);
+    this.timer = null;
+    this.deferredMs = 0;
+    const snapshot = durableState(this.state);
+    this.dirty = false;
+    // Compare inside the queue. A prior write may still commit or fail, and a
+    // failed response may even mean MySQL committed but the reply was lost.
+    this.writeQueue = this.writeQueue.catch(() => {}).then(async () => {
+      if (snapshot === this.lastSaved) return;
+      const updatedAt = Date.now();
+      try {
+        await writeJsonAtomic(this.file, { ...JSON.parse(snapshot), updatedAt }, 0o600);
+        this.lastSaved = snapshot;
+        this.state.updatedAt = updatedAt;
+      } catch (error) {
+        this.lastSaved = null;
+        this.#schedule();
+        throw error;
+      }
+    });
     return this.writeQueue;
   }
 
-  async flush() {
-    await this.writeQueue;
+  flush() {
+    return this.dirty ? this.save() : this.writeQueue;
+  }
+
+  dispose() {
+    this.closed = true;
+    clearTimeout(this.timer);
+    this.timer = null;
   }
 }

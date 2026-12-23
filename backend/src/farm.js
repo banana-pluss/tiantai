@@ -136,7 +136,7 @@ export class FarmRunner {
     } catch (error) {
       this.lastRunFailed = true;
       const state = this.state;
-      state.errorStreak = Number(state.errorStreak || 0) + 1;
+      this.store.update(() => { state.errorStreak = Number(state.errorStreak || 0) + 1; });
       if (this.notifier) await this.notifier.failure(error, "农场任务");
       if (isSecurityVerificationError(error) || error instanceof SecurityVerificationError) {
         const delay = this.#securityBackoff(state.errorStreak, error.retryAfterMs);
@@ -204,6 +204,7 @@ export class FarmRunner {
               state.farm.doubleHarvestWait = wait;
             });
             this.#recordProfit({ doubleExpenses: Math.max(0, doubled) * DOUBLE_COST });
+            await this.store.flush();
             this.logger.info("farm", `双倍收获成功 ${doubled} 块，费用 ${Math.max(0, doubled) * DOUBLE_COST}，等待 ${wait.seconds} 秒后收菜`);
             return wait.until - Date.now() + randomDelay(200, 900);
           }
@@ -227,6 +228,7 @@ export class FarmRunner {
         state.farm.harvestWait = null;
         state.farm.doubleHarvestWait = null;
       });
+      await this.store.flush();
       if (batch.unknownCrops.length) {
         this.logger.warn("farm", `净收益：以下作物缺少固定价值，未完整计入：${batch.unknownCrops.join("、")}`);
       }
@@ -258,6 +260,7 @@ export class FarmRunner {
             acted = true;
             this.store.update((state) => { state.farm.stats.plants += planted; });
             await this.#accelerateAfterPlant(emptyFarm, access, planted);
+            await this.store.flush();
             this.logger.info("farm", `圣诞定制补种完成 ${planted} 块`);
             return randomDelay(7000, 26_000, 1.3);
           }
@@ -279,13 +282,14 @@ export class FarmRunner {
             }
           });
           await this.#accelerateAfterPlant(emptyFarm, access, planted);
+          await this.store.flush();
           this.logger.info("farm", `补种 ${cropped.name} 完成 ${planted} 块${useEvening ? "（晚间作物）" : ""}`);
           return randomDelay(7000, 26_000, 1.3);
         }
       }
     }
 
-    this.store.update((state) => { state.farm.errorStreak = 0; });
+    if (this.state.errorStreak) this.store.update((state) => { state.farm.errorStreak = 0; });
     const status = this.lastSummary;
     this.logger.info(
       "farm",
@@ -825,6 +829,7 @@ export class FarmRunner {
       this.logger.info("farm", "今日铃礼今日已领取过");
     }
     this.store.update((state) => { state.farm.festivalClaimedDate = today; state.farm.stats.festivals += 1; });
+    await this.store.flush();
   }
 
   #isEveningMature(timestamp, serverNow) {

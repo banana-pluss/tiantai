@@ -44,9 +44,7 @@ export class ApiClient {
     if (!Number.isFinite(serverNow) || serverNow <= 0) return;
     const offset = serverNow - Date.now();
     if (Math.abs(offset) > 10 * 60_000) return;
-    this.store.update((state) => {
-      state.territory.clockOffsetMs = offset;
-    });
+    this.store.get("territory").clockOffsetMs = offset;
   }
 
   async request(method, path, options = {}) {
@@ -150,7 +148,7 @@ export class ApiClient {
       if (index < samples - 1) await sleep(1100);
     }
     if (!best) return null;
-    this.store.update((state) => { state.territory.clockOffsetMs = best.offset; });
+    this.store.get("territory").clockOffsetMs = best.offset;
     return best;
   }
 

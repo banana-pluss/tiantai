@@ -15,11 +15,13 @@ export class Scheduler {
 
   async start() {
     this.logger.info("scheduler", `启动 ${this.jobs.filter((job) => job.enabled).length} 个任务`);
-    await Promise.all(this.jobs.map((job) => this.#loop(job)));
+    this.finished = Promise.all(this.jobs.map((job) => this.#loop(job)));
+    await this.finished;
   }
 
   stop() {
     this.stopped = true;
+    return this.finished;
   }
 
   getStatus() {
@@ -60,16 +62,8 @@ export class Scheduler {
         this.logger.error("scheduler", `${job.name} 未捕获异常: ${job.lastError}`);
         if (job.name === "farm") await this.notifier.failure(error);
       } finally {
+        // getStatus() reads the live job. Restart always recalculates nextAt.
         job.running = false;
-        this.store.update((state) => {
-          state.meta.jobs ||= {};
-          state.meta.jobs[job.name] = {
-            status: job.status,
-            nextAt: job.nextAt,
-            lastError: job.lastError,
-            updatedAt: Date.now(),
-          };
-        });
       }
       if (this.stopped) break;
       await sleep(randomDelay(200, 800));

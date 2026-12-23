@@ -195,8 +195,9 @@ async function main() {
     }
   }
 
+  let stopping = false;
   function startAccount(acct) {
-    if (!acct?.scheduler) return;
+    if (stopping || !acct?.scheduler) return;
     acct.scheduler.start().catch((error) => acct.logger.error("scheduler", `调度异常退出: ${errorMessage(error)}`));
   }
 
@@ -716,11 +717,10 @@ async function main() {
       if (activity.busy.has(acct) || gangBoss.busy.has(acct)) throw Error("正在执行签到或帮派 Boss，请稍后再试");
       if (acct.legacy) throw new Error("旧单账号布局不支持从面板移除");
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      if (storage) {
-        await acct.store.flush();
-        await storage.remove(acct.id,stamp);
-      }
+      await acct.store.flush();
+      if (storage) await storage.remove(acct.id,stamp);
       acct.scheduler?.stop();
+      acct.store.dispose();
       const index = accounts.indexOf(acct);
       if (index >= 0) accounts.splice(index, 1);
       config.accounts = (Array.isArray(config.accounts) ? config.accounts : []).filter((item) => item.id !== acct.id);
@@ -754,18 +754,28 @@ async function main() {
   for (const acct of accounts) startAccount(acct);
 
   const shutdown = async (signal) => {
+    if (stopping) return;
+    stopping = true;
     rootLogger.info("main", `收到 ${signal}，正在停止…`);
-    activity.stop();
-    await gangBoss.stop();
-    await furnace.stopAll();
-    await lukeRaid.stopAll();
-    for (const acct of accounts) acct.scheduler?.stop();
-    await dashboard.close();
+    const draining = Promise.allSettled([
+      ...accounts.map(acct => acct.scheduler?.stop()), dashboard.close(),
+      activity.stop(), gangBoss.stop(), furnace.stopAll(), lukeRaid.stopAll(),
+    ]);
+    // Flush immediately, then capture anything completed by in-flight jobs.
+    // Leave headroom within systemd's 30 second stop timeout.
+    const flushAll = () => Promise.allSettled(accounts.map(acct => acct.store.flush()));
+    const deadline = new Promise(resolve => setTimeout(resolve, 18_000, null));
+    const jobs = await Promise.race([Promise.all([draining, flushAll()]).then(([jobs]) => jobs), deadline]);
+    if (!jobs || jobs.some(job => job.status === "rejected")) {
+      rootLogger.warn("main", "部分任务未能正常结束，正在保存最新状态");
+    }
+    const writes = await flushAll();
+    const failed = writes.filter(write => write.status === "rejected").length;
+    if (failed) rootLogger.error("main", `${failed} 个账号的状态写入失败，请检查数据库和磁盘`);
     await users.close();
-    for (const acct of accounts) await acct.store.flush().catch(() => {});
     await rootLogger.flush();
     await storage?.close();
-    process.exit(0);
+    process.exit(failed ? 1 : 0);
   };
   process.on("SIGINT", () => { void shutdown("SIGINT"); });
   process.on("SIGTERM", () => { void shutdown("SIGTERM"); });

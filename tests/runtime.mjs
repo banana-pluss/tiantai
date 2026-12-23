@@ -10,6 +10,8 @@ import {once} from "node:events";
 import {setTimeout as delay} from "node:timers/promises";
 import {openUsers,openPool} from "../backend/src/mysql-store.js";
 import {openRuntime} from "../backend/src/mysql-runtime.js";
+import {Store} from "../backend/src/store.js";
+import {ApiClient} from "../backend/src/api-client.js";
 import {migrate} from "../backend/src/mysql-migrate.js";
 import {hashPassword} from "../backend/src/users.js";
 import {chinaDateKey} from "../backend/src/utils.js";
@@ -126,6 +128,26 @@ try {
   assert.deepEqual(await readdir(active),["config.json"]);
   store=await openRuntime({...mysql,runtime},active);
   const loaded=await store.config();
+  const meter=await openPool(mysql,root);
+  try {
+    const revision=async()=>Number((await meter.query("SELECT revision FROM tt_"+runtime.dataset+"_accounts WHERE account_id='acc0'"))[0][0].revision);
+    const before=await revision();
+    const live=new Store(store.document("acc0","state"),console);
+    await live.init();
+    const client=new ApiClient({store:live});
+    for(let i=0;i<1000;i++) {
+      client.observeServerNow({serverNow:Date.now()+100});
+      live.update(s=>{s.territory.errorStreak=0;});
+    }
+    await live.flush();
+    assert.equal(await revision(),before);
+    for(let i=0;i<1000;i++) live.update(s=>s.territory.stats.maps++);
+    await live.flush();
+    assert.equal(await revision(),before+1);
+    assert.equal((await store.document("acc0","state").readDocument()).territory.stats.maps,1000);
+    live.dispose();
+    console.log("PASS MySQL 1000 clock + no-op cycles: 0 updates; 1000 counters in one batch: 1 update");
+  } finally {await meter.end();}
   assert.equal(loaded.accounts[0].owner,"a");
   assert.equal((await store.document("acc0","config").readDocument()).farm.enabled,false);
   assert.equal((await store.document("acc0","state").readDocument()).activity.done,"sample");
