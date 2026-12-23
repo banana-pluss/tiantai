@@ -700,9 +700,9 @@ export class Dashboard {
         this.json(response,200,{ok:true,row:service.view(a)});
         return;
       }
-      if (url.pathname === "/api/luke-raid" || url.pathname === "/api/furnace") {
-        const service = url.pathname === "/api/furnace" ? this.accountManager.furnace : this.accountManager.lukeRaid;
-        if (!service) throw Error("光暗核心模块尚未启动");
+      if (url.pathname === "/api/dungeon" || url.pathname === "/api/luke-raid" || url.pathname === "/api/furnace") {
+        const service = url.pathname === "/api/dungeon" ? this.accountManager.dungeon : url.pathname === "/api/furnace" ? this.accountManager.furnace : this.accountManager.lukeRaid;
+        if (!service) throw Error("组队模块尚未启动");
         if (method === "GET") {
           this.json(response,200,service.view(user));
           return;

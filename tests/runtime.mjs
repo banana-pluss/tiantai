@@ -120,11 +120,17 @@ try {
   await request("/api/gang-boss?account=acc0",{action:"configure",enabled:false,useBooks:true});
   await request("/api/account/exit?account=acc0",{port:23001});
   await request("/api/account/exit?account=acc1",{port:0});
+  const dungeon=await request("/api/dungeon");
+  assert.equal(dungeon.members.length,6);
+  await request("/api/dungeon",{action:"save",revision:dungeon.revision,teams:[
+    {name:"fixture",members:["game:acc1","game:acc2"],time:"09:30",enabled:false,type:"legend",difficulty:"king"}
+  ]});
   await request("/api/farm/control?account=acc0",{enabled:false});
   await request("/api/admin/users/delete",{id:"b",count:1,confirm:"test"});
   await stop();
   await start();
   assert.equal((await request("/api/me")).theme,"night");
+  assert.equal((await request("/api/dungeon")).teams[0].difficulty,"king");
   assert.match((await request("/api/status?account=acc0")).exitSummary,/23001/);
   assert.equal((await request("/api/status?account=acc1")).localExit.port,0);
   assert.equal((await request("/api/status?account=acc2")).localExit,null);
@@ -176,6 +182,7 @@ try {
   await assert.rejects(stale.writeDocument({token:"stale"}));
   await store.close();store=null;
   await migrate("export",active,out);
+  assert.equal((await json(path.join(out,"dungeon.json"))).a.teams[0].time,"09:30");
   assert.deepEqual(await json(path.join(out,"themes.json")),{a:"night"});
   assert.equal((await json(path.join(out,"accounts/acc0/state.json"))).gangBoss.useBooks,true);
   assert.deepEqual((await json(path.join(out,'accounts/acc0/state.json'))).gangBoss.pending,pendingBook);

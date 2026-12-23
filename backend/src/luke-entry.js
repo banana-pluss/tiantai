@@ -41,7 +41,7 @@ export async function readEntry(options) {
 }
 
 export async function readGameStatus({apiBase, member, network, now, persist, inUse}, game) {
-  const path = game === "furnace" ? "/qpet/furnace/shop" : "/qpet/raid/bean-status";
+  const path = game === "dungeon" ? "/qpet/dungeon/status" : game === "furnace" ? "/qpet/furnace/shop" : "/qpet/raid/bean-status";
   const url = new URL(apiBase.replace(/\/+$/, "") + path);
   let auth = member;
   async function renew() {

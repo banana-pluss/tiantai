@@ -372,6 +372,11 @@ async function connectTlsTarget(host, port, { proxy, bindIp, timeoutMs, serverna
   return wrapTls(tunnel, host, { timeoutMs, servername, ca });
 }
 
+export function lobbyAgent(network) {
+  const {proxy,bindIp}=normalizeNetwork(network);
+  return new EgressHttpsAgent({proxy:parseProxy(proxy),bindIp,timeoutMs:12000});
+}
+
 class EgressHttpsAgent extends https.Agent {
   constructor(egress) {
     super({ keepAlive: false });

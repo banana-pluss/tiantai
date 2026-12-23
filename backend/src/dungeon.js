@@ -1,0 +1,249 @@
+import {randomUUID as uuid} from "node:crypto";
+import {setTimeout as sleep} from "node:timers/promises";
+import {chinaDateKey,errorMessage,readJson,writeJsonAtomic} from "./utils.js";
+import {passwordLogin} from "./account-login.js";
+import {readGameStatus} from "./luke-entry.js";
+import {connectLobby} from "./game-lobby.js";
+import {io} from "./luke-socket-client.js";
+import {runDungeon} from "./dungeon-room.js";
+
+const types={bronze:"青铜",silver:"白银",gold:"黄金",platinum:"铂金",diamond:"钻石",master:"大师",legend:"传说",
+  abyss_dungeon:"深渊秘境",abyss_epic_dungeon:"史诗深渊"};
+const difficulties={normal:"普通",adventure:"冒险",brave:"勇者",king:"王者",abyss:"深渊"};
+const blank=()=>({members:[],teams:[],revision:"",history:[]});
+const validTime=/^(?:[01]\d|2[0-3]):[0-5]\d$/;
+const count=x=>Number.isSafeInteger(x)&&x>=0;
+function check(ok,reason){if(!ok)throw Error(reason);}
+const clock=(day,time)=>Date.parse(day+"T"+time+":00+08:00");
+
+export function quota(payload,type){
+  const d=(payload?.data??payload)?.dungeons?.find(x=>x.key===type);
+  check(d,"官网未返回该秘境");
+  check(d.unlocked===true||d.unlocked===1,"未解锁"+types[type]);
+  check(count(d.staminaCost),"未确认体力消耗");
+  const tickets=type.endsWith("_dungeon")||d.ticketCost>0;
+  const unlimited=d.unlimitedChallenges===true||d.unlimitedChallenges===1;
+  if(tickets)check(count(d.ticketCost)&&d.ticketCost>0&&count(d.ticketCount),"未确认深渊票数量");
+  if(!unlimited)check(count(d.dailyRemaining),"未确认今日剩余次数");
+  const remaining=Math.min(unlimited?Infinity:d.dailyRemaining,tickets?Math.floor(d.ticketCount/d.ticketCost):Infinity);
+  check(count(remaining),"未确认可用次数");
+  return {remaining,cost:d.staminaCost,tickets:tickets?d.ticketCount:null};
+}
+export async function dungeonService({users,storage,dataFile,available,networkForOwner,logger,apiBase,
+    timer=true,now=Date.now,login=passwordLogin,read=readGameStatus,room=runDungeon,delay=sleep,socketFactory=io}){
+  const file=storage?.globalDoc("dungeon")??dataFile;
+  let root=await readJson(file,{}),tail=Promise.resolve(),stopping=false;
+  const active=new Map(),editing=new Set(),locks=new Set(),reservations=new Set();
+  const get=id=>root[id]??blank();
+  function update(id,change){
+    const task=tail.then(async()=>{
+      const next={...root};
+      if(!change)delete next[id];
+      else{
+        check(users.findById(id),"面板用户已移除");
+        next[id]=structuredClone(get(id));
+        change(next[id]);
+      }
+      await writeJsonAtomic(file,next,0o600);
+      root=next;
+    });
+    tail=task.catch(()=>{});
+    return task;
+  }
+  for(const id of Object.keys(root)){
+    if(get(id).history[0]?.state==="running"&&users.findById(id))await update(id,s=>{
+      Object.assign(s.history[0],{state:"review",stage:"服务重启，请核对上一场秘境"});
+    });
+  }
+  function roster(user){
+    const saved=get(user.id).members.map(m=>({id:m.id,name:m.name,username:m.username,private:true,ready:true}));
+    return [...available(user).map(a=>({id:"game:"+a.id,name:a.name,username:a.username,ready:a.mode==="ready"&&a.enabled!==false})),...saved];
+  }
+  function view(user){
+    const s=get(user.id),job=active.get(user.id);
+    return {members:roster(user),types,difficulties,revision:s.revision,teams:s.teams.map(({identities,...team})=>team),history:s.history,
+      active:!!job,jobId:job?.id,review:s.history[0]?.state==="review"};
+  }
+  async function query(user,key,type){
+    let m,payload;
+    if(key.startsWith("game:")){
+      const a=available(user).find(x=>"game:"+x.id===key);
+      check(a?.api&&a.mode==="ready"&&a.enabled!==false&&a.signer?.token,"游戏账号已移除、停用或登录失效");
+      check(!a.owner||users.findById(a.owner)?.enabled,"账号属主已停用");
+      const api=a.api,network=api.network;
+      const raw=await api.get("/user/profile");
+      const profile=raw?.data?.user??raw?.data;
+      const userId=profile?.id??profile?.userId??profile?.uid;
+      check(userId,"未确认游戏用户 ID");
+      payload=await api.get("/qpet/dungeon/status");
+      check(a.api===api&&network===api.network,"账号会话或网络出口已变化");
+      m={userId,token:a.signer.token,username:a.username||profile.username,name:a.name,experience:profile.gameLobbyExp,network};
+    }else{
+      m=structuredClone(get(user.id).members.find(x=>x.id===key));
+      check(m,"秘境账号已移除");
+      m.network=networkForOwner(user.id);
+      payload=await read({member:m,apiBase,network:m.network,now,inUse:()=>false,persist:async patch=>{
+        await update(user.id,s=>Object.assign(s.members.find(x=>x.id===key),patch));
+        Object.assign(m,patch);
+      }},"dungeon");
+    }
+    return {...m,...quota(payload,type)};
+  }
+  async function execute(user,team,job,scheduled){
+    const id=user.id,day=chinaDateKey(now()),signal=job.controller.signal;
+    const row={id:job.id,at:now(),team:team.name,type:team.type,difficulty:team.difficulty,
+      state:"running",stage:"检查队伍资格",scheduled,rounds:0,results:[],players:[]};
+    const save=patch=>update(id,s=>{
+      check(s.history[0]?.id===job.id,"任务记录已变更");
+      Object.assign(s.history[0],patch);
+    });
+    await update(id,s=>{
+      if(scheduled)s.teams.find(t=>t.id===team.id).lastDay=day;
+      s.history.unshift(row);s.history.length=Math.min(30,s.history.length);
+    });
+    let held=[],previous=null,rounds=0;
+    function guard(){
+      check(!signal.aborted&&!stopping,"已停止");
+      check(users.findById(id)?.enabled,"面板用户已停用");
+      check(day===chinaDateKey(now()),"跨日停止，等待下次计划");
+    }
+    try{
+      while(true){
+        guard();
+        const members=[];
+        for(const key of team.members){
+          guard();
+          try{
+            const current=roster(user).find(m=>m.id===key);
+            check(current?.username&&current.username===team.identities[key],"账号已变化，请重新确认并保存队伍");
+            members.push(await query(user,key,team.type));
+          }
+          catch(e){throw Error((roster(user).find(m=>m.id===key)?.name||"成员")+" · "+errorMessage(e));}
+        }
+        guard();
+        const ids=members.map(m=>String(m.userId));
+        check(new Set(ids).size===members.length,"队员中存在重复游戏角色");
+        if(!held.length){
+          check(!ids.some(x=>locks.has(x)),"角色正在其他队伍中挑战");
+          held=ids;held.forEach(x=>locks.add(x));
+        }else check(ids.every((x,i)=>x===held[i]),"角色身份已变化");
+        const players=members.map(({name,remaining,tickets})=>({name,remaining,tickets}));
+        const left=Math.min(...players.map(m=>m.remaining));
+        if(!left){
+          await save({players,state:"done",stage:players.find(m=>!m.remaining).name+" 可用次数已耗尽"});
+          return;
+        }
+        check(previous===null||left<previous,"结算后可用次数未减少，已停止，请核对官网");
+        previous=left;
+        await save({players,stage:"连接游戏大厅",creating:false});
+        guard();
+        const result=await room({team,members,save,signal,beforeStart:guard,
+          connect:m=>connectLobby(apiBase,m,m.network,socketFactory,true)});
+        const results=[{round:++rounds,at:now(),...result},...get(id).history[0].results].slice(0,20);
+        await save({results,rounds,creating:false,stage:"本轮已结算，重新查询次数"});
+        if(signal.aborted)throw Error("已停止");
+        await delay(3000,undefined,{signal});
+      }
+    }catch(e){
+      const creating=get(id).history[0]?.creating;
+      await save({state:creating?"review":"stopped",stage:signal.aborted?"任务已停止":errorMessage(e).slice(0,160)});
+    }finally{held.forEach(x=>locks.delete(x));}
+  }
+  function launch(user,team,scheduled){
+    const id=user.id;
+    check(!team.members.some(k=>reservations.has(k)),"队员正在其他秘境任务中");
+    team.members.forEach(k=>reservations.add(k));
+    const job={id:uuid(),controller:new AbortController()};
+    active.set(id,job);
+    job.done=execute(user,team,job,scheduled).catch(e=>logger?.warn("dungeon",errorMessage(e))).finally(()=>{
+      active.delete(id);team.members.forEach(k=>reservations.delete(k));
+    });
+    return job.done;
+  }
+  async function operate(user,action,input={}){
+    const id=user.id,s=get(id);
+    check(!stopping&&users.findById(id)?.enabled,"用户不可用");
+    if(action==="stop"){
+      const job=active.get(id);
+      check(job&&job.id===input.jobId,"任务已变化");
+      job.controller.abort();return view(user);
+    }
+    check(!active.has(id)&&!editing.has(id),"秘境正在执行或保存");
+    editing.add(id);
+    try{
+      const last=s.history[0];
+      if(action==="review"){
+        check(last?.state==="review"&&last.id===input.runId&&input.confirm===true,"请核对官网记录");
+        await update(id,d=>{d.history[0].state="archived";});
+        return view(user);
+      }
+      check(last?.state!=="review"&&last?.state!=="running","请先核对上一场秘境");
+      check(input.revision===s.revision,"配置已变化，请刷新");
+      const edit=fn=>update(id,d=>{fn(d);d.revision=uuid();});
+      if(action==="add"){
+        const username=String(input.username||"").trim(),password=String(input.password||"");
+        check(username&&password&&username.length<=80&&password.length<=256,"请输入账号和密码");
+        check(!roster(user).some(m=>m.username?.toLowerCase()===username.toLowerCase()),"账号已在名单中");
+        const result=await login(apiBase,username,password,networkForOwner(id));
+        const profile=result.user,userId=profile?.id??profile?.userId??profile?.uid;
+        check(userId&&result.token&&!s.members.some(m=>String(m.userId)===String(userId)),"角色重复或登录信息不完整");
+        await edit(d=>d.members.push({id:uuid(),username,password,userId,name:(String(input.name||"").trim()||profile.nickname||username).slice(0,36),
+          token:result.token,expiresAt:result.expiresAt,experience:profile.gameLobbyExp||0}));
+      }else if(action==="remove"){
+        check(s.members.some(m=>m.id===input.id)&&!s.teams.some(t=>t.members.includes(input.id)),"请先从队伍中移除该秘境账号");
+        await edit(d=>{d.members=d.members.filter(m=>m.id!==input.id);});
+      }else if(action==="save"){
+        const pool=roster(user),old=new Map(s.teams.map(t=>[t.id,t]));
+        check(Array.isArray(input.teams),"队伍列表无效");
+        const teams=input.teams.map((t,i)=>{
+          const prior=old.get(t.id);
+          check(!t.id||old.delete(t.id),"队伍重复或不存在");
+          check(Array.isArray(t.members)&&t.members.length>=2&&t.members.length<=4&&new Set(t.members).size===t.members.length&&
+            t.members.every(k=>pool.some(m=>m.id===k)),"每队请选择 2～4 个不同账号");
+          check(Object.hasOwn(types,t.type)&&Object.hasOwn(difficulties,t.difficulty)&&
+            (!t.type.endsWith("_dungeon")||t.difficulty==="abyss"),"秘境类型或难度无效");
+          check(typeof t.enabled==="boolean"&&typeof t.time==="string"&&validTime.test(t.time),"请设置正确的每日时间");
+          const time=now(),day=chinaDateKey(time);
+          const lastDay=prior?.lastDay||"";
+          const startDay=prior?.enabled&&prior.time===t.time?prior.startDay:
+            (clock(day,t.time)+60000<=time?chinaDateKey(time+86400000):day);
+          const identities=Object.fromEntries(t.members.map(k=>[k,pool.find(m=>m.id===k).username]));
+          return {id:prior?.id||uuid(),name:String(t.name||"").trim().slice(0,24)||"第 "+(i+1)+" 队",identities,
+            members:t.members,type:t.type,difficulty:t.difficulty,enabled:t.enabled,time:t.time,lastDay,startDay};
+        });
+        await edit(d=>{d.teams=teams;});
+      }else if(action==="start"){
+        const team=s.teams.find(t=>t.id===input.id);
+        check(team&&input.confirm===true,"请确认消耗本队可用次数、体力和深渊票");
+        launch(user,team,false);
+      }else throw Error("未知操作");
+      return view(user);
+    }finally{editing.delete(id);}
+  }
+  function tick(){
+    if(stopping)return;
+    const time=now(),day=chinaDateKey(time);
+    const tasks=[];
+    for(const id of Object.keys(root)){
+      const user=users.findById(id),s=get(id);
+      if(!user?.enabled||active.has(id)||editing.has(id)||["review","running"].includes(s.history[0]?.state))continue;
+      const team=s.teams.find(t=>t.enabled&&t.lastDay!==day&&t.startDay<=day&&time>=clock(day,t.time)&&
+        !t.members.some(k=>reservations.has(k)));
+      if(team)tasks.push(launch(user,team,true));
+    }
+    return Promise.all(tasks);
+  }
+  const handle=timer?setInterval(()=>{void tick();},15000):null;
+  handle?.unref();
+  return {view,operate,tick,busy:a=>reservations.has("game:"+a.id),
+    async removeUser(id){
+      const job=active.get(id);
+      if(job){job.controller.abort();await job.done;}
+      if(root[id])await update(id,null);
+    },
+    async stopAll(){
+      stopping=true;clearInterval(handle);
+      for(const job of active.values())job.controller.abort();
+      await Promise.all([...active.values()].map(j=>j.done));await tail;
+    }};
+}

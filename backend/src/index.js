@@ -19,6 +19,7 @@ import { normalizeNetwork } from "./net-client.js";
 
 import { activityService } from "./activity.js";
 import { gangBossService } from "./gang-boss.js";
+import { dungeonService } from "./dungeon.js";
 import { furnaceService } from "./furnace.js";
 import { lukeRaidService } from "./luke-raid.js";
 
@@ -505,6 +506,11 @@ async function main() {
 
   const activity = activityService(accounts,users);
   const gangBoss = gangBossService(accounts,users,pacer);
+  const dungeon = await dungeonService({
+    users,storage,networkForOwner,logger:rootLogger,apiBase:globalApiBase,
+    timer:config.previewOnly!==true,
+    available:user=>accounts.filter(a=>mayManageAccount(user,a)),dataFile:path.join(baseDir,"dungeon.json")
+  });
   const furnace = await furnaceService({
     users,storage,networkForOwner,logger:rootLogger,apiBase:globalApiBase,
     dataFile:path.join(baseDir,"furnace.json")
@@ -520,7 +526,7 @@ async function main() {
   async function transferAccounts(actor,target,count) {
     const owned = accounts.filter(a => a.owner === target.id);
     const defs = (config.accounts || []).filter(d => d.owner === target.id);
-    if (owned.length !== count || defs.length !== count || owned.some(a => a.legacy || activity.busy.has(a) || gangBoss.busy.has(a)))
+    if (owned.length !== count || defs.length !== count || owned.some(a => a.legacy || dungeon.busy(a) || activity.busy.has(a) || gangBoss.busy.has(a)))
       throw Error("账号数量已变化或正在签到，请刷新后重新确认");
     const change = async (owner) => {
       if (!count) return;
@@ -578,11 +584,13 @@ async function main() {
     gangBoss,
     lukeRaid,
     furnace,
+    dungeon,
     async deletePanelUser(actorId,body) {
       activity.paused = true;
       gangBoss.paused = true;
       try {
         const count=await users.deletePanelUser(actorId,body,transferAccounts);
+        await dungeon.removeUser(body.id);
         await furnace.removeUser(body.id);
         await lukeRaid.removeUser(body.id);
         return count;
@@ -640,6 +648,7 @@ async function main() {
     async relogin(user, accountId, input = {}) {
       const acct = this.ownedBy(user, accountId);
       if (!acct) throw new Error(`账号不存在: ${accountId || ""}`);
+      if (dungeon.busy(acct)) throw Error("秘境任务中，请稍后再试");
       if (activity.busy.has(acct) || gangBoss.busy.has(acct)) throw Error("正在执行签到或帮派 Boss，请稍后再试");
       const existing = (await readJson(acct.secretsPath, null)) || {};
       const username = String(input.username || "").trim() || existing.username || acct.username || "";
@@ -669,6 +678,7 @@ async function main() {
     gameNetwork,
     async setLocalExit(acct, exit) {
       if (acct.legacy || acct.savingExit) throw Error("旧版单账号或正在保存，暂不能更改");
+      if (dungeon.busy(acct)) throw Error("秘境任务中，请稍后再试");
       if (activity.busy.has(acct) || gangBoss.busy.has(acct)) throw Error("签到或帮派 Boss 执行中，请稍后重试");
       acct.savingExit = true;
       const old = acct.doc.localExit;
@@ -739,6 +749,7 @@ async function main() {
     async remove(user, accountId) {
       const acct = this.ownedBy(user, accountId);
       if (!acct) throw new Error(`账号不存在: ${accountId || ""}`);
+      if (dungeon.busy(acct)) throw Error("秘境任务中，请稍后再试");
       if (activity.busy.has(acct) || gangBoss.busy.has(acct)) throw Error("正在执行签到或帮派 Boss，请稍后再试");
       if (acct.legacy) throw new Error("旧单账号布局不支持从面板移除");
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -784,7 +795,7 @@ async function main() {
     rootLogger.info("main", `收到 ${signal}，正在停止…`);
     const draining = Promise.allSettled([
       ...accounts.map(acct => acct.scheduler?.stop()), dashboard.close(),
-      activity.stop(), gangBoss.stop(), furnace.stopAll(), lukeRaid.stopAll(),
+      activity.stop(), gangBoss.stop(), dungeon.stopAll(), furnace.stopAll(), lukeRaid.stopAll(),
     ]);
     // Flush immediately, then capture anything completed by in-flight jobs.
     // Leave headroom within systemd's 30 second stop timeout.

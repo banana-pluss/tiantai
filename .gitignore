@@ -36,6 +36,7 @@ trash/
 config.json
 users.json
 themes.json
+dungeon.json
 secrets.json
 mysql-password.txt
 *.sql.gz

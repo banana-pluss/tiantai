@@ -12,16 +12,19 @@ const modules = {
   "DRn1bzan.js": "5d3bedfea5d25ba38e90513baad24935c44b38566cb0495b18de6cefee9754f8"
 };
 const dataUrl = text => "data:text/javascript;base64," + Buffer.from(text).toString("base64");
-let loading;
-export async function prepareBossEngine() {
+async function download(file,hash) {
+  const response = await requestUrl(new URL(base+file), {method:"GET",timeoutMs:15000});
+  if (!response.ok) throw Error("官网战斗模块下载失败");
+  const source = await response.text();
+  if (createHash("sha256").update(source).digest("hex") !== hash)
+    throw Error("官网战斗模块已变化，需更新适配");
+  return source;
+}
+let loading, settlement;
+async function loadCalculator() {
   if (!loading) loading = (async () => {
     const downloaded = new Map(await Promise.all(Object.entries(modules).map(async ([file,hash]) => {
-      const response = await requestUrl(new URL(base+file), {method:"GET",timeoutMs:15000});
-      if (!response.ok) throw Error("官网战斗模块下载失败");
-      const source = await response.text();
-      if (createHash("sha256").update(source).digest("hex") !== hash)
-        throw Error("官网战斗模块已变化，需更新适配");
-      return [file, source];
+      return [file, await download(file,hash)];
     })));
     const entry = downloaded.get("DRn1bzan.js").replace(/from"\.\/([^"]+)"/g, (_,file) => {
       if (!downloaded.has(file) || file==="DRn1bzan.js") throw Error("未知战斗模块");
@@ -29,7 +32,10 @@ export async function prepareBossEngine() {
     });
     return dataUrl(entry);
   })().catch(error => { loading=null; throw error; });
-  const entry = await loading;
+  return loading;
+}
+export async function prepareBossEngine() {
+  const entry = await loadCalculator();
   return async input => {
     if (!input || !input.attacker || !input.defender || input.seed === undefined)
       throw Error("官网挑战数据不完整");
@@ -48,10 +54,50 @@ export async function prepareBossEngine() {
     });
   };
 }
+export async function prepareDungeonEngine() {
+  settlement ??= download("CjvPUARG.js","a479464eacf1f5ab57ce3ce4aa7d51406df2191be0836972071a4e4e86cda7e2")
+    .then(src=>import(dataUrl(src))).catch(e=>{settlement=null;throw e;});
+  const [entry,official]=await Promise.all([loadCalculator(),settlement]);
+  return async input=>{
+    if (!input?.battleToken || !input.clientBattle || input.seed==null || !Array.isArray(input.teamFighters))
+      throw Error("秘境战斗数据不完整");
+    official.m(input.clientBattle);
+    const summary=await new Promise((resolve,reject)=>{
+      const worker=new Worker(new URL(import.meta.url),{workerData:{entry,input,dungeon:true},
+        execArgv:[],resourceLimits:{maxOldGenerationSizeMb:128}});
+      const timer=setTimeout(()=>{worker.terminate();reject(Error("秘境战斗计算超时"));},30000);
+      worker.once("message",data=>{
+        clearTimeout(timer);
+        if(data.error)reject(Error("秘境战斗计算失败"));else resolve(data);
+      });
+      const failed=()=>{clearTimeout(timer);reject(Error("秘境战斗计算退出"));};
+      worker.once("error",failed);
+      worker.once("exit",failed);
+    });
+    await official.w(input.clientBattle);
+    return official.p(input.clientBattle,input.battleToken,summary);
+  };
+}
+
+function dungeonSummary({floorResults,floorsCleared,died}) {
+  const stats=new Map();
+  const count=n=>Math.min(999999999,Math.max(0,Math.floor(Number(n)||0)));
+  const floorSummaries=floorResults.map(row=>{
+    for(const fighter of row.teamResults||[]) {
+      const id=String(fighter.userId);
+      const total=stats.get(id)??{userId:fighter.userId,username:fighter.name||"玩家"+id,damageDealt:0,damageTaken:0,healingDone:0};
+      for(const key of ["damageDealt","damageTaken","healingDone"])total[key]+=count(fighter[key]);
+      stats.set(id,total);
+    }
+    return {floor:row.floor,isBoss:!!row.isBoss,won:!!row.won,monsterName:row.monsterName,
+      rounds:count(row.rounds),expGained:count(row.expGained),healed:!!row.healed};
+  });
+  return {floorsCleared,died,floorSummaries,battleStats:[...stats.values()]};
+}
 if (!isMainThread) {
   try {
     const {u} = await import(workerData.entry);
-    const result = u().executeBattle(workerData.input);
-    parentPort.postMessage({atkWon:result.atkWon});
+    if(workerData.dungeon)parentPort.postMessage(dungeonSummary(u().runTeamDungeon(workerData.input)));
+    else parentPort.postMessage({atkWon:u().executeBattle(workerData.input).atkWon});
   } catch { parentPort.postMessage({error:true}); }
 }
