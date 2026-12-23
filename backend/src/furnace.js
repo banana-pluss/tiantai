@@ -55,6 +55,10 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     });
   }
   const network=id=>networkForOwner(id)||{};
+  function summary(user) {
+    const s=get(user.id);
+    return {members:s.members.length,teams:s.teams.length,running:active.has(user.id),review:s.history[0]?.state==="review"};
+  }
   function view(user) {
     const s=get(user.id);
     return {
@@ -223,5 +227,5 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     await Promise.allSettled([...jobs.map(j=>j.task),...refreshing.values()]);
     await tail;
   }
-  return {operate,view,removeUser,stopAll};
+  return {operate,view,summary,removeUser,stopAll};
 }

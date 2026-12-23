@@ -55,7 +55,7 @@
  --wash:color-mix(in srgb,var(--surface) 28%,var(--paper))
 }
 [data-theme] :is(aside,header,.panel,.field,.el-checkbox.is-bordered){background:var(--surface)}
-[data-theme] :is(nav small,footer,.identity small,.icon-btn,td em,th,.farm-state.paused){color:var(--soft)}
+[data-theme] :is(nav small,footer,.identity small,.icon-btn,td em,th){color:var(--soft)}
 [data-theme] :is(table,nav button,label:not(.el-checkbox,.scope-label,.el-radio)){color:var(--ink)}
 [data-theme] :is(.server,th,.switch,.stats>div,.chip,.status.disabled,.el-pagination.is-background button){background:var(--wash)}
 [data-theme] :is(nav button.active,nav button:hover,.icon-btn:hover,.pop button:hover,.avatar,.el-checkbox.is-bordered.is-checked){background:var(--light);color:var(--brand)}
@@ -91,7 +91,6 @@
 [data-theme=night] .gold,[data-theme=night] .status:not(.ready,.disabled,.error),[data-theme=night] .warning{background:#392d22;color:#ffc46a}
 [data-theme=night] .blue{color:#c69dff;background:#302546}
 [data-theme=night] .pink,[data-theme=night] .status.error{color:#ff9eac;background:#442430}
-[data-theme=night] .farm-state:not(.paused){color:var(--brand)}
 [data-theme=night] .good{color:var(--brand)!important}
 [data-theme=night] .danger{color:#ff93a5!important}
 [data-theme=night] .metric{position:relative;overflow:hidden}
@@ -122,8 +121,6 @@
 }
 @media(min-width:1240px){
  [data-theme=night] .overview-body{display:grid;grid-template-columns:minmax(0,1fr) minmax(280px,24%);gap:17px;align-items:start}
- [data-theme=night] .game-list :is(td,th){padding-inline:8px}
- [data-theme=night] .game-list :is(td,th):first-child{padding-left:15px}
 }
 @media(min-width:721px) and (max-width:1239px){.monitor{grid-template-columns:1fr 1fr}}
 @media(max-width:960px){[data-theme=night] .trend{display:none}}
@@ -151,7 +148,6 @@
 [data-theme=workbench] .tiles{border:1px solid var(--line);background:white;border-radius:10px;gap:0;padding-block:19px}
 [data-theme=workbench] .metric{flex-direction:row-reverse;justify-content:space-between;padding-block:0;border:0;border-radius:0;box-shadow:none}
 [data-theme=workbench] .metric:nth-child(n+2){border-left:1px solid var(--line)}
-[data-theme=workbench] .account-table :is(td,th){padding-block:10px}
 .state-tabs{display:flex;gap:20px;overflow:auto;padding:0 23px;border-bottom:1px solid var(--line)}
 .state-tabs button{padding:12px 0;white-space:nowrap;color:var(--soft);border-bottom:3px solid transparent}
 .state-tabs button[aria-pressed=true]{color:var(--brand);border-color:currentColor;font-weight:bold}
@@ -175,7 +171,7 @@
 [data-theme=pixel] nav svg{color:#af652b}
 [data-theme=pixel] nav button:nth-of-type(2n) svg{color:#4c903b}
 [data-theme=pixel] nav button:nth-of-type(3n) svg{color:#437fba}
-[data-theme=pixel] :is(.panel,.overview-top,.account-table tr){border:2px solid #774621;box-shadow:0 4px #d9af78;border-radius:13px}
+[data-theme=pixel] :is(.panel,.overview-top){border:2px solid #774621;box-shadow:0 4px #d9af78;border-radius:13px}
 [data-theme=pixel] .overview-top{
  padding:24px 30px;
  background:linear-gradient(90deg,#8edeff 0%,#89dcff 17%,transparent 49%),var(--pixel-art) right 46%/84% auto no-repeat,#6acefa;
@@ -189,44 +185,9 @@
 [data-theme=pixel] .metric strong{font-size:20px;margin:0}
 [data-theme=pixel] .metric i{width:32px;height:32px;background:none}
 [data-theme=pixel] .metric svg{stroke-width:2.7}
-[data-theme=pixel] .panel.game-list{border:0;padding:0;background:none;box-shadow:none;overflow:visible}
-[data-theme=pixel] .game-list :is(.head,.filters,.pager){padding-inline:0}
-[data-theme=pixel] .game-list .scroll{overflow:visible}
-[data-theme=pixel] .account-table{display:block;white-space:normal}
-[data-theme=pixel] .account-table thead{display:none}
-[data-theme=pixel] .account-table tbody{display:grid;gap:21px;grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr))}
-[data-theme=pixel] .account-table tr{
- margin:0;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:14px 0;align-items:center;
- background:var(--surface);padding:18px;position:relative
-}
-[data-theme=pixel] .list .account-table tr td{background:none;border:0;padding:0!important;width:auto;min-width:0;grid-column:span 2;flex:none}
-[data-theme=pixel] .list .account-table tr td:first-child{grid-column:span 4}
-[data-theme=pixel] .account-table td:nth-child(2){justify-self:end}
-[data-theme=pixel] .account-table .identity i{border:2px solid #81522b;border-radius:8px;width:46px;height:46px}
+[data-theme=pixel] .account-card .identity i{border:2px solid #81522b;border-radius:8px;width:46px;height:46px}
 [data-theme=pixel] .identity i svg{width:40px;height:36px}
-[data-theme=pixel] .identity>div{min-width:0}
-[data-theme=pixel] .list .account-table tr td[data-label]{background:#faf2db;text-align:center;padding:12px 0!important;white-space:nowrap;line-height:22px}
-[data-theme=pixel] .account-table td[data-label]:before{content:attr(data-label);font-size:12px;color:var(--soft);display:block}
-[data-theme=pixel] .account-table .farm-cell{border-radius:9px 0 0 9px}
-[data-theme=pixel] .account-table .battle-cell{border-radius:0 9px 9px 0}
-[data-theme=pixel] .account-table .farm-state{vertical-align:top}
-[data-theme=pixel] .account-table .sign-cell{grid-row:3;grid-column:1/4!important}
-[data-theme=pixel] .list .account-table tr td:last-child{position:static;grid-column:4/-1;justify-self:end}
 [data-theme=pixel] .game-list .link{color:#236845}
-@media(min-width:1100px){
- [data-theme=pixel] .account-table tbody{grid-template-columns:repeat(3,minmax(0,1fr))}
-}
-@media(min-width:1030px){
- :is([data-theme=pixel],[data-theme=garden],[data-theme=night]) .game-list{display:grid;grid-template-columns:1fr auto;align-content:start}
- :is([data-theme=pixel],[data-theme=garden],[data-theme=night]) .game-list>.head{display:contents}
- :is([data-theme=pixel],[data-theme=garden],[data-theme=night]) .game-list .head .push{display:none}
- :is([data-theme=pixel],[data-theme=garden],[data-theme=night]) .game-list h2{grid-area:1/1;justify-self:start;align-self:center;margin-left:22px}
- :is([data-theme=pixel],[data-theme=garden],[data-theme=night]) .game-list .head button{grid-area:1/2;margin-right:22px}
- :is([data-theme=pixel],[data-theme=garden],[data-theme=night]) .game-list .filters{grid-area:1/1;justify-self:end;padding-inline:0 12px;margin:0}
- :is([data-theme=pixel],[data-theme=garden],[data-theme=night]) .game-list>.scroll{margin-top:18px;min-width:0}
- :is([data-theme=pixel],[data-theme=garden],[data-theme=night]) .game-list>:is(.scroll,.empty,.pager,.hint){grid-column:1/-1}
- [data-theme=pixel] .game-list .head button,[data-theme=pixel] .game-list h2{margin:0}
-}
 @media(max-width:1199px){
  [data-theme=pixel] .tiles{width:57%}
  [data-theme=pixel] .metric i{display:none}
@@ -239,7 +200,6 @@
  [data-theme=pixel] .metric small{font-size:12px}
  [data-theme=pixel] .metric em{display:none}
  [data-theme=pixel] .metric strong{font-size:17px}
- [data-theme=pixel] .account-table tr{padding:13px}
  [data-theme=pixel] .hero h1{font-size:21px;letter-spacing:0}
 }
 @media(max-width:500px){

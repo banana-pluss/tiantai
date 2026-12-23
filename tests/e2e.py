@@ -117,10 +117,20 @@ ApiClient.prototype.request=async function(method,path,o){
  if(token==="acc10")throw Object.assign(Error("limit"),{status:429});
  return {success:true,data:{activity:token==="acc6"?null:activity}};
 };''')
- for a in accts:
+ # Cached progress for the fake Beijing day in offline.mjs. Raid accounts are personal.
+ day=time.strftime('%Y-%m-%d',time.gmtime())
+ roster=[dict(id='raid'+str(i)) for i in range(8)]
+ (d/'furnace.json').write_text(json.dumps({users[0]['id']:dict(members=roster[:3],teams=[{}],history=[])}))
+ (d/'luke-raid.json').write_text(json.dumps(dict(users={users[0]['id']:dict(members=roster,presets=[{},{}])})))
+ for i,a in enumerate(accts):
   path=d/'accounts'/a['id']
   path.mkdir(parents=True)
   (path/'secrets.json').write_text(json.dumps(dict(username=a['id'],token=a['id'],privateKeyJwk=fakeKey)))
+  state=dict(farm=dict(date=day,stats=dict(harvests=12+i,plants=8+i)),
+             territory=dict(date=day,stats=dict(registers=i+3,attacks=i+1)))
+  if i in (0,2,3):
+   state['gangBoss']=dict(identity=a['id'],date=day,contribution={0:80,2:150,3:0}[i],limit=150)
+  (path/'state.json').write_text(json.dumps(state))
  for preview in (True,False):
   with socket.socket() as sock:
    sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -155,7 +165,12 @@ ApiClient.prototype.request=async function(method,path,o){
     expected=[a['id'] for a in accts if not i or a['owner']==users[i]['id']]
     rows=get('/api/accounts',session)['accounts']
     assert [a['id'] for a in rows]==expected and len(rows)==count
-    assert [a['id'] for a in get('/api/status',session)['accounts']]==expected
+    status=get('/api/status',session)
+    assert [a['id'] for a in status['accounts']]==expected
+    if not preview:
+     for key,members,teams in [('furnace',3,1),('lukeRaid',8,2)]:
+      assert status[key]==dict(members=0 if i else members,teams=0 if i else teams,running=False,review=False)
+     assert all(not a['signin']['signed'] for a in status['accounts'])
     assert get('/api/me',session)['accountCount']==count
     assert all(('ownerName' in a)==(i==0) for a in rows)
     for a in accts:
@@ -237,7 +252,27 @@ ApiClient.prototype.request=async function(method,path,o){
      pg.wait_for_selector('[data-tab=signin]')
      pg.wait_for_selector('[data-manage=acc3]')
      assert pg.locator('aside .brand').inner_text().strip()=='天台'
+     cards=pg.locator('.account-card')
+     assert cards.count()==12 and cards.nth(1).bounding_box()['x']>cards.first.bounding_box()['x']
+     assert pg.locator('[data-raid]').count()==2
+     assert '8 个账号 · 2 支队伍' in pg.locator('[data-raid=lukeRaid]').inner_text()
+     assert pg.locator('[data-account=acc3] [data-feature]').count()==4
+     assert '收获 12' in pg.locator('[data-account=acc2] [data-feature=farm]').inner_text()
+     assert '攻打 1' in pg.locator('[data-account=acc2] [data-feature=territory]').inner_text()
+     assert '已签到' in pg.locator('[data-account=acc4] [data-feature=signin]').inner_text()
+     assert '未查询' in pg.locator('[data-account=acc3] [data-feature=boss]').inner_text()
+     assert '已满' in pg.locator('[data-account=acc4] [data-feature=boss]').inner_text()
+     assert '贡献 0 / 150' in pg.locator('[data-account=acc5] [data-feature=boss]').inner_text()
      screenshot('overview')
+     pg.click('.pager .btn-next')
+     pg.wait_for_selector('[data-account=acc14]')
+     assert cards.count()==1
+     pg.click('.pager .btn-prev')
+     pg.click('[data-account=acc3] [data-feature=boss]')
+     pg.wait_for_selector('#bossRows [data-id=acc3]')
+     assert pg.locator('#bossRows tr').count()==1
+     pg.click('[data-tab=overview]')
+     pg.wait_for_selector('[data-account=acc3]')
      for theme in ('garden','night','workbench','pixel','classic'):
       pg.click('.theme-trigger')
       pg.click('[data-choice='+theme+']')
@@ -249,7 +284,7 @@ ApiClient.prototype.request=async function(method,path,o){
        pg.wait_for_selector('html.dark .ring')
       if theme=='workbench':
        pg.locator('.state-tabs button').nth(1).click()
-       assert pg.locator('tbody tr .status:not(.ready)').count()==0
+       assert pg.locator('.account-card .status:not(.ready)').count()==0
        pg.get_by_text('重置',exact=True).click()
       screenshot('theme-'+theme)
       pg.set_viewport_size({'width':390,'height':844})
@@ -278,7 +313,7 @@ ApiClient.prototype.request=async function(method,path,o){
      assert pg.evaluate("document.documentElement.scrollWidth<=innerWidth")
      pg.set_viewport_size({'width':1400,'height':900})
      pg.get_by_placeholder('搜索备注、账号或所属用户').fill('acc14')
-     assert pg.locator('.account-table tbody tr').count()==1
+     assert cards.count()==1
      pg.get_by_placeholder('搜索备注、账号或所属用户').fill('')
      pg.click('[data-tab=signin]')
      pg.wait_for_selector('#signRows [data-sign=run]')

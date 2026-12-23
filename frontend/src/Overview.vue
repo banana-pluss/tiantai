@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
-import {Search,Plus,ChevronRight,MoreHorizontal,UsersRound,CirclePlay,Leaf,Swords,Cat,LogIn,Trash2,CalendarDays,ArrowUpRight} from 'lucide-vue-next'
-import {accounts,go,me,mode,preview,stats,fmt,theme,type Account} from './core'
-import {useOverviewActivity} from './overviewActivity'
-import Mascot from './Mascot.vue'
+import {Search,Plus,ChevronRight,UsersRound,CirclePlay,Leaf,Swords,Cat,Flame,Sun,CalendarDays,ArrowUpRight} from 'lucide-vue-next'
+import {accounts,go,me,mode,preview,stats,fmt,theme,overview,type Account} from './core'
+import {signState,useOverviewActivity} from './overviewActivity'
+import AccountCard from './AccountCard.vue'
 import Scenery from './Scenery.vue'
 defineEmits<{open:[id?:string];remove:[id:string]}>()
-const search=ref(''),state=ref(''),page=ref(1),size=ref(10)
-const {signs,signState,feed,signError,logError,signed,percent}=useOverviewActivity()
+const search=ref(''),state=ref(''),page=ref(1),size=ref(12)
+const {feed,logError,signed,percent}=useOverviewActivity()
 const desk=computed(()=>theme.value==='workbench'),pixel=computed(()=>theme.value==='pixel')
 const owner=ref(''),farm=ref(''),sign=ref('')
 const owners=computed(()=>Array.from(new Set(accounts.value.map(a=>a.ownerName||'未分配'))))
@@ -18,7 +18,7 @@ const results=computed(()=>accounts.value.filter(a=>
  (!state.value||a.mode===state.value)&&
  (!owner.value||(a.ownerName||'未分配')===owner.value)&&
  (!farm.value||!!a.farmEnabled===(farm.value==='on'))&&
- (!sign.value||signState(a.id)===sign.value)&&
+ (!sign.value||signState(a)===sign.value)&&
  [a.name,a.id,a.username,a.ownerName].join(' ').toLowerCase().includes(search.value.trim().toLowerCase())))
 watch([search,state,owner,farm,sign,size],()=>page.value=1)
 watch(()=>results.value.length,n=>page.value=Math.min(page.value,Math.max(1,Math.ceil(n/size.value))))
@@ -33,7 +33,10 @@ const tiles=computed(()=>[
 ])
 const today=computed(()=>new Date(stats.value!.serverTime).toLocaleDateString('zh-CN',{timeZone:'Asia/Shanghai',month:'long',day:'numeric',weekday:'long'}))
 const hello=computed(()=>{const hour=(new Date(stats.value!.serverTime).getUTCHours()+8)%24;return hour<6?'夜深了':hour<12?'上午好':hour<14?'中午好':hour<18?'下午好':'晚上好'})
-const colors=['violet','mint','gold','blue','pink']
+const raids=[
+ {id:'furnace',name:'失落熔炉',icon:Flame,tone:'gold'},
+ {id:'lukeRaid',name:'光暗核心攻坚',icon:Sun,tone:'violet'}
+] as const
 const samples=ref<number[][]>([])
 watch([theme,tiles],([key,current])=>{
  samples.value=key==='night'?[...samples.value.slice(-23),current.map(t=>t.value)]:[]
@@ -60,9 +63,21 @@ function points(index:number){
  </section>
 </div>
 </div>
+<div class="raid-links">
+ <button v-for="r in raids" :key="r.id" class="panel raid-link" :data-raid="r.id" @click="go(r.id,'')">
+  <i :class="r.tone"><component :is="r.icon"/></i>
+  <div><b>{{r.name}}</b>
+   <small v-if="overview?.[r.id]">{{overview[r.id]?.members}} 个账号 · {{overview[r.id]?.teams}} 支队伍</small>
+   <small v-else>查看队伍</small>
+  </div>
+  <span v-if="overview?.[r.id]?.review" class="status error">待核对</span>
+  <span v-else-if="overview?.[r.id]?.running" class="status ready">进行中</span>
+  <ChevronRight/>
+ </button>
+</div>
 <div class="overview-body">
-<section class="panel list game-list">
- <div class="head"><h2>游戏账号 <sup>{{accounts.length}}</sup></h2><div class="push"/><el-button type="primary" id="addAccountBtn" :disabled="preview" @click="$emit('open')"><Plus/>添加账号</el-button></div>
+<section class="game-list">
+ <div class="head"><h2>游戏账号 <sup>{{accounts.length}}</sup></h2><el-button type="primary" id="addAccountBtn" :disabled="preview" @click="$emit('open')"><Plus/>添加账号</el-button></div>
  <div v-if="desk" class="state-tabs">
   <button v-for="s in ['',...modes]" :key="s" :aria-pressed="state===s" @click="state=s">{{s?mode(s):'全部'}} <sup>{{s?accounts.filter(a=>a.mode===s).length:accounts.length}}</sup></button>
  </div>
@@ -76,34 +91,21 @@ function points(index:number){
    <button class="link" @click="resetFilters();search=state=''">重置</button>
   </template>
  </div>
- <p class="hint" v-if="signError">暂时无法读取签到状态，稍后自动重试。</p>
- <div class="scroll"><table class="account-table">
-  <thead><tr><th>游戏账号</th><th v-if="me?.managesAll&&!pixel">所属用户</th><th>运行状态</th><th>农场</th><th v-if="desk||pixel">今日签到</th><th>今日收获 / 补种</th><th>报名 / 攻打</th><th>操作</th></tr></thead>
-  <tbody><tr v-for="(a,i) in rows" :key="a.id">
-   <td><div class="identity"><i :class="colors[i%colors.length]"><Cat v-if="theme==='classic'"/><Mascot v-else :index="i" :pixel="pixel"/></i><div><b>{{a.name}}</b><small>{{a.id}}{{a.username?' · '+a.username:''}}{{pixel&&me?.managesAll?' · '+(a.ownerName||'未分配'):''}}</small></div></div></td>
-   <td v-if="me?.managesAll&&!pixel">{{a.ownerName||'未分配'}}</td>
-   <td><el-popover placement="top" width="250"><template #reference><span class="status" :class="a.mode">{{mode(a.mode)}}</span></template><div class="stack">{{a.modeText?.replace(/^：/,'')||mode(a.mode)}}<small>登录到期 {{fmt(a.tokenExpiresAt)}}</small><small>{{a.territorySummary}}</small></div></el-popover></td>
-   <td class="farm-cell" data-label="农场"><span class="farm-state" :class="{paused:!a.farmEnabled}"><Leaf/>{{a.farmEnabled?'已开启':'已暂停'}}</span></td>
-   <td v-if="desk||pixel" class="sign-cell"><button class="link" @click="go('signin',a.id)"><CalendarDays/>{{signs?signState(a.id):'查看签到'}}</button></td>
-   <td class="harvest-cell" data-label="收获 / 补种">{{a.farmStats.harvests||0}} <em>/</em> {{a.farmStats.plants||0}}</td>
-   <td class="battle-cell" data-label="报名 / 攻打">{{a.territoryStats.registers||0}} <em>/</em> {{a.territoryStats.attacks||0}}</td>
-   <td><div class="inline"><button class="link" :data-manage="a.id" @click="go('farm',a.id)">管理 <ChevronRight/></button>
-    <el-popover trigger="click" width="160" placement="bottom-end"><template #reference><button class="icon-btn" title="更多操作"><MoreHorizontal/></button></template>
-     <div class="pop"><button @click="go('signin',a.id)"><ArrowUpRight/>活动签到</button><button :disabled="preview" @click="$emit('open',a.id)"><LogIn/>账号续登</button><button class="danger" :disabled="preview" @click="$emit('remove',a.id)"><Trash2/>移除账号</button></div>
-    </el-popover></div></td>
-  </tr></tbody>
- </table></div>
+ <div class="account-grid">
+  <AccountCard v-for="(a,i) in rows" :key="a.id" :account="a" :index="(page-1)*size+i"
+    @renew="$emit('open',a.id)" @remove="$emit('remove',a.id)"/>
+ </div>
  <div v-if="!rows.length" class="empty"><Cat/>{{accounts.length?'没有符合条件的账号':'还没有添加游戏账号'}}</div>
- <div class="pager"><span>共 {{results.length}} 个账号</span><el-pagination v-model:current-page="page" v-model:page-size="size" :total="results.length" :pager-count="5" :page-sizes="[10,20,50,100]" layout="sizes,prev,pager,next" background/></div>
+ <div class="pager"><span>共 {{results.length}} 个账号</span><el-pagination v-model:current-page="page" v-model:page-size="size" :total="results.length" :pager-count="5" :page-sizes="[12,24,48,96]" layout="sizes,prev,pager,next" background/></div>
 </section>
 <div v-if="theme==='night'" class="monitor">
  <section class="panel">
   <div class="head"><h2>今日签到</h2><button class="link" @click="go('signin','')">去签到 <ArrowUpRight/></button></div>
-  <div v-if="signs&&accounts.length" class="completion">
+  <div v-if="accounts.length&&accounts.every(a=>a.signin)" class="completion">
    <div class="ring" :style="{'--percent':percent+'%'}"><strong>{{percent}}%</strong><small>完成率</small></div>
    <div>已签到　{{signed}}<br/>其余　　{{accounts.length-signed}}</div>
   </div>
-  <small v-else-if="!signError">{{signs?'暂无账号':'正在读取…'}}</small>
+  <small v-else>{{accounts.length?'暂无签到数据':'暂无账号'}}</small>
   <small>{{stats?.memoryMB}} MB · {{stats?.logCount}} 条日志</small>
  </section>
  <section class="panel">
@@ -114,3 +116,37 @@ function points(index:number){
 </div>
 </div>
 </template>
+
+<style scoped>
+.raid-links,.account-grid{display:grid;gap:16px}
+.raid-links{grid-template-columns:repeat(2,minmax(0,1fr))}
+.raid-link{display:flex;align-items:center;text-align:left;gap:13px;padding:14px 21px}
+.raid-link:hover{border-color:var(--brand)}
+.raid-link i{display:grid;place-items:center;border-radius:12px;width:38px;height:38px;flex:none}
+.raid-link div{display:flex;gap:16px;align-items:center;flex:1;flex-wrap:wrap}
+.raid-link>svg{color:var(--muted)}
+.game-list{min-width:0}
+.game-list .pager,.game-list .state-tabs{padding-inline:0}
+.account-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr))}
+@media(min-width:961px){
+ .game-list:not(:has(.state-tabs)){display:grid;grid-template-columns:1fr auto;gap:16px;align-content:start}
+ .game-list:not(:has(.state-tabs)) .head{display:contents}
+ .game-list:not(:has(.state-tabs)) h2{grid-area:1/1;align-self:center;justify-self:start}
+ .game-list:not(:has(.state-tabs)) .filters{grid-area:1/1;justify-self:end;margin:0}
+ .game-list>:is(.account-grid,.empty,.pager){grid-column:1/-1}
+ .game-list .pager{padding-top:0}
+}
+@media(max-width:1100px){
+ .raid-link div{align-items:start;flex-direction:column;gap:1px}
+}
+@media(max-width:720px){
+ .raid-links,.account-grid{gap:11px}
+ .raid-link.panel{padding:12px;gap:8px;flex-wrap:wrap}
+ .raid-link i{width:28px;height:28px;border-radius:9px}
+ .raid-link b{font-size:13px}
+ .raid-link small{font-size:11px;white-space:nowrap}
+ .raid-link>svg{display:none}
+ .game-list .filters{margin:11px 0}
+ .game-list .pager{margin-top:14px}
+}
+</style>

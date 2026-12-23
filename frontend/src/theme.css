@@ -36,7 +36,7 @@ em{font-size:12px;font-style:normal;font-weight:400;color:var(--muted)}
 .danger{color:#d24a61!important}
 .good{color:#159573!important}
 .push{flex:1}
-.inline,.actions,.scope,.head,.filters,.brand,.sync,.person,.identity,.pop button,.link,.icon-btn,.loading,.login-page,.pager,.farm-state,.server>span,.hero section>span{display:flex;align-items:center;gap:10px}
+.inline,.actions,.scope,.head,.filters,.brand,.sync,.person,.identity,.pop button,.link,.icon-btn,.loading,.login-page,.pager,.server>span,.hero section>span{display:flex;align-items:center;gap:10px}
 .head{justify-content:space-between;flex-wrap:wrap}
 .inline{gap:14px}
 .icon-btn{width:32px;height:32px;justify-content:center;border-radius:9px;color:#74798f;flex:none}
@@ -117,15 +117,12 @@ tr:hover td{background:#fbfaff}
 .identity i svg{width:21px;height:21px}
 .identity b{display:block;max-width:215px;white-space:normal;overflow-wrap:anywhere}
 .identity small{margin:1px 0 0;max-width:210px;color:#9095ac}
-.status,.farm-state{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-size:12px;border-radius:8px;font-weight:500}
+.status{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-size:12px;border-radius:8px;font-weight:500}
 .status{background:#fff3df;color:#ad6a15;padding:5px 9px}
 .status:before{content:'';width:6px;height:6px;background:currentColor;border-radius:50%}
 .status.ready{color:#158767;background:#e0f8ef}
 .status.error{color:#c34654;background:#ffedf0}
 .status.disabled,.chip{color:var(--soft);background:#f2f3f8}
-.farm-state{font-size:13px;color:#189470}
-.farm-state svg{height:15px;width:15px}
-.farm-state.paused{color:#9399ad}
 .pager{justify-content:space-between;flex-wrap:wrap;padding-top:14px;color:var(--soft);font-size:13px;gap:8px}
 footer{display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;color:#9298ad;font-size:12px;padding:0 3px}
 .scope{flex-wrap:wrap;padding:15px 21px;gap:11px}
@@ -187,7 +184,6 @@ label:not(.el-checkbox,.scope-label,.el-radio){font-size:13px;color:#505572;disp
  .content{padding:20px}
  .metric{padding:16px;gap:11px}
  .tiles{gap:12px}
- .account-table td,.account-table th{padding:13px 9px}
 }
 @media(max-width:960px){
  .shell,.shell:not(.collapsed){--side:0px}
@@ -230,20 +226,6 @@ label:not(.el-checkbox,.scope-label,.el-radio){font-size:13px;color:#505572;disp
  .head{gap:7px}
  h2{font-size:16px}
  .grid,.grid.two{grid-template-columns:1fr;gap:14px}
- .account-table,.account-table tbody{display:block;white-space:normal}
- .account-table thead{display:none}
- .account-table tr{display:flex;flex-wrap:wrap;gap:9px 14px;align-items:center;position:relative;margin:0 14px;padding:15px 0;border-top:1px solid var(--line)}
- .list .account-table td,.list .account-table td:first-child,.list .account-table td:last-child{padding:0;border:0;width:auto;font-size:12px}
- .account-table td:first-child{flex-basis:100%;padding-right:98px!important}
- .account-table td:last-child{position:absolute;right:0;top:18px}
- .account-table td:nth-last-child(3):before{content:'收获 / 补种 ';color:var(--soft)}
- .account-table td:nth-last-child(2):before{content:'报名 / 攻打 ';color:var(--soft)}
- .account-table td:nth-last-child(3){flex-basis:48%}
- .account-table td:nth-last-child(2){flex:1}
- .account-table td em{margin:0}
- .account-table .inline{gap:3px}
- .account-table .identity small{max-width:150px}
- .account-table .identity b{max-width:145px}
  .pager{border-top:1px solid var(--line)}
  .pager .el-pagination__sizes{display:none}
  .el-pagination.is-background .el-pager li,.el-pagination.is-background button{margin:0 2px;min-width:25px}
@@ -255,5 +237,5 @@ label:not(.el-checkbox,.scope-label,.el-radio){font-size:13px;color:#505572;disp
  .login-form h2{font-size:23px}
  .el-dialog{padding:20px}
 }
-@media(max-width:400px){.hero .scene{right:-52px;width:282px}.hero section{max-width:62%}.hero h1{font-size:19px}.metric i{width:33px;height:33px}.content{padding:10px}.account-table tr{gap:10px}.scope{gap:6px}.pager{justify-content:center}}
+@media(max-width:400px){.hero .scene{right:-52px;width:282px}.hero section{max-width:62%}.hero h1{font-size:19px}.metric i{width:33px;height:33px}.content{padding:10px}.scope{gap:6px}.pager{justify-content:center}}
 @media(max-width:355px){.hero .scene{width:233px;right:-40px}.hero section{max-width:58%}}

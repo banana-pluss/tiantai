@@ -34,7 +34,7 @@ const menu=[
 ] as const
 const nav=computed(()=>menu.filter(i=>i.id!=='users'||me.value?.role==='admin'))
 const title=computed(()=>menu.find(i=>i.id===page.value)?.title)
-const single=computed(()=>['farm','territory','notify','network','lukeRaid'].includes(page.value))
+const single=computed(()=>['farm','territory','notify','network'].includes(page.value))
 const sidebar=ref(false),collapse=ref(false),user=ref(''),password=ref(''),loginError=ref(''),loading=ref(true),loginBusy=ref(false)
 const modal=ref(false),target=ref(''),form=ref({username:'',password:'',name:''})
 const accountLabel=computed(()=>accounts.value.find(a=>a.id===target.value)?.name)

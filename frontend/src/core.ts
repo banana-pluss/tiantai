@@ -9,10 +9,18 @@ export const theme=computed<Theme>(()=>{
  const key=me.value?.theme
  return key&&Object.hasOwn(themes,key)?key:'classic'
 })
-export interface Account {id:string;name:string;username:string;ownerName?:string;ownerId?:string;tokenExpiresAt?:string;mode:string;modeText:string;farmEnabled:boolean;farmStats:Numbers;territoryStats:Numbers;territorySummary:string}
+export interface Account {
+ id:string;name:string;username:string;ownerName?:string;ownerId?:string;tokenExpiresAt?:string;mode:string;modeText:string
+ farmEnabled:boolean;farmStats:Numbers;territoryStats:Numbers;territorySummary:string
+ territoryMode?:'paused'|'auto'|'watch'|null;notifyEnabled?:boolean
+ signin?:Pick<Sign,'enabled'|'busy'|'ready'|'signed'|'progress'|'message'>
+ boss?:{enabled:boolean;busy:boolean;ready:boolean;resting:boolean;needsReview:boolean;checking:boolean;
+   contribution:number|null;limit:number|null;books:number|null;inventoryBooks:number|null}
+}
 export interface Job {name:string;status:string;nextAt:number;lastError?:string;detail?:{summary?:string;error?:string}}
 export interface Base {service:string;pid:number;uptimeSec:number;serverTime:number;memoryMB:number;logCount:number}
-export interface Overview extends Base {accounts:Account[]}
+interface TeamSummary {members:number;teams:number;running:boolean;review:boolean}
+export interface Overview extends Base {accounts:Account[];furnace?:TeamSummary;lukeRaid?:TeamSummary}
 export interface Crop {id:string;name:string}
 export interface Farm {enabled:boolean;crop:Crop;eveningCrop:Crop;crops:Crop[];eveningStartMinutes:number;doubleBeforeHarvest:boolean;accelerateAfterPlant:boolean;christmasPlanEnabled:boolean;harvestWaitMaxSeconds:number;doubleHarvestWaitMaxSeconds:number}
 export interface Territory {maps:{name:string;slug:string;selected:boolean}[];autoRegister:boolean;skipAttackWhenHasTerritory:boolean;contributionFilterEnabled:boolean;contributionMin:number;restEnabled:boolean;openHourStart:number;openHourEnd:number;readGapMs:number;writeGapMs:number;detailTtlMs:number;maxWritesPerMinute:number;supplyEnabled:boolean;supplyMaxAttempts:number}
@@ -68,7 +76,7 @@ export async function refresh(){
  }catch(e){if(n===rev&&me.value)online.value=message(e)}
 }
 export function go(next:Page,id=selected.value){
- if(next==='overview'||next==='furnace')id=''
+ if(next==='overview'||next==='furnace'||next==='lukeRaid')id=''
  if(!id&&['farm','territory','network','notify'].includes(next))id=accounts.value[0]?.id||''
  if(id!==selected.value)detail.value=undefined
  page.value=next;selected.value=id
@@ -83,7 +91,7 @@ export async function init(){
  if(!me.value)return
  try{
  const [p,id]=JSON.parse(sessionStorage.getItem('qpet-view-'+user.id)||'[]')
- if(['farm','territory','network','signin','boss','furnace','logs','notify','overview',...(user.role==='admin'?['users']:[])].includes(p)&&(!id||accounts.value.some(a=>a.id===id)))go(p,id)
+ if(['farm','territory','network','signin','boss','furnace','lukeRaid','logs','notify','overview',...(user.role==='admin'?['users']:[])].includes(p)&&(!id||accounts.value.some(a=>a.id===id)))go(p,id)
  }catch{}
  try{egress.value=(await request<{options:Network[]}>('egress-options')).options||[]}catch{}
 }

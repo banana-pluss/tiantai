@@ -304,8 +304,14 @@ export class Dashboard {
       serverTime: Date.now(),
       logCount: this.logger?.count?.({ accounts: owned.map((acct) => acct.id), includeGlobal: user.role === "admin" }) || 0,
       defaultAccountId: owned[0]?.id || "",
+      // Team rosters belong to the panel user, independently of game account ownership.
+      furnace: this.accountManager?.furnace?.summary(user),
+      lukeRaid: this.accountManager?.lukeRaid?.summary(user),
       accounts: owned.map((acct) => {
+        const sign = this.accountManager?.activity?.view(acct);
+        const boss = this.accountManager?.gangBoss?.view(acct);
         const payload = this.accountPayload(acct);
+        const territory = payload.territoryControl;
         const tj = (payload.jobs || []).find((job) => job.name === "territory");
         return {
           id: acct.id,
@@ -320,6 +326,17 @@ export class Dashboard {
           farmEnabled: payload.farmControl ? payload.farmControl.enabled !== false : true,
           farmStats: payload.farm.stats || {},
           territoryStats: payload.territory.stats || {},
+          territoryMode: !territory ? null : !territory.maps.some(m => m.selected) ? "paused" : territory.autoRegister ? "auto" : "watch",
+          notifyEnabled: payload.notificationControl?.enabled,
+          signin: sign && {
+            enabled: sign.enabled, busy: sign.busy, ready: sign.ready, signed: sign.signed,
+            progress: sign.message === "今日尚未查询" ? "" : sign.progress, message: sign.message,
+          },
+          boss: boss && {
+            enabled: boss.enabled, busy: boss.busy, ready: boss.ready, resting: boss.resting,
+            needsReview: boss.needsReview, checking: boss.checking,
+            contribution: boss.contribution, limit: boss.limit, books: boss.books, inventoryBooks: boss.inventoryBooks,
+          },
           territorySummary: tj && tj.detail && tj.detail.summary ? tj.detail.summary : "",
         };
       }),

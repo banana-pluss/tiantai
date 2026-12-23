@@ -85,6 +85,15 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     }).catch((error) => logger?.error("lukeRaid", `保存日志失败: ${errorMessage(error)}`));
     logger?.[level === "error" ? "error" : level === "warn" ? "warn" : "info"]("lukeRaid", text);
   };
+  function summary(user) {
+    const state = ownState(root, user.id);
+    const phase = state.run?.phase;
+    return {
+      members: state.members?.length || 0, teams: state.presets?.length || 0,
+      running: !!phase && !["complete", "failed", "stopped"].includes(phase),
+      review: phase === "paused"
+    };
+  }
   function userView(user) {
     const state = ownState(root, user?.id);
     const run = state.run || null;
@@ -446,6 +455,6 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     updateQueue = task.catch(() => {});
     await task;
   }
-  const service = { init, view:userView, operate, stopAll, removeUser };
+  const service = { init, view:userView, summary, operate, stopAll, removeUser };
   return service;
 }
