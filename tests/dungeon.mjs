@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {EventEmitter} from "node:events";
 import {quota,dungeonService} from "../backend/src/dungeon.js";
 import {runDungeon} from "../backend/src/dungeon-room.js";
+import {nextDose,refilling} from "../backend/src/dungeon-stamina.js";
 import {connectLobby} from "../backend/src/game-lobby.js";
 
 const dungeon=(remaining,key="gold",extra={})=>({data:{dungeons:[{key,unlocked:true,dailyRemaining:remaining,staminaCost:5,...extra}]}});
@@ -21,10 +22,11 @@ async function fixture(){
   let time=Date.parse("2026-12-23T08:59:00+08:00"),db={},left=2,runs=0,fail=false,stale=false;
   const u={id:"a",enabled:true};
   const accounts=["a","b","c","d"].map((id,i)=>({id,name:id,username:id,owner:"a",mode:"ready",enabled:true,
-    signer:{token:"test-secret"},api:{network:{},get:async path=>path==="/user/profile"?{data:{id:i+1}}:dungeon(left+i)}}));
+    signer:{token:"test-secret"},api:{network:{},get:async path=>path==="/user/profile"?{data:{id:i+1}}:path==="/qpet/character"?{stamina:100}:dungeon(left+i)}}));
   const config={timer:false,now:()=>time,users:{findById:()=>u},networkForOwner:()=>({}),available:user=>user===u?accounts:[],
     storage:{globalDoc:()=>({readDocument:async()=>structuredClone(db),writeDocument:async x=>{db=structuredClone(x);}})},
     login:async()=>({user:{id:10},token:"test-secret"}),read:async()=>dungeon(left),
+    makeApi:()=>({get:async()=>({stamina:100})}),
     delay:async()=>{},room:async({save,members})=>{
       assert.equal(members[0].name,"a");
       assert(members.every(m=>m.token==="test-secret"));
@@ -123,4 +125,126 @@ test("dungeon sockets keep the selected proxy and isolate connections",async()=>
     const s=new EventEmitter();queueMicrotask(()=>s.emit("authenticated",{success:true}));return s;
   };
   await connectLobby("https://fixture.invalid/api",{},{proxy:"socks5://127.0.0.1:23011"},factory,true);
+});
+
+const levels=["bronze","silver","gold","platinum","diamond","master","legend"];
+const ordinary={...team,type:"sequence",autoPotion:true};
+async function campaign(){
+  const user={id:"u",enabled:true},rooms=[],uses=[],db={};
+  const actors=[0,1].map(i=>({
+    stamina:i?90:0,small:2,medium:1,large:2,
+    left:[i?1:3,2,0,1,0,1,1],costs:[10,10,5,10,10,10,10]
+  }));
+  const accounts=actors.map((a,i)=>{
+    const id=i?"b":"a";
+    a.api={network:{},async get(path){
+      if(path==="/user/profile")return {data:{id:i+1}};
+      if(path==="/qpet/character")return {data:{stamina:a.stamina,max_stamina:300}};
+      if(path==="/qpet/stamina-supply")return {data:{items:{
+        stamina_small:{quantity:a.small,dailyRemaining:a.limit??5},
+        stamina_medium:{quantity:a.medium},stamina_large:{quantity:a.large},stamina_bread:{quantity:100}
+      }}};
+      assert.equal(path,"/qpet/dungeon/status");
+      const normal=levels.map((key,j)=>({key,unlocked:j!==6,dailyRemaining:a.left[j],staminaCost:a.costs[j]}));
+      const deep=["abyss_dungeon","abyss_epic_dungeon"].map(key=>({
+        key,unlocked:true,ticketCount:50,ticketCost:20,dailyRemaining:4,staminaCost:10
+      }));
+      return {data:{dungeons:[...deep,...normal.reverse()]}};
+    },async post(path,body,opts){
+      assert.equal(path,"/qpet/inventory/use");
+      assert.equal(opts.retries,0);assert.equal(body.quantity,1);
+      uses.push(body.itemId);
+      const key=body.itemId.slice(8);
+      assert.ok(a[key] > 0);
+      a[key]--;
+      if(!a.stale)a.stamina+=({small:20,medium:50,large:100})[key];
+      if(a.timeout)throw Error("超时");
+      return {success:true};
+    }};
+    return {id,name:id,username:id,mode:"ready",api:a.api,signer:{token:"private-token"}};
+  });
+  let time=Date.parse("2026-12-23T08:59:00+08:00");
+  const service=await dungeonService({users:{findById:()=>user},timer:false,now:()=>time,
+    available:u=>u.id===user.id?accounts:[],delay:async()=>{},
+    storage:{globalDoc:()=>({readDocument:async()=>db,writeDocument:async()=>{}})},
+    room:async({team:t})=>{
+      const j=levels.indexOf(t.type);
+      assert.ok(j>=0);assert.equal(t.difficulty,"brave");
+      rooms.push(t.type);
+      for(const a of actors){
+        assert.ok(a.left[j] > 0);
+        a.left[j]--;
+        a.stamina-=a.costs[j];assert.ok(a.stamina>=0);
+      }
+      return {rewards:[]};
+    }});
+  return {actors,rooms,uses,service,user,async run(t=ordinary){
+    await service.operate(user,"save",{revision:"",teams:[t]});
+    time+=60000;
+    await service.tick();
+    return service.view(user).history[0];
+  }};
+}
+test("entry refresh is owner-scoped and reads actual tickets, counts and energy without spending",async()=>{
+  const f=await campaign();
+  await f.service.operate(f.user,"refresh");
+  while(f.service.view(f.user).refreshing)await new Promise(resolve=>setImmediate(resolve));
+  const v=f.service.view(f.user),s=v.members[0].status;
+  assert.equal(s.stamina,0);assert.equal(s.entries.bronze.remaining,3);
+  assert.equal(s.entries.abyss_dungeon.tickets,50);
+  assert.equal(s.entries.abyss_dungeon.daily,4);assert.equal(s.entries.abyss_dungeon.remaining,2);
+  assert.equal(f.service.view({id:"other"}).members.length,0);
+  assert(!JSON.stringify(v).includes("private-token"));assert.equal(f.uses.length,0);
+});
+test("ordinary sequence follows team minima, skips locked/empty types, spends exactly 50 across stages",async()=>{
+  const f=await campaign(),log=await f.run();
+  assert.equal(log.state,"done",log.stage);
+  assert.deepEqual(f.rooms,["bronze","silver","silver","platinum","master"]);
+  assert.deepEqual(f.uses,["stamina_medium"]);
+  assert.equal(f.actors[0].stamina,0);assert.equal(log.players[0].used,1);
+  assert.equal(log.results[0].type,"master");
+});
+test("no refill with exhausted ally, insufficient daily allowance, oversize potion or disabled switch",async()=>{
+  for(const scenario of ["ally","oversize","limit","off","busy"]){
+    const f=await campaign(),[a,b]=f.actors;
+    if(scenario==="ally"){b.stamina=0;b.medium=b.small=b.large=0;}
+    if(scenario==="oversize"){b.left=[1,0,0,0,0,0,0];}
+    if(scenario==="limit"){a.medium=0;a.limit=0;}
+    if(scenario==="busy")refilling.add(a.api);
+    const log=await f.run({...ordinary,autoPotion:scenario!=="off"});
+    assert.equal(log.state,"stopped",scenario);assert.equal(f.uses.length,0);assert.equal(f.rooms.length,0);
+  }
+});
+test("unknown potion outcome blocks repeat use even when response was successful",async()=>{
+  for(const failure of ["timeout","stale"]){
+    const f=await campaign();f.actors[0][failure]=true;
+    const log=await f.run();
+    assert.equal(log.state,"review");assert.match(log.stage,/核对/);
+    await f.service.tick();assert.equal(f.uses.length,1);assert.equal(f.rooms.length,0);
+    assert.equal(refilling.has(f.actors[0].api),false);
+  }
+});
+test("dose planning respects cap and multiple costs, and rechecks between bottles",async()=>{
+  const m={name:"test",route:[{cost:300,rounds:2}],stamina:290,cap:300,cost:300,stock:[1,1,2]};
+  assert.throws(()=>nextDose([m]));
+  const f=await campaign();
+  f.actors[0].costs[0]=40;f.actors[0].small=4;
+  const log=await f.run();
+  assert.equal(log.state,"done",log.stage);assert.equal(f.actors[0].stamina,0);
+  assert.deepEqual(f.uses,Array(4).fill("stamina_small"));
+});
+test("never spends tickets in sequence or uses a potion with enough stamina for current room",async()=>{
+  const f=await campaign();
+  f.actors[0].stamina=50;
+  assert.equal((await f.run()).state,"done");
+  assert.deepEqual(f.uses,[]);
+  const g=await campaign();
+  const api=g.actors[1].api,get=api.get;
+  api.get=async path=>{
+    const r=await get(path);
+    if(path==="/qpet/dungeon/status")Object.assign(r.data.dungeons.find(d=>d.key==="silver"),{ticketCount:2,ticketCost:1});
+    return r;
+  };
+  assert.match((await g.run()).stage,/不消耗门票/);
+  assert.deepEqual(g.uses,[]);assert.deepEqual(g.rooms,[]);
 });

@@ -101,6 +101,11 @@ const now=Date.now;
 Date.now=()=>Math.floor(now()/86400000)*86400000+now()%3600000;
 ApiClient.prototype.request=async function(method,path,o){
  const token=this.signer.token;
+ if(method==="GET"&&path==="/qpet/character")return {data:{stamina:35,max_stamina:300}};
+ if(method==="GET"&&path==="/qpet/dungeon/status")return {data:{dungeons:[
+   ...["bronze","silver","gold","platinum","diamond","master","legend"].map(key=>({key,unlocked:true,dailyRemaining:2,staminaCost:5})),
+   {key:"abyss_dungeon",unlocked:true,dailyRemaining:5,staminaCost:10,ticketCount:29,ticketCost:10}
+ ]}};
  if(!["/qpet/signin/status","/qpet/signin"].includes(path))throw Error("unrelated API");
  const mark=token+".ok";
  if (method==="POST"){
@@ -330,17 +335,22 @@ ApiClient.prototype.request=async function(method,path,o){
      pg.click('[data-tab=dungeon]')
      pg.wait_for_selector('#addDungeon')
      pg.get_by_text('自动分组',exact=True).click()
+     pg.locator('.dungeon .resources').filter(has_text='体力 35 / 300 · 深渊票 29').first.wait_for()
+     assert '可打 2 次' in pg.locator('.dungeon .quotas').first.inner_text()
      pg.locator('.dungeon .person .el-checkbox').nth(0).click()
      pg.locator('.dungeon .person .el-checkbox').nth(1).click()
      pg.locator('.dungeon .person .el-checkbox').nth(2).click()
      pg.get_by_text('生成队伍（3）',exact=True).click()
      pg.wait_for_selector('.dungeon .team')
      assert '3 / 4' in pg.locator('.dungeon .team').inner_text()
+     assert '剩余需 70 体力 · 缺 35' in pg.locator('.dungeon .budget').inner_text()
+     pg.locator('.dungeon .potion').click()
      pg.locator('.dungeon .pair .el-select').last.click()
      pg.locator('.el-select-dropdown__item:visible').filter(has_text='勇者').first.click()
      with pg.expect_response(lambda r:'/api/dungeon' in r.url and r.request.method=='POST') as raid:
       pg.click('#saveDungeon')
      assert raid.value.ok and raid.value.json()['teams'][0]['difficulty']=='brave'
+     assert raid.value.json()['teams'][0]['autoPotion'] and raid.value.json()['teams'][0]['type']=='sequence'
      pg.reload()
      pg.wait_for_selector('.dungeon .team')
      assert '勇者' in pg.locator('.dungeon .team').inner_text()

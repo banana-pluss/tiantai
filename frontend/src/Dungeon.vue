@@ -4,13 +4,15 @@ import {Castle,Users,Play,Plus,Save,Trash2,RefreshCw,Crown,Clock3,History,Square
 import {ElMessage} from 'element-plus'
 import {preview,request,message,confirmAction,fmt} from './core'
 
-type Member={id:string;name:string;username:string;private?:boolean;ready:boolean}
-type Team={id?:string;name:string;members:string[];type:string;difficulty:string;time:string;enabled:boolean}
-type Result={round:number;at:number;floors:number|null;died:boolean;rewards:{name:string;items:string[];reported:boolean}[]}
+type Entry={locked?:boolean;error?:string;remaining?:number;daily?:number|null;cost?:number;tickets?:number|null;ticketCost?:number}
+type Status={entries?:Record<string,Entry>;at:number;error?:string;energyError?:string;stamina?:number;cap?:number}
+type Member={id:string;name:string;username:string;private?:boolean;ready:boolean;status?:Status}
+type Team={id?:string;name:string;members:string[];type:string;difficulty:string;time:string;enabled:boolean;autoPotion?:boolean}
+type Result={round:number;type?:string;at:number;floors:number|null;died:boolean;rewards:{name:string;items:string[];reported:boolean}[]}
 type Log={id:string;team:string;stage:string;at:number;state:string;scheduled:boolean;rounds:number;type:string;difficulty:string;
- players:{name:string;remaining:number;tickets:number|null}[];results:Result[]}
+ current?:string;players:{name:string;remaining:number;tickets:number|null;used?:number;stamina?:number;needed?:number}[];results:Result[]}
 type View={members:Member[];teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Log[];
- types:Record<string,string>;difficulties:Record<string,string>}
+ normal:string[];refreshing:boolean;types:Record<string,string>;difficulties:Record<string,string>}
 const data=ref<View>(),teams=ref<Team[]>([]),revision=ref(''),tab=ref(0),dirty=ref(false)
 const error=ref(''),saving=ref(false),dialog=ref(false),size=ref(4),pool=ref<string[]>([])
 const form=ref({username:'',password:'',name:''})
@@ -19,7 +21,42 @@ const latest=computed(()=>data.value?.history[0])
 const member=(id:string)=>data.value?.members.find(m=>m.id===id)
 const label=(m:Member)=>m.name+' · '+m.username+(m.private?'（秘境）':'')+(!m.ready?' · 未就绪':'')
 const summary=(r:Log)=>r.team+' · '+data.value?.types[r.type]+' / '+data.value?.difficulties[r.difficulty]
-const prompt='会按队伍配置消耗成员的次数、体力及适用的深渊票，直至有成员次数或票数不足。不会买票。'
+const prompt='会消耗队员的次数和体力，深渊类还会消耗门票。开启自动用药后可消耗背包药水，不会购买。'
+const kinds=computed(()=>Object.keys(data.value?.types||{}).filter(k=>k!=='sequence'))
+function count(q?:Entry){
+ if(q?.locked)return '未解锁'
+ if(q?.remaining==null)return '未确认'
+ return q.ticketCost?(q.daily===null?'不限':('余 '+q.daily+' 次'))+' · 可打 '+q.remaining+' 次':'余 '+q.remaining+' 次'
+}
+function resource(s?:Status){
+ if(!s)return data.value?.refreshing?'查询中…':'待查询'
+ if(s.error)return s.error
+ const ticket=s.entries?.abyss_dungeon?.tickets??s.entries?.abyss_epic_dungeon?.tickets
+ return (s.energyError||('体力 '+s.stamina+' / '+s.cap))+' · 深渊票 '+(ticket??'—')
+}
+function budget(t:Team){
+ const keys=t.type==='sequence'?data.value?.normal||[]:[t.type]
+ const rows=t.members.map(id=>member(id)?.status?.entries)
+ if(!rows.length||rows.some(r=>!r))return
+ const need=rows.map(()=>0)
+ let rounds=0
+ for(const key of keys){
+  const group=rows.map(r=>r?.[key])
+  if(group.some(q=>q?.locked))continue
+  if(group.some(q=>q?.remaining==null||q.cost==null))return
+  const n=Math.min(...group.map(q=>q!.remaining!))
+  group.forEach((q,i)=>{need[i]+=n*q!.cost!})
+  rounds+=n
+ }
+ return {rounds,need}
+}
+const budgets=computed(()=>teams.value.map(budget))
+function left(id:string,t:Team){
+ const entries=member(id)?.status?.entries
+ if(!entries)return ''
+ if(t.type!=='sequence')return count(entries[t.type])
+ return (data.value?.normal||[]).map(k=>data.value?.types[k]+' '+(entries[k]?.locked?'锁':entries[k]?.remaining??'—')).join(' · ')
+}
 let timer:number,version=0
 function accept(v:View,reset=false){
  data.value=v;error.value=''
@@ -27,10 +64,10 @@ function accept(v:View,reset=false){
   teams.value=JSON.parse(JSON.stringify(v.teams));revision.value=v.revision;dirty.value=false
  }
 }
-async function load(){
+async function load(refresh=false){
  if(saving.value)return
  const n=++version
- try{const v=await request<View>('dungeon');if(n===version)accept(v)}
+ try{const v=await request<View>('dungeon',refresh&&!preview.value?{action:'refresh'}:undefined);if(n===version)accept(v)}
  catch(e){if(n===version)error.value=message(e)}
 }
 async function act(action:string,body:Record<string,unknown>={},question=''){
@@ -45,10 +82,10 @@ async function act(action:string,body:Record<string,unknown>={},question=''){
   if(action==='save')ElMessage.success('队伍和每日计划已保存')
   if(action==='remove')pool.value=pool.value.filter(k=>member(k))
  }catch(e){if(e!=='cancel'&&e!=='close')ElMessage.error(message(e))}
- finally{saving.value=false}
+ finally{saving.value=false;if(action==='add'&&!dialog.value)void load(true)}
 }
 function add(members:string[]=[]){
- teams.value.push({name:'第 '+(teams.value.length+1)+' 队',members,type:'bronze',difficulty:'normal',time:'09:00',enabled:false})
+ teams.value.push({name:'第 '+(teams.value.length+1)+' 队',members,type:'sequence',difficulty:'normal',time:'09:00',enabled:false,autoPotion:false})
  dirty.value=true
 }
 function group(){
@@ -75,14 +112,14 @@ function save(){
   return ElMessage.warning('每队需要 2～4 名有效成员和每日时间')
  void act('save',{teams:teams.value},teams.value.some(t=>t.enabled)?'保存后，已开启定时的队伍每天按北京时间运行。'+prompt:'')
 }
-onMounted(()=>{void load();timer=window.setInterval(()=>{if(!document.hidden)void load()},5000)})
+onMounted(()=>{void load(true);timer=window.setInterval(()=>{if(!document.hidden)void load()},2500)})
 onBeforeUnmount(()=>{version++;clearInterval(timer)})
 </script>
 
 <template>
 <section class="panel dungeon">
  <div class="head"><h2><Castle/>组队秘境</h2><div class="push"/>
-  <el-button :disabled="saving" @click="load"><RefreshCw/>刷新</el-button>
+  <el-button :disabled="saving" :loading="data?.refreshing" @click="load(true)"><RefreshCw/>{{data?.refreshing?'查询官网中':'刷新次数'}}</el-button>
   <el-button type="primary" :disabled="locked" @click="dialog=true"><Plus/>录入账号</el-button>
  </div>
  <p v-if="error" class="danger">{{error}}</p>
@@ -95,7 +132,7 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
    <el-button v-if="data.review" :disabled="saving||preview" type="warning" @click="act('review',{runId:latest.id,confirm:true},'请确认已在官网核对房间、次数和结算，再恢复定时任务。')">已核对</el-button>
   </div>
   <template v-if="tab===0">
-   <p class="hint">每队 2～4 人，首位默认为队长。每日按北京时间依次开密码房，打到任一成员可用次数或深渊票不足。关闭页面后仍会运行。</p>
+   <p class="hint">每队 2～4 人。普通连刷按青铜 → 白银 → 黄金 → 铂金 → 钻石 → 大师 → 传说依次挑战，跳过未解锁或次数耗尽的档位。深渊和史诗深渊需单独选择。</p>
    <div class="toolbar">
     <el-button :disabled="locked" id="addDungeon" @click="add()"><Plus/>新建队伍</el-button>
     <el-button :disabled="locked" @click="tab=1"><Users/>自动分组</el-button>
@@ -128,6 +165,18 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
       </el-select></label>
      </div>
      <p v-if="t.members.some(k=>!member(k)?.ready)" class="danger">有账号未就绪，请检查登录或重新选择。</p>
+     <div v-if="t.members.length" class="budget">
+      <b>{{budgets[i]?'按全队次数与门票可打 '+budgets[i]?.rounds+' 轮':'全队轮数待确认'}}</b>
+      <div v-for="(id,j) in t.members" :key="id" class="balance">
+       <strong>{{member(id)?.name}}</strong><span>{{resource(member(id)?.status)}}</span>
+       <small>{{left(id,t)}}</small>
+       <small v-if="budgets[i]">剩余需 {{budgets[i]?.need[j]}} 体力
+        <template v-if="member(id)?.status?.stamina!=null"> · 缺 {{Math.max(0,(budgets[i]?.need[j]??0)-(member(id)?.status?.stamina??0))}}</template>
+       </small>
+      </div>
+     </div>
+     <el-checkbox v-model="t.autoPotion" :disabled="locked" class="potion" @change="dirty=true">自动使用体力药水</el-checkbox>
+     <small v-if="t.autoPotion" class="rule">仅在下一轮体力不足时用药。超过剩余所需或 300 上限时停用，不买药。</small>
      <div class="toolbar schedule"><Clock3/>每日<el-switch v-model="t.enabled" aria-label="每日定时" :disabled="locked" @change="dirty=true"/>
       <input type="time" v-model="t.time" :disabled="locked" aria-label="北京时间" @input="dirty=true"/>
       <div class="push"/><el-button plain type="primary" :disabled="locked||dirty||!t.id" @click="act('start',{id:t.id,confirm:true},'立即运行「'+t.name+'」？'+prompt)"><Play/>立即打</el-button>
@@ -146,6 +195,14 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
    <div class="roster"><div v-for="m in data.members" :key="m.id" class="person">
     <el-checkbox :model-value="pool.includes(m.id)" :disabled="locked||!m.ready" @change="(on:unknown)=>pick(m.id,!!on)">{{label(m)}}</el-checkbox>
     <button v-if="m.private" class="link danger" :disabled="locked" @click="act('remove',{id:m.id},'确定移除秘境账号「'+m.name+'」？')">移除</button>
+    <strong class="resources">{{m.ready?resource(m.status):'账号未就绪'}}</strong>
+    <div v-if="m.status?.entries" class="quotas">
+     <div v-for="key in kinds" :key="key" :class="{ticket:key.endsWith('_dungeon')}">
+      <span>{{data.types[key]}}</span><b>{{count(m.status.entries[key])}}</b>
+      <small v-if="m.status.entries[key]?.tickets!=null">{{m.status.entries[key]?.tickets}} 票{{m.status.entries[key]?.ticketCost?' · 每轮 '+m.status.entries[key]?.ticketCost+' 票':''}}</small>
+     </div>
+    </div>
+    <small v-if="m.status">官网查询 {{fmt(m.status.at)}}</small>
    </div></div>
   </template>
   <template v-else>
@@ -154,9 +211,9 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
    <details v-for="(r,i) in data.history" :key="r.id" :open="i===0">
     <summary>{{summary(r)}} · {{r.rounds}} 轮 · {{r.scheduled?'定时':'手动'}}　{{fmt(r.at)}}</summary>
     <p :class="{danger:r.state==='review'||r.state==='stopped'}">{{r.stage}}</p>
-    <div class="toolbar"><span v-for="m in r.players" :key="m.name">{{m.name}}　剩 {{m.remaining}} 次 {{m.tickets==null?'':' · '+m.tickets+' 票'}}</span></div>
+    <div class="toolbar"><b v-if="r.current">{{data.types[r.current]}}</b><span v-for="m in r.players" :key="m.name">{{m.name}}　剩 {{m.remaining}} 次 {{m.tickets==null?'':' · '+m.tickets+' 票'}}{{m.used?' · 已用药 '+m.used+' 瓶':''}}</span></div>
     <div v-for="v in r.results" :key="v.round" class="round">
-     <b>第 {{v.round}} 轮 · {{fmt(v.at)}} {{v.floors==null?'':' · '+v.floors+' 层'}} {{v.died?' · 未通关':''}}</b>
+     <b>第 {{v.round}} 轮 · {{data.types[v.type||r.type]}} · {{fmt(v.at)}} {{v.floors==null?'':' · '+v.floors+' 层'}} {{v.died?' · 未通关':''}}</b>
      <p v-for="(reward,j) in v.rewards" :key="j">{{reward.name}}　{{reward.items.join('、')||(reward.reported?'无掉落':'官网未返回明细')}}</p>
     </div>
    </details>
@@ -182,6 +239,10 @@ label{display:grid;gap:7px;color:var(--soft);margin-top:15px;font-size:13px}.pai
 .schedule,.round{border-top:1px solid var(--line);padding-top:14px;margin-top:16px}
 input,select{color:var(--ink);background:var(--el-bg-color);border:1px solid var(--line);border-radius:8px;padding:7px;font:inherit}
 .person{padding:10px 15px;justify-content:space-between}.person .el-checkbox{max-width:100%}.person :deep(.el-checkbox__label){overflow:hidden;text-overflow:ellipsis}
+.budget,.quotas{background:var(--light);padding:12px;border-radius:12px;font-size:13px}.budget{margin-top:14px}.budget>b,.resources{color:var(--brand)}
+.balance{margin-top:9px;border-top:1px solid var(--line);padding-top:8px;overflow-wrap:anywhere}.balance strong{margin-right:8px}
+.balance small,.rule,.quotas small{display:block;line-height:1.6}.potion{margin-top:10px}.resources,.quotas{width:100%;overflow-wrap:anywhere}.resources{font-size:14px}
+.quotas{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 14px}.quotas>div{display:flex;justify-content:space-between;flex-wrap:wrap;gap:3px}.quotas .ticket{grid-column:1/-1;border-top:1px solid var(--line);padding-top:6px}.dungeon small{color:var(--soft);font-size:12px}
 details{margin-top:12px;overflow-wrap:anywhere}summary{cursor:pointer;font-weight:600}.round{color:var(--soft)}
 @media(max-width:620px){.tabs{gap:0;justify-content:space-between}.tabs button{padding:10px 1px;font-size:12px}.tabs svg{display:none}.team{padding:12px}.schedule{gap:6px}.head{flex-wrap:wrap}}
 </style>

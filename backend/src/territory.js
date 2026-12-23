@@ -1,4 +1,5 @@
 import { Pacer } from "./pacer.js";
+import { refilling } from "./dungeon-stamina.js";
 import {
   chinaDateKey,
   chinaHour,
@@ -658,6 +659,8 @@ export class TerritoryRunner {
   /** 补体力到 target（对齐原版 driverRefillStamina） */
   async #refillStamina(target) {
     if (this.cfg.supplyEnabled === false) return { ok: false, reason: "未开启补充体力" };
+    if (refilling.has(this.api)) return { ok:false, reason:"正在补充体力" };
+    refilling.add(this.api);
     try {
       const before = await this.#readStamina(true);
       if (Number.isFinite(before.value) && before.value >= target) return { ok: true, stamina: before.value };
@@ -695,7 +698,7 @@ export class TerritoryRunner {
       return { ok: false, reason: `补完仍不足 ${after}/${target}`, stamina: after };
     } catch (error) {
       return { ok: false, reason: errorMessage(error) };
-    }
+    } finally { refilling.delete(this.api); }
   }
 
   async #register(slot, detail, mapName, slug) {
