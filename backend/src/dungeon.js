@@ -9,7 +9,7 @@ import {dungeonSession,defaultRoomName} from "./dungeon-room.js";
 import {prepareDungeonEngine} from "./boss-engine.js";
 import {ApiClient} from "./api-client.js";
 import {Signer} from "./signer.js";
-import {energy,prepareEnergy,demand} from "./dungeon-stamina.js";
+import {energy,prepareEnergy,demand,verifyRefills} from "./dungeon-stamina.js";
 
 const normal={bronze:"青铜",silver:"白银",gold:"黄金",platinum:"铂金",diamond:"钻石",master:"大师",legend:"传说"};
 const types={sequence:"普通秘境连刷",...normal,
@@ -247,6 +247,11 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
         const roundTeam={...team,type};
         const validate=()=>{guard();session?.guard();for(const m of members)m.valid?.();};
         await session?.resume(roundTeam,members);
+        const quotaKey=m=>[m.remaining,m.daily,m.tickets,m.ticketCost,m.cost].join("/");
+        const baseline=members.map(quotaKey);
+        function checkUnspent(){
+          check(members.every((m,i)=>quotaKey(m)===baseline[i]),"本轮次数、门票或消耗已变化，未再次开战，请核对官网");
+        }
         const refresh=async()=>{
           for(const m of members){
             validate();
@@ -255,6 +260,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
             remember(user,m.key,m.username,{entries:m.entries,stamina:m.stamina,cap:m.cap});
           }
           check(routeFor(members,team.type)===type,"队伍可打秘境已变化，已停止补药");
+          checkUnspent();
         };
         await save({players:players(),current:type,stage:"检查体力 · "+types[type],creating:false});
         if(team.autoPotion&&members.some(m=>m.stamina<m.cost))await prepare?.();
@@ -267,11 +273,20 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
         await save({players:players(),stage:(rounds?"原房间续战 · ":"连接游戏大厅 · ")+types[type]});
         validate();
         const play=room??session.play;
+        const recheck=async({message,required})=>{
+          await refresh();
+          validate();
+          const readings=members.map(m=>m.name+" "+m.stamina).join("、");
+          await save({players:players(),roomCheck:"第 "+(rounds+1)+" 轮 · 房间提示 "+message+" · 角色接口复查体力 "+readings});
+          check(members.some(m=>m.cost===required),"房间与角色接口返回的体力消耗不一致，未重试");
+        };
         const beforeStart=async()=>{
           validate();
           // Time spent waiting for the team can overlap other stamina use.
           await Promise.all(members.map(async m=>Object.assign(m,await energy(m.api))));
+          validate();
           if(members.some(m=>m.stamina<m.cost)){
+            verifyRefills(members);
             await prepareEnergy({members,enabled:team.autoPotion===true,guard:validate,save,refresh,players});
             for(const m of members)doses.set(m.key,m.used);
             previous.values=members.map(m=>m.remaining);
@@ -279,7 +294,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           }
           validate();
         };
-        const result=await play({team:roundTeam,members,save,signal,beforeStart});
+        const result=await play({team:roundTeam,members,save,signal,beforeStart,recheck});
         const results=[{round:++rounds,type,at:now(),...result},...get(id).history[0].results].slice(0,20);
         await save({results,rounds,creating:false,stage:"本轮已结算，重新查询次数"});
         if(signal.aborted)throw Error("已停止");

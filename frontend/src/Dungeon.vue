@@ -9,7 +9,7 @@ type Status={entries?:Record<string,Entry>;at:number;error?:string;energyError?:
 type Member={id:string;name:string;username:string;private?:boolean;ready:boolean;status?:Status}
 type Team={id?:string;name:string;roomName?:string;defaultRoom?:string;members:string[];type:string;difficulty:string;time:string;enabled:boolean;autoPotion?:boolean}
 type Result={round:number;type?:string;at:number;floors:number|null;died:boolean;rewards:{name:string;items:string[];reported:boolean}[]}
-type Log={id:string;team:string;stage:string;at:number;state:string;scheduled:boolean;rounds:number;type:string;difficulty:string;
+type Log={id:string;team:string;stage:string;roomCheck?:string;at:number;state:string;scheduled:boolean;rounds:number;type:string;difficulty:string;
  current?:string;roomId?:string;roomName?:string;players:{name:string;remaining:number;tickets:number|null;used?:number;stamina?:number;needed?:number}[];results:Result[]}
 type View={members:Member[];teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Log[];
  normal:string[];refreshing:boolean;types:Record<string,string>;difficulties:Record<string,string>}
@@ -216,6 +216,7 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
     <summary>{{summary(r)}} · {{r.rounds}} 轮 · {{r.scheduled?'定时':'手动'}}　{{fmt(r.at)}}</summary>
     <p v-if="r.roomName">房间 {{r.roomName}} <small v-if="r.roomId">· {{r.roomId}}</small></p>
     <p :class="{danger:r.state==='review'||r.state==='stopped'}">{{r.stage}}</p>
+    <p v-if="r.roomCheck" class="hint">{{r.roomCheck}}</p>
     <div class="toolbar"><b v-if="r.current">{{data.types[r.current]}}</b><span v-for="m in r.players" :key="m.name">{{m.name}}　剩 {{m.remaining}} 次 {{m.tickets==null?'':' · '+m.tickets+' 票'}}{{m.used?' · 已用药 '+m.used+' 瓶':''}}</span></div>
     <div v-for="v in r.results" :key="v.round" class="round">
      <b>第 {{v.round}} 轮 · {{data.types[v.type||r.type]}} · {{fmt(v.at)}} {{v.floors==null?'':' · '+v.floors+' 层'}} {{v.died?' · 未通关':''}}</b>

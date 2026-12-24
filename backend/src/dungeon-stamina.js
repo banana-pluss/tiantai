@@ -18,6 +18,14 @@ export async function energy(api) {
   if(stamina===null||!cap)throw Error("官网未确认当前体力或上限");
   return {stamina,cap};
 }
+// Members are recreated after settlement. A lower reading in the same round
+// must not trigger a second refill for a dose already confirmed by the API.
+export function verifyRefills(members){
+  for(const m of members){
+    if(m.stamina<m.cost&&m.stamina<m.confirmedStamina)
+      throw Error(m.name+" 本轮已确认补到 "+m.confirmedStamina+"，复查仅 "+m.stamina+"，未重复用药");
+  }
+}
 async function inventory(m) {
   const items=unwrap(await m.api.get("/qpet/stamina-supply"))?.items;
   if(!items||typeof items!=="object")throw Error(m.name+" 药水库存未确认");
@@ -126,6 +134,7 @@ export async function prepareEnergy({members,enabled,guard,save,refresh,players}
       guard();
       if(n>=60)throw Error("本轮补药次数异常，已停止");
       await refresh();
+      verifyRefills(members);
       for(const m of members){
         if(m.cost>m.cap)throw Error(m.name+" 单轮所需体力超过上限");
         m.stock=m.stamina<m.needed?await inventory(m):[0,0,0];
@@ -147,6 +156,7 @@ export async function prepareEnergy({members,enabled,guard,save,refresh,players}
         Object.assign(m,await energy(m.api));
         if(m.stamina!==before+bottle.restore)throw Error("体力变化不符");
       }catch(e){throw Error(reason+" 结果待核对，未重试 · "+e.message);}
+      m.confirmedStamina=m.stamina;
       m.used=(m.used||0)+1;
       await save({stage:reason+" 已确认",pendingPotion:null,players:players()});
     }

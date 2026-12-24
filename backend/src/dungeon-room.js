@@ -30,7 +30,7 @@ export function defaultRoomName(id){
 export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,delay=sleep,now=Date.now}) {
   const sockets=[],joined=new Set(),settled=new Set();
   let room,fault,prepared,started=false,submitted=false,complete,reset=false,closed=false;
-  let initial,expectedType;
+  let initial,expectedType,denied,starting=false,confirmed=false,roomVersion=0;
   const fail=message=>{fault??=Error(message);};
   function guard() {
     check(!closed,"房间已关闭");
@@ -60,16 +60,32 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
     }
     on("disconnect",()=>fail(m.name+" 连接断开"));
     on("game_you_were_kicked",()=>fail(m.name+" 已被移出房间"));
-    for(const event of ["game_error","team_dungeon_error"])on(event,p=>fail(m.name+" · "+String(p.message||"官网拒绝操作").slice(0,100)));
+    for(const event of ["game_error","team_dungeon_error"])on(event,p=>{
+      const message=String(p.message||"官网拒绝操作").trim().slice(0,100);
+      const match=message.match(/^(.+?)\s*体力不足\s*[（(]需要\s*(\d+)\s*[,，]\s*当前\s*(\d+)[）)]$/);
+      if(match&&starting&&!confirmed&&!prepared&&!submitted&&Number(match[3])<Number(match[2])){
+        // The game may send the same refusal to several sockets.
+        if(denied&&denied.message!==message)return fail("房间返回多条不同的体力提示，请核对官网");
+        denied={message,required:Number(match[2])};
+        return;
+      }
+      fail(match||message.startsWith(m.name+" ")?message:m.name+" · "+message);
+    });
     on("game_room_joined",p=>{
       if(!same(p.room?.id,room?.id))return fail("加入的房间不符");
       room=p.room;joined.add(i);
+      if(i===0)roomVersion++;
+    });
+    on("game_started",()=>{
+      if(!started||denied)return fail("房间开战状态冲突，请核对官网");
+      confirmed=true;
     });
     if(i!==0)return;
     on("game_room_created",p=>{if(!room)room=p.room;});
     on("game_room_updated",p=>{
       if(!same(room?.id,p.room?.id))return;
       room=p.room;
+      roomVersion++;
       if(submitted&&room.status==="waiting")reset=true;
     });
     on("game_room_reset",p=>{
@@ -94,7 +110,7 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
     });
     on("team_dungeon_prepare",p=>{
       if(settled.has(p.battleToken))return;
-      if(!started||!p.battleToken)return fail("未确认本轮战斗");
+      if(!started||denied||!p.battleToken)return fail("未确认本轮战斗");
       if(prepared&&prepared.battleToken!==p.battleToken)return fail("战斗已变化");
       prepared??=p;
     });
@@ -141,22 +157,11 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
     }
     validate(room,team,members);
   }
-  async function play({team,members,beforeStart}){
-    const calculate=await engine();
-    const reused=!!room;
-    if(!reused)await open(team,members);
-    else{
-      guard();
-      check(reset&&room.status==="waiting","房间尚未返回准备状态");
-      validate(room,team,members);
-      await save({creating:true,stage:"原房间重新准备"});
-    }
-    const leader=members[0];
-    prepared=complete=undefined;
-    started=submitted=reset=false;
+  async function startRound(team,members,beforeStart,reused){
     const ready=m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady);
-    for(let i=1;i<members.length;i++)if(!ready(members[i]))send(i,"game_player_ready",{userId:members[i].userId,isReady:true});
-    await wait(()=>members.slice(1).every(ready),"等待准备超时");
+    for(let i=1;!denied&&i<members.length;i++)if(!ready(members[i]))send(i,"game_player_ready",{userId:members[i].userId,isReady:true});
+    await wait(()=>denied||members.slice(1).every(ready),"等待准备超时");
+    if(denied)return;
     await save({stage:"准备开战"});
     validate(room,team,members);
     check(members.slice(1).every(ready),"队员准备状态发生变化");
@@ -177,11 +182,63 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
       }
     }
     guard();
+    if(denied)return;
     validate(room,team,members);
     check(members.slice(1).every(ready),"体力复查时准备状态已变化");
     started=true;
-    send(0,"game_start",{userId:leader.userId});
-    await wait(()=>prepared,"等待战斗数据超时",30000);
+    send(0,"game_start",{userId:members[0].userId});
+    await wait(()=>prepared||denied,"等待战斗数据超时",30000);
+  }
+  async function play({team,members,beforeStart,recheck}){
+    const calculate=await engine();
+    const reused=!!room;
+    if(!reused)await open(team,members);
+    else{
+      guard();
+      check(reset&&room.status==="waiting","房间尚未返回准备状态");
+      validate(room,team,members);
+      await save({creating:true,stage:"原房间重新准备"});
+    }
+    prepared=complete=denied=undefined;
+    started=submitted=reset=confirmed=false;
+    starting=true;
+    // Give the existing room a chance to receive the inventory update before
+    // readying players. Never infer a second dose from a stale room profile.
+    if(reused&&members.some(m=>m.confirmedStamina!=null)){
+      const until=now()+1200;
+      while(!denied&&now()<until&&members.some(m=>m.confirmedStamina!=null&&
+        Number(room.players.find(p=>same(playerId(p),m.userId))?.teamDungeonProfile?.stamina)<m.cost)){
+        guard();
+        await delay(120);
+      }
+      guard();
+      validate(room,team,members);
+    }
+    await startRound(team,members,beforeStart,reused);
+    if(denied&&recheck){
+      // Only an explicit pre-battle rejection permits one more attempt. A
+      // timeout or a battle token can never enter this path.
+      started=false;
+      await save({stage:denied.message+"，正在复查原房间和全队次数"});
+      await delay(1000);
+      const version=roomVersion;
+      send(0,"game_rejoin_room",{userId:members[0].userId});
+      await wait(()=>roomVersion>version,"体力不足后未收到原房间状态，未重试",8000);
+      validate(room,team,members);
+      check(room.status==="waiting","原房间未确认等待开战，未重试");
+      await recheck(denied);
+      guard();
+      validate(room,team,members);
+      check(room.status==="waiting","原房间状态已变化，未重试");
+      denied=undefined;
+      await startRound(team,members,beforeStart,true);
+    }
+    starting=false;
+    if(denied){
+      started=false;
+      await save({creating:false});
+      throw Error(denied.message+"，房间仍拒绝开战，已停止");
+    }
     check(prepared.dungeonType===team.type&&prepared.difficulty===team.difficulty&&
       prepared.teamFighters?.length===members.length&&members.every(m=>prepared.teamFighters.some(p=>same(p.user_id??p.userId,m.userId))),
       "战斗数据与队伍不一致");

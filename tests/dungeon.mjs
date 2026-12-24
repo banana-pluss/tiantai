@@ -108,6 +108,7 @@ async function simulate(size,wrong=false,tired=false,mode="normal"){
     });
     s.on("game_start",()=>{
       starts++;
+      if(mode==="timeout")return;
       const payload={battleToken:"fixture"+starts,roomId:"R",teamFighters:members,dungeonType:room.dungeonType,difficulty:"brave"};
       if(starts>1)s.emit("team_dungeon_prepare",{...payload,battleToken:"fixture1"});
       s.emit("team_dungeon_prepare",payload);s.emit("team_dungeon_prepare",payload);
@@ -131,11 +132,15 @@ async function simulate(size,wrong=false,tired=false,mode="normal"){
   const round=async type=>{
     const options={...team,type,roomName:"月光小队"};
     await session.resume(options,members);
-    return session.play({team:options,members});
+    return session.play({team:options,members,recheck:()=>assert.fail("unexpected retry")});
   };
   try{
     if(wrong)await assert.rejects(round("gold"),/难度/);
     else if(tired)await assert.rejects(round("gold"),/体力不足/);
+    else if(mode==="timeout"){
+      await assert.rejects(round("gold"),/战斗数据超时/);
+      assert.equal(starts,1);
+    }
     else if(mode==="missing"||mode==="unconfirmed"){
       await round("gold");await assert.rejects(round("platinum"),/未确认/);
       assert.equal(starts,1);
@@ -149,7 +154,7 @@ async function simulate(size,wrong=false,tired=false,mode="normal"){
       assert.equal(starts,3);assert.equal(changes,1);assert.equal(ready,3*(size-1));
     }
   }finally{session.close();}
-  assert.equal(creates,1);assert.equal(settles,starts);
+  assert.equal(creates,1);assert.equal(settles,mode==="timeout"?0:starts);
   if(!wrong)assert.equal(joins,size-1);
   assert(sockets.every(s=>!s.connected));
 }
@@ -159,7 +164,7 @@ test("password rooms, ready and single settlement for 2, 3 and 4 players",async(
   await simulate(3,false,true);
 });
 test("no recreation if waiting, type or party cannot be confirmed",async()=>{
-  for(const mode of ["missing","unconfirmed","left"])await simulate(3,false,false,mode);
+  for(const mode of ["missing","unconfirmed","left","timeout"])await simulate(3,false,false,mode);
 });
 test("independent custom room names, stable defaults and clearing",async()=>{
   const f=await fixture();
@@ -276,6 +281,19 @@ test("unknown potion outcome blocks repeat use even when response was successful
     await f.service.tick();assert.equal(f.uses.length,1);assert.equal(f.rooms.length,0);
     assert.equal(refilling.has(f.actors[0].api),false);
   }
+});
+test("a stale reading between two planned bottles cannot authorize an extra dose",async()=>{
+  const f=await campaign(),a=f.actors[0],get=a.api.get;
+  a.costs[0]=40;a.small=4;
+  let reads=0;
+  a.api.get=async path=>{
+    if(path==="/qpet/character"&&f.uses.length===1&&++reads===2)return {stamina:0};
+    return get(path);
+  };
+  const log=await f.run();
+  assert.match(log.stage,/未重复用药/);
+  assert.deepEqual(f.uses,["stamina_small"]);
+  assert.equal(log.rounds,0);
 });
 test("dose planning respects cap and multiple costs, and rechecks between bottles",async()=>{
   const m={name:"test",route:[{cost:300,rounds:2}],stamina:290,cap:300,cost:300,stock:[1,1,2]};
@@ -397,4 +415,81 @@ test("scheduled task refills and rotates tiers inside the same password room",as
   assert.equal(creates,1);assert.equal(connections,2);assert.equal(leaves,2);
   assert.equal(rounds,5);assert.deepEqual(f.uses,["stamina_medium"]);
   assert(log.results.every(result=>result.roomId==="one"));
+});
+
+// On round six the character reports 24 after one small bottle, while the
+// room can still reject the host using its pre-refill value (4).
+async function staleRoom(mode){
+  let room,host,connections=0,creates=0,starts=0,settles=0,syncs=0;
+  const refusal={roomId:"same",message:"a 体力不足（需要20，当前4）"};
+  const f=await campaign({room:undefined,apiBase:"https://fixture.invalid",prepare:async()=>async()=>"ok",
+    socketFactory(){
+      const s=new EventEmitter(),id=++connections;
+      s.connected=true;s.disconnect=()=>{s.connected=false;};
+      queueMicrotask(()=>s.emit("authenticated",{success:true}));
+      const player={id,isHost:id===1};
+      s.on("game_create_room",v=>{
+        creates++;host=s;
+        room={id:"same",players:[player],gameType:v.gameType,hasPassword:!!v.roomPassword,
+          difficulty:v.difficulty,dungeonType:v.dungeonType,status:"waiting"};
+        s.emit("game_room_created",{room});
+      });
+      s.on("game_join_room",()=>{room.players.push(player);s.emit("game_room_joined",{room});});
+      s.on("game_player_ready",()=>{
+        host.emit("game_player_ready_changed",{roomId:"same",playerId:id,isReady:true});
+        if(mode==="ready"&&settles===5&&!syncs)host.emit("game_error",refusal);
+      });
+      s.on("game_rejoin_room",v=>{
+        assert.equal(v.roomId,"same");assert.equal(v.userId,1);
+        syncs++;
+        if(mode==="spent")f.actors[1].left[0]=0;
+        if(mode==="regress")f.actors[0].stamina=4;
+        if(mode==="playing")room.status="playing";
+        if(mode==="changed")room.players[1].id=42;
+        s.emit("game_room_updated",{room});
+      });
+      s.on("game_start",()=>{
+        starts++;
+        if(settles===5&&(!syncs||mode==="twice")){
+          if(mode==="started")s.emit("game_started",{roomId:"same"});
+          if(mode==="other")return s.emit("game_error",{message:"当前次数不足"});
+          s.emit("game_error",refusal);
+          return;
+        }
+        s.emit("team_dungeon_prepare",{battleToken:"round"+starts,roomId:"same",
+          teamFighters:room.players.map(p=>({userId:p.id})),difficulty:room.difficulty,dungeonType:room.dungeonType});
+      });
+      s.on("team_dungeon_settle",()=>{
+        settles++;
+        for(const a of f.actors){a.left[0]--;a.stamina-=20;}
+        s.emit("team_dungeon_complete",{roomId:"same"});
+        s.emit("game_room_reset",{roomId:"same"});
+      });
+      return s;
+    }});
+  for(const [i,a] of f.actors.entries()){
+    a.left=[6,0,0,0,0,0,0];a.stamina=i?120:104;a.costs[0]=20;
+  }
+  const log=await f.run();
+  assert.equal(creates,1);assert.deepEqual(f.uses,["stamina_small"]);
+  assert.equal(settles,log.rounds);
+  return {log,starts,syncs};
+}
+test("recover from a stale stamina refusal at ready or start without another potion or room",async()=>{
+  for(const mode of ["ready","start"]){
+    const {log,starts,syncs}=await staleRoom(mode);
+    assert.equal(log.state,"done",log.stage);
+    assert.equal(log.rounds,6);assert.equal(syncs,1);assert.equal(starts,mode==="ready"?6:7);
+    assert.match(log.roomCheck,/第 6 轮.*当前4.*a 24、b 20/);
+  }
+});
+test("limit retries and stop on ambiguous start, changed party, quota or stamina rollback",async()=>{
+  for(const mode of ["started","other","spent","changed","playing","regress","twice"]){
+    const {log,starts,syncs}=await staleRoom(mode);
+    assert.equal(log.rounds,5,mode);
+    assert.equal(starts,mode==="twice"?7:6,mode);
+    assert.equal(syncs,["started","other"].includes(mode)?0:1,mode);
+    assert.equal(log.state,["regress","twice"].includes(mode)?"stopped":"review",mode);
+    assert.doesNotMatch(log.stage,/a · a 体力/);
+  }
 });
