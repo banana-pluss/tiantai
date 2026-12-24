@@ -252,14 +252,14 @@ test("mixed dungeon waits for confirmation, refreshes guests and repeats without
   assert.deepEqual([connections,creates,starts,ready],[1,1,3,0]);
   assert.ok(!JSON.stringify(view()).includes("join-me"));
 });
-async function campaign(overrides={}){
+async function campaign(overrides={},size=2){
   const user={id:"u",enabled:true},rooms=[],uses=[],db={};
-  const actors=[0,1].map(i=>({
+  const actors=Array.from({length:size},(_,i)=>({
     stamina:i?90:0,small:2,medium:1,large:2,
     left:[i?1:3,2,0,1,0,1,1],costs:[10,10,5,10,10,10,10]
   }));
   const accounts=actors.map((a,i)=>{
-    const id=i?"b":"a";
+    const id="abcd"[i];
     a.api={network:{},async get(path){
       if(path==="/user/profile")return {data:{id:i+1}};
       if(path==="/qpet/character")return {data:{stamina:a.stamina,max_stamina:300}};
@@ -479,6 +479,91 @@ test("scheduled task refills and rotates tiers inside the same password room",as
   assert.equal(creates,1);assert.equal(connections,2);assert.equal(leaves,2);
   assert.equal(rounds,5);assert.deepEqual(f.uses,["stamina_medium"]);
   assert(log.results.every(result=>result.roomId==="one"));
+});
+
+async function entryRun(mode="regular"){
+  let lobby,host,starts=0,settles=0,connections=0;
+  const entry=[],drinks=[];
+  const f=await campaign({room:undefined,apiBase:"https://fixture.invalid",prepare:async()=>async()=>"ok",
+    socketFactory(){
+      const s=new EventEmitter(),i=connections++,id=i+1;
+      s.connected=true;s.disconnect=()=>{s.connected=false;};
+      queueMicrotask(()=>s.emit("authenticated",{success:true}));
+      function refused(){
+        entry.push(id);
+        const a=f.actors[i];
+        if(a.stamina>=30&&!(mode==="twice"&&id===2))return false;
+        if(mode==="changed")f.actors[0].left[3]--;
+        const msg={message:"abc"[i]+" 体力不足（需要30，当前6）"};
+        if(mode==="other")msg.playerId=99;
+        (mode==="broadcast"?host:s).emit("game_error",msg);
+        return true;
+      }
+      s.on("game_create_room",v=>{
+        host=s;
+        if(refused())return;
+        lobby={id:"platinum",gameType:v.gameType,dungeonType:v.dungeonType,difficulty:v.difficulty,
+          status:"waiting",hasPassword:true,players:[{id,isHost:true}]};
+        s.emit("game_room_created",{room:lobby});
+      });
+      s.on("game_join_room",p=>{
+        assert.equal(p.roomId,lobby.id);
+        if(refused())return;
+        lobby.players.push({id});s.emit("game_room_joined",{room:lobby});
+      });
+      s.on("game_player_ready",()=>host.emit("game_player_ready_changed",{roomId:lobby.id,playerId:id,isReady:true}));
+      s.on("game_start",()=>{
+        assert.ok(f.actors.every(a=>a.stamina>=30));
+        s.emit("team_dungeon_prepare",{roomId:lobby.id,battleToken:"turn"+(++starts),dungeonType:lobby.dungeonType,
+          difficulty:lobby.difficulty,teamFighters:lobby.players.map(p=>({userId:p.id}))});
+      });
+      s.on("team_dungeon_settle",()=>{
+        settles++;
+        for(const a of f.actors){a.left[3]--;a.stamina-=30;}
+        s.emit("team_dungeon_complete",{roomId:lobby.id});
+        s.emit("game_room_reset",{roomId:lobby.id});
+      });
+      s.on("game_leave_room",p=>s.emit("game_left_room",p));
+      return s;
+    }},3);
+  for(const [i,a] of f.actors.entries()){
+    a.stamina=i||mode==="host"?6:30;
+    a.costs[3]=30;a.left=[0,0,0,3,0,0,0];
+    if(i===2&&mode==="empty")a.small=a.medium=a.large=0;
+    if(i===1&&mode==="uncertain")a.timeout=true;
+    const post=a.api.post,get=a.api.get;
+    let lag;
+    a.api.post=async(...args)=>{
+      drinks.push(i+1);
+      if(mode==="lag")lag=a.stamina;
+      return post(...args);
+    };
+    a.api.get=async path=>{
+      if(lag!=null&&path==="/qpet/character"){const stamina=lag;lag=undefined;return {stamina};}
+      return get(path);
+    };
+  }
+  const log=await f.run({...ordinary,members:["game:a","game:b","game:c"]});
+  return {log,entry,drinks,starts,settles};
+}
+test("platinum 30/6/6: refill only the refused player, then finish all three rounds",async()=>{
+  for(const mode of ["regular","lag","host","broadcast"]){
+    const {log,entry,drinks,starts,settles}=await entryRun(mode);
+    assert.equal(log.state,"done",mode+" "+log.stage);
+    assert.deepEqual(entry,mode==="host"?[1,1,2,2,3,3]:[1,2,2,3,3]);
+    assert.equal(drinks[0],mode==="host"?1:2);
+    assert.equal(starts,3);assert.equal(settles,3);
+    assert.match(log.roomCheck,/队员入房.*复查体力/);
+  }
+});
+test("entry rejects changed quota, wrong player, depleted ally, duplicate denial and uncertain use safely",async()=>{
+  for(const mode of ["changed","other","empty","twice","uncertain"]){
+    const {log,drinks,entry,starts}=await entryRun(mode);
+    assert.equal(starts,0,mode);
+    assert.deepEqual(entry,mode==="twice"?[1,2,2]:[1,2],mode);
+    assert.deepEqual(drinks,["twice","uncertain"].includes(mode)?[2]:[],mode);
+    if(mode==="uncertain")assert.equal(log.state,"review");
+  }
 });
 
 async function goldRun(mode){

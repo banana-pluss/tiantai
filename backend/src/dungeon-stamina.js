@@ -1,4 +1,5 @@
 import {randomUUID} from "node:crypto";
+import {setTimeout as sleep} from "node:timers/promises";
 
 // Territory registration can need a potion on the same game session.
 export const refilling = new WeakSet();
@@ -122,8 +123,11 @@ export function nextDose(members){
   return dose;
 }
 
-export async function prepareEnergy({members,enabled,guard,save,refresh,players}) {
-  const short=()=>members.find(m=>m.stamina<m.cost);
+export async function prepareEnergy({members,enabled,guard,save,refresh,players,target,delay=sleep}) {
+  // Entry can be refused for a single player. Keep the entire team's
+  // feasibility check, but only spend bottles for that player.
+  const ordered=target?[target,...members.filter(m=>m!==target)]:members;
+  const short=()=>members.find(m=>(!target||m===target)&&m.stamina<m.cost);
   if(!short())return;
   if(!enabled)throw Error(short().name+" 体力不足，未开启自动用药");
   if(members.some(m=>refilling.has(m.api)))throw Error("有队员正在补充体力，请稍后再试");
@@ -140,7 +144,7 @@ export async function prepareEnergy({members,enabled,guard,save,refresh,players}
         m.stock=m.stamina<m.needed?await inventory(m):[0,0,0];
       }
       if(!short())break;
-      const {m,bottle}=nextDose(members);
+      const {m,bottle}=nextDose(ordered);
       const reason=m.name+" · "+bottle.name;
       const fresh=await energy(m.api);
       if(fresh.stamina!==m.stamina||fresh.cap!==m.cap)continue;
@@ -153,7 +157,13 @@ export async function prepareEnergy({members,enabled,guard,save,refresh,players}
           clientRequestId:"qpet-use-item:"+Date.now()+":"+randomUUID().slice(0,8)
         },{retries:0,label:"秘境补充体力"});
         if(result?.success===false)throw Error("官网拒绝用药");
-        Object.assign(m,await energy(m.api));
+        // A successful write may become visible a little later. Only
+        // repeat the read, never the inventory request.
+        for(const wait of [0,500,1200]){
+          if(wait){guard();await delay(wait);guard();}
+          Object.assign(m,await energy(m.api));
+          if(m.stamina!==before||result?.success!==true)break;
+        }
         if(m.stamina!==before+bottle.restore)throw Error("体力变化不符");
       }catch(e){throw Error(reason+" 结果待核对，未重试 · "+e.message);}
       m.confirmedStamina=m.stamina;

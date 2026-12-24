@@ -269,11 +269,11 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
         await save({players:players(),current:type,stage:"检查体力 · "+types[type],creating:false});
         const short=members.find(m=>m.stamina<m.cost);
         if(short&&!team.autoPotion)throw Error(short.name+" 体力不足，未开启自动用药");
-        const refill=async()=>{
+        const refill=async target=>{
           validate();
           verifyRefills(members);
           if(team.autoPotion&&members.some(m=>m.stamina<m.cost))await prepare?.();
-          await prepareEnergy({members,enabled:team.autoPotion===true,guard:validate,save,refresh,players});
+          await prepareEnergy({members,enabled:team.autoPotion===true,guard:validate,save,refresh,players,target,delay});
           for(const m of members){
             doses.set(m.key,m.used);
             remember(user,m.key,m.username,{entries:m.entries,stamina:m.stamina,cap:m.cap});
@@ -286,7 +286,17 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           await save({players:players(),roomCheck:"第 "+(rounds+1)+" 轮 · "+phase+" · 房间提示 "+message+" · 角色接口复查体力 "+readings});
           check(members.some(m=>m.cost===required),"房间与角色接口返回的体力消耗不一致，未重试");
         };
-        if(session)await session.resume(roundTeam,members,{refill,recheck});
+        const recoverEntry=async(m,refusal)=>{
+          await recheck(refusal);
+          check(m.cost===refusal.required,m.name+" 入房消耗与官网次数接口不符，未用药");
+          await refill(m);
+          await refresh();
+          validate();
+          verifyRefills(members);
+          check(m.stamina>=m.cost,m.name+" 入房体力仍不足，未重试");
+          await save({players:players(),roomCheck:refusal.phase+" · "+refusal.message+" · "+m.name+" 复查体力 "+m.stamina+"，重试一次"});
+        };
+        if(session)await session.resume(roundTeam,members,{refill,recheck,recoverEntry});
         else await refill();
         previous={type,values:members.map(m=>m.remaining)};
         await save({players:players(),stage:(rounds?"原房间续战 · ":"全队已入房 · ")+types[type]});
