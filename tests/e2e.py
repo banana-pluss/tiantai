@@ -414,17 +414,37 @@ ApiClient.prototype.request=async function(method,path,o){
      print('PASS dungeon auto-group, three players, difficulty, persistence, isolation and mobile',flush=True)
      for page,endpoint in [('furnace','furnace'),('lukeRaid','luke-raid')]:
       pg.click('[data-tab='+page+']')
-      check_free_room()
+      if page=='furnace':
+       check_free_room()
+      else:
+       assert pg.get_by_role('tab',name='自由组队').get_attribute('aria-selected')=='true'
+       assert pg.locator('.lr-room input[type=password]').input_value()
+       assert pg.get_by_role('button',name='建房并等待').is_disabled()
+       pg.locator('.lr-reward .el-switch').click()
       pg.get_by_role('button',name='选择已登录账号').click()
       pg.locator('.picker .el-checkbox').filter(has_text='acc3').click()
       pg.locator('.picker .el-checkbox').filter(has_text='acc4').click()
       with pg.expect_response(lambda r:'/api/'+endpoint in r.url and r.request.method=='POST' and r.request.post_data_json['action']=='link') as linked:
        pg.get_by_role('button',name='加入名单（2）').click()
-      assert linked.value.ok and sum(m['linked'] for m in linked.value.json()['members'])==2
+      assert linked.value.ok
+      roster_view=linked.value.json()
+      if page=='lukeRaid':
+       assert len(roster_view['members'])==8 and not any(m['linked'] for m in roster_view['members'])
+       roster_view=roster_view['free']
+      assert sum(m['linked'] for m in roster_view['members'])==2
       pg.locator('.picker').wait_for(state='hidden')
       pg.get_by_text('天台账号',exact=False).first.wait_for()
-      assert get('/api/'+endpoint,A)['members']==[]
+      isolated=get('/api/'+endpoint,A)
+      assert isolated['members']==[]
+      if page=='lukeRaid':assert not isolated['free']['members']
      print('PASS logged-in multi-select in furnace and light/dark, isolated roster',flush=True)
+     pg.get_by_role('tab',name='固定队伍').click()
+     assert pg.locator('.lr-reward input').is_checked()
+     assert pg.locator('.lr-player').count()==0
+     pg.get_by_role('tab',name='自由组队').click()
+     assert not pg.locator('.lr-reward input').is_checked()
+     assert pg.locator('.lr-player').count()==2
+     pg.get_by_role('tab',name='固定队伍').click()
      modes=pg.locator('.lr-difficulty')
      pg.get_by_role('button',name='创建困难房间并攻坚').wait_for()
      modes.get_by_text('简单',exact=True).click()

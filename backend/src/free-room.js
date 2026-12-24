@@ -1,3 +1,4 @@
+import {LUKE_CAPACITY} from "./luke-roster.js";
 import {randomUUID} from "node:crypto";
 import {setTimeout as sleep} from "node:timers/promises";
 
@@ -11,13 +12,14 @@ const text=(v,label)=>{
 // Ephemeral host-side waiting room. Never serialize the password, sockets,
 // guest profiles or battle credentials into task records or dashboard views.
 export function freeRoom(input,kind){
-  const capacity={dungeon:4,furnace:3,luke:12}[kind];
+  const capacity={dungeon:4,furnace:3,luke:LUKE_CAPACITY}[kind];
   const ids=input.ids;
+  if(kind==="luke"&&Array.isArray(ids))check(ids.length<=capacity,"光暗房间最多 8 人，含房主和官网玩家");
   check(Array.isArray(ids)&&ids.length>=(kind==="luke"?2:1)&&ids.length<=capacity&&
     ids.every(k=>typeof k==="string"&&k)&&new Set(ids).size===ids.length,"请选择不同的托管账号，光暗需要两名托管队长");
   const name=text(input.roomName,"房间名称"),password=text(input.password,"房间密码");
   const id=randomUUID();
-  const options={difficulty:kind==="furnace"?"hard":input.difficulty,
+  const options={...(kind==="luke"?{useAntuen:input.useAntuen??true}:{}),difficulty:kind==="furnace"?"hard":input.difficulty,
     bid:kind==="furnace"&&ids.length>1&&input.bid===true,
     autoPotion:kind==="dungeon"&&input.autoPotion===true};
   let read,managed=[],phase="joining",accepted,cancelled=false,version=0;
@@ -54,7 +56,8 @@ export function freeRoom(input,kind){
   function validate(rows){
     const room=read();
     check(room?.id&&room.hasPassword===true&&(!room.status||room.status==="waiting"),"未确认密码房或等待状态");
-    check(rows.length<=capacity&&rows.every(p=>p.id)&&new Set(rows.map(p=>p.id)).size===rows.length,"房间名单异常");
+    check(rows.length<=capacity,"房间最多 "+capacity+" 人，含房主和官网玩家");
+    check(rows.every(p=>p.id)&&new Set(rows.map(p=>p.id)).size===rows.length,"房间名单异常");
     check(managed.every(m=>rows.some(p=>p.id===String(m.userId)))&&
       rows.filter(p=>p.host).length===1&&rows.find(p=>p.host)?.id===String(managed[0].userId),"房主或托管成员已变化");
   }
@@ -71,7 +74,7 @@ export function freeRoom(input,kind){
         if(!p.captain)p.team=input.teams?.[p.id];
         check(["light","dark"].includes(p.team),"请给每名玩家分队");
       }
-      for(const team of ["light","dark"])check(rows.filter(p=>p.team===team).length<=8,"光暗每队最多 8 人");
+      for(const team of ["light","dark"])check(rows.filter(p=>p.team===team&&p.captain).length===1,"光暗两队各需一名托管队长");
     }
     accepted={rows,revision};
     phase="starting";

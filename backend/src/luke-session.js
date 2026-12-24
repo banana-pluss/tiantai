@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { rewardTracker } from "./luke-rewards.js";
-import { lukeDifficulty } from "./luke-roster.js";
+import { lukeDifficulty, lukeBonus, LUKE_CAPACITY } from "./luke-roster.js";
 import { errorMessage } from "./utils.js";
 import { teams, teamName, sameId, rosterMatches, raidSnapshot, completion, routePlan } from "./luke-route.js";
 
@@ -10,6 +10,7 @@ const check = (ok, message) => { if (!ok) throw Error(message); };
 // snapshots from other players. Each participant owns their own replay acknowledgement.
 export function raidSession({ members, run, connect, update, finish, now, party, recheck }) {
   const difficulty = lukeDifficulty(run.difficulty);
+  const useAntuen = lukeBonus(run.useAntuen);
   const mode = difficulty === "easy" ? "简单" : "困难";
   const host = members.find(m => m.team === "light" && m.captain);
   let rewards = rewardTracker(members);
@@ -314,8 +315,9 @@ export function raidSession({ members, run, connect, update, finish, now, party,
   }
   function checkLobby() {
     checkDifficulty();
-    check(room.gameType === "raid" && room.raidVersion === "luke" && room.lukeAntuenBonusEnabled,
-      "官网未确认光暗核心和安图恩奖励，未启动");
+    check(room.gameType === "raid" && room.raidVersion === "luke", "官网未确认光暗核心房间，未启动");
+    check(room.lukeAntuenBonusEnabled === useAntuen, "官网未确认所选的安图恩奖励设置，未启动");
+    check(room.players?.length <= LUKE_CAPACITY, "光暗房间最多 8 人");
     check(room.players?.length === members.length && members.every(m =>
       room.players.some(p => sameId(p.id,m.userId))), "房间成员与选定名单不符");
   }
@@ -382,12 +384,14 @@ export function raidSession({ members, run, connect, update, finish, now, party,
     createSent = true;
     const created = await command(owner(),"game_create_room","game_room_created",{
       userId:host.userId, username:host.username, roomName:run.roomName, gameType:"raid", betAmount:0,
-      maxPlayers:party?.capacity??members.length, raidVersion:"luke", raidDifficulty:difficulty, lukeAntuenBonusEnabled:true,
+      maxPlayers:party?.capacity??members.length, raidVersion:"luke", raidDifficulty:difficulty, lukeAntuenBonusEnabled:useAntuen,
       roomPassword:password
     },p => !!p?.room?.id);
     room = created.room;
     await update({roomId:room.id,phase:"joining",message:"正在加入"+mode+"房间"});
     if (room.lukeDifficulty != null || room.raidDifficulty != null) checkDifficulty();
+    if (room.lukeAntuenBonusEnabled != null)
+      check(room.lukeAntuenBonusEnabled === useAntuen, "官网房间安图恩奖励设置不符，未启动");
     for (const m of members) {
       if (m.id === host.id) continue;
       const joined = await command(sockets.get(m.id),"game_join_room","game_room_joined",{

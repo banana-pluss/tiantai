@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {EventEmitter} from "node:events";
 import {lukeRaidService} from "../src/luke-raid.js";
-import {roster} from "../src/luke-roster.js";
+import {roster,validateTeam} from "../src/luke-roster.js";
 
 const user={id:"u",enabled:true};
 async function fixture(reply={}){
@@ -10,7 +10,8 @@ async function fixture(reply={}){
     id:team,userId:i+1,username:team,displayName:team,team,captain:true
   }));
   const old={id:"old",name:"旧队",rows:roster(members)};
-  let db={users:{u:{members,presets:[old],history:[],attempts:[]}}},room;
+  const free={members:members.map(m=>({...m,id:"free-"+m.id}))};
+  let db={users:{u:{members,free,presets:[old],history:[],attempts:[]}}},room;
   const created=[],sockets=[],starts=[];
   const init=()=>lukeRaidService({
     users:{findById:()=>user},storage:{globalDoc:()=>({
@@ -52,7 +53,7 @@ test("mixed light/dark reserves owned captains only and accepts guest assignment
   const f=await fixture({hasPassword:true});
   t.after(()=>f.service.stopAll());
   const view=()=>f.service.view(user);
-  const config={ids:["light","dark"],roomName:"攻坚",password:"enter123",difficulty:"easy"};
+  const config={mode:"free",ids:["free-light","free-dark"],roomName:"攻坚",password:"enter123",difficulty:"easy"};
   await f.act("open-room",config);
   await t.waitFor(()=>assert.ok(view().party?.phase==="waiting"));
   await f.act("cancel-room",{partyId:view().party.id});
@@ -63,6 +64,7 @@ test("mixed light/dark reserves owned captains only and accepts guest assignment
   f.sockets[2].emit("game_player_joined",{roomId:"R",player:{id:3,username:"客人",isReady:true}});
   const p=view().party;
   assert.equal(p.players.length,3);
+  assert.equal(f.created[1].maxPlayers,8);
   assert.equal(f.created[1].roomPassword,config.password);
   assert.equal(f.created[1].raidDifficulty,"easy");
   assert.equal(f.starts.length,0);
@@ -122,4 +124,66 @@ test("Luke refuses missing, mismatched or conflicting difficulty and missing bon
     assert.equal(f.service.view(user).run.phase,"paused");
     await f.service.stopAll();
   }
+});
+
+test("free and fixed presets persist independently and never retain a room password",async t=>{
+  const f=await fixture({hasPassword:true,lukeAntuenBonusEnabled:false});
+  t.after(()=>f.service.stopAll());
+  const config={mode:"free",name:"旧队",roomName:"自由房",difficulty:"easy",useAntuen:false,password:"room-secret"};
+  const saved=await f.act("save-team",config);
+  assert.equal(saved.useAntuen,true);
+  assert.equal(saved.presets.length,1);
+  const preset=saved.free.presets[0];
+  assert.deepEqual(preset.rows.map(m=>m.id),["free-light","free-dark"]);
+  const restored=await f.init();
+  const next=await restored.operate(user,"load-team",{mode:"free",presetId:preset.id});
+  assert.equal(next.free.roomName,"自由房");
+  assert.equal(next.free.useAntuen,false);
+  assert.equal(next.free.difficulty,"easy");
+  assert.equal(next.difficulty,"hard");
+  await assert.rejects(f.act("assign",{mode:"free",memberId:"dark",team:"light"}),/没有/);
+  await assert.rejects(f.act("remove",{memberId:"free-light"}),/不存在/);
+  await assert.rejects(f.act("load-team",{presetId:preset.id}),/变化/);
+  await f.act("open-room",{mode:"free",roomName:config.roomName,password:config.password,roster:preset.rows});
+  const view=()=>f.service.view(user);
+  await t.waitFor(()=>assert.equal(view().party?.phase,"waiting"));
+  const p=view().party;
+  assert.equal(p.useAntuen,false);
+  assert.equal(f.created[0].lukeAntuenBonusEnabled,false);
+  await f.act("begin-room",{partyId:p.id,rosterVersion:p.revision,confirm:true});
+  await t.waitFor(()=>assert.equal(view().run.phase,"running"));
+  assert.equal(view().run.useAntuen,false);
+  assert.equal(view().run.mode,"free");
+  assert.ok(!JSON.stringify([view(),f.db()]).includes(config.password));
+});
+
+test("fixed teams can opt out, mismatched or unconfirmed bonus settings never start",async t=>{
+  for(const flag of [false,true,undefined]){
+    const f=await fixture({lukeAntuenBonusEnabled:flag});
+    t.after(()=>f.service.stopAll());
+    await assert.rejects(f.act("save-team",{name:"异常",useAntuen:"false"}),/安图恩/);
+    const saved=await f.act("save-team",{name:"保留次数",useAntuen:false});
+    assert.equal((await f.act("load-team",{presetId:"old"})).useAntuen,true);
+    await f.act("load-team",{presetId:saved.presets[1].id});
+    if(flag===false)assert.equal((await f.act("start")).run.useAntuen,false);
+    else await assert.rejects(f.act("start"),/安图恩/);
+    assert.equal(f.created[0].lukeAntuenBonusEnabled,false);
+    assert.equal(f.starts.length,flag===false?1:0);
+  }
+});
+
+test("room limit includes the host, managed accounts and guests",async t=>{
+  const f=await fixture({hasPassword:true});
+  t.after(()=>f.service.stopAll());
+  const rows=Array.from({length:9},(_,i)=>({id:String(i),team:i===0?"light":"dark",captain:i<2}));
+  validateTeam(rows.slice(0,8));
+  assert.throws(()=>validateTeam(rows),/8 人/);
+  await assert.rejects(f.act("team-sizes",{light:4,dark:5}),/8 人/);
+  await f.act("open-room",{mode:"free",roomName:"房间",password:"secret"});
+  const view=()=>f.service.view(user);
+  await t.waitFor(()=>assert.equal(view().party?.phase,"waiting"));
+  for(let i=3;i<=9;i++)f.sockets[0].emit("game_player_joined",{roomId:"R",player:{id:i,isReady:true}});
+  const p=view().party;
+  await assert.rejects(f.act("begin-room",{partyId:p.id,confirm:true,rosterVersion:p.revision}),/8 人/);
+  assert.equal(f.starts.length,0);
 });

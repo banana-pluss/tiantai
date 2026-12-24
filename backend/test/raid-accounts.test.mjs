@@ -76,3 +76,44 @@ test("linked roles use the current session and exit and cannot enter simultaneou
   a.owner="u";a.mode="offline";
   await assert.rejects(linked.link("u",[],["a"]),/请选择/);
 });
+
+test("Luke free account links never populate the fixed pool, including after restart",async()=>{
+  const {options,user,db}=fixture();
+  const service=await lukeRaidService(options).init();
+  const view=await service.operate(user,"link",{mode:"free",ids:["a","b"]});
+  assert.equal(view.members.length,0);
+  assert.equal(view.choices.length,2);
+  assert.deepEqual(view.free.members.map(m=>[m.team,m.captain]),[["light",true],["dark",true]]);
+  assert.equal(db.lukeRaid.users.u.members.length,0);
+  const restored=await lukeRaidService(options).init();
+  const next=await restored.operate(user,"link",{mode:"fixed",ids:["a"]});
+  assert.notEqual(next.members[0].id,next.free.members[0].id);
+  assert.equal(next.free.members.length,2);
+  assert.doesNotMatch(JSON.stringify(next),/secret-|password|token|privateKey/i);
+});
+
+test("Luke keeps spare accounts outside the eight seats and restores uneven assignments",async()=>{
+  const {user,options}=fixture();
+  options.linked={
+    choices:()=>[],read:async()=>({}),link:async(_,pool,ids)=>ids.map(key=>({accountId:key,name:key,username:key,userId:key}))
+  };
+  const service=await lukeRaidService(options).init();
+  const act=(action,params)=>service.operate(user,action,{...params,mode:"free"});
+  const ids=Array.from({length:9},(_,i)=>"user"+i);
+  const {free}=await act("link",{ids});
+  assert.equal(free.members.filter(m=>m.team).length,8);
+  const spare=free.members[8].id;
+  await assert.rejects(act("assign",{memberId:spare,team:"dark"}),/8 人/);
+  const captain=free.members[0].id;
+  await act("assign",{memberId:captain,team:""});
+  await act("assign",{memberId:spare,team:"dark"});
+  const {free:{presets:[team]}}=await act("save-team",{name:"三光五暗",roomName:"周末",useAntuen:false});
+  assert.equal(team.rows.filter(r=>r.team==="light").length,3);
+  assert.equal(team.rows.filter(r=>r.captain).length,2);
+  await act("assign",{memberId:spare,team:""});
+  const loaded=await act("load-team",{presetId:team.id});
+  assert.equal(loaded.free.members[8].team,"dark");
+  assert.equal(loaded.free.members[0].team,"");
+  assert.equal(loaded.members.length,0);
+  assert.equal(loaded.free.useAntuen,false);
+});

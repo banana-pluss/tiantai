@@ -1,3 +1,10 @@
+export const LUKE_CAPACITY = 8;
+
+export function lukeBonus(value = true) {
+  if (typeof value !== "boolean") throw Error("请选择是否使用安图恩次数");
+  return value;
+}
+
 const teams = ["light","dark"];
 
 export function lukeDifficulty(value="hard") {
@@ -11,12 +18,12 @@ export function roster(members) {
 }
 
 export function validateTeam(rows) {
-  if (rows.length > 12 || new Set(rows.map(m => m.id)).size !== rows.length)
-    throw Error("每场最多 12 位不同角色");
+  if (rows.length > LUKE_CAPACITY || new Set(rows.map(m => m.id)).size !== rows.length)
+    throw Error("房间最多 8 人，角色不可重复");
   for (const team of teams) {
     const group = rows.filter(m => m.team === team);
     const name = team === "light" ? "光队" : "暗队";
-    if (!group.length || group.length > 8) throw Error(name + "需 1–8 人");
+    if (!group.length || group.length >= LUKE_CAPACITY) throw Error(name + "需 1–7 人");
     if (group.filter(m => m.captain).length !== 1) throw Error(name + "需要一名队长");
   }
 }
@@ -36,6 +43,8 @@ export function changeTeam(state,action,input,newId) {
     validateTeam(preset.rows);
     if (preset.rows.some(row => !state.members.some(m => m.id === row.id))) throw Error("该队伍有账号已移除");
     state.difficulty = lukeDifficulty(preset.difficulty);
+    state.useAntuen = lukeBonus(preset.useAntuen);
+    state.roomName = preset.roomName ?? "";
     for (const m of state.members) {
       const row = preset.rows.find(r => r.id === m.id);
       m.team = row?.team || "";
@@ -52,8 +61,12 @@ export function changeTeam(state,action,input,newId) {
   if (input.roster && JSON.stringify(rows) !== JSON.stringify(input.roster))
     throw Error("当前分队已变化，请刷新后重新保存");
   const difficulty = lukeDifficulty(input.difficulty === undefined ? preset?.difficulty : input.difficulty);
-  const revision = newId();
-  state.difficulty = difficulty;
-  if (preset) Object.assign(preset,{name,rows,revision,difficulty});
-  else saved.push({id:newId(),name,rows,revision,difficulty});
+  const useAntuen = lukeBonus(input.useAntuen === undefined ? preset?.useAntuen ?? state.useAntuen : input.useAntuen);
+  const roomName = String(input.roomName ?? preset?.roomName ?? "").trim();
+  if (roomName.length > 20 || /[\x00-\x1f\x7f]/.test(roomName)) throw Error("房间名最多 20 个字符，不能包含控制字符");
+  const config = { difficulty, useAntuen, roomName };
+  Object.assign(state, config);
+  const record = { name, rows, revision:newId(), ...config };
+  if (preset) Object.assign(preset, record);
+  else saved.push({id:newId(), ...record});
 }
