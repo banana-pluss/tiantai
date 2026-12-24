@@ -251,7 +251,6 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           await session.gather(roundTeam,members);
           continue; // Refresh the managed roster, stamina and tickets after the human wait.
         }
-        await session?.resume(roundTeam,members);
         const quotaKey=m=>[m.remaining,m.daily,m.tickets,m.ticketCost,m.cost].join("/");
         const baseline=members.map(quotaKey);
         function checkUnspent(){
@@ -268,32 +267,38 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           checkUnspent();
         };
         await save({players:players(),current:type,stage:"检查体力 · "+types[type],creating:false});
-        if(team.autoPotion&&members.some(m=>m.stamina<m.cost))await prepare?.();
-        await prepareEnergy({members,enabled:team.autoPotion===true,guard:validate,save,refresh,players});
-        for(const m of members){
-          doses.set(m.key,m.used);
-          remember(user,m.key,m.username,{entries:m.entries,stamina:m.stamina,cap:m.cap});
-        }
-        previous={type,values:members.map(m=>m.remaining)};
-        await save({players:players(),stage:(rounds?"原房间续战 · ":"连接游戏大厅 · ")+types[type]});
-        validate();
-        const play=room??session.play;
-        const recheck=async({message,required})=>{
+        const short=members.find(m=>m.stamina<m.cost);
+        if(short&&!team.autoPotion)throw Error(short.name+" 体力不足，未开启自动用药");
+        const refill=async()=>{
+          validate();
+          verifyRefills(members);
+          if(team.autoPotion&&members.some(m=>m.stamina<m.cost))await prepare?.();
+          await prepareEnergy({members,enabled:team.autoPotion===true,guard:validate,save,refresh,players});
+          for(const m of members){
+            doses.set(m.key,m.used);
+            remember(user,m.key,m.username,{entries:m.entries,stamina:m.stamina,cap:m.cap});
+          }
+        };
+        const recheck=async({message,required,phase})=>{
           await refresh();
           validate();
           const readings=members.map(m=>m.name+" "+m.stamina).join("、");
-          await save({players:players(),roomCheck:"第 "+(rounds+1)+" 轮 · 房间提示 "+message+" · 角色接口复查体力 "+readings});
+          await save({players:players(),roomCheck:"第 "+(rounds+1)+" 轮 · "+phase+" · 房间提示 "+message+" · 角色接口复查体力 "+readings});
           check(members.some(m=>m.cost===required),"房间与角色接口返回的体力消耗不一致，未重试");
         };
+        if(session)await session.resume(roundTeam,members,{refill,recheck});
+        else await refill();
+        previous={type,values:members.map(m=>m.remaining)};
+        await save({players:players(),stage:(rounds?"原房间续战 · ":"全队已入房 · ")+types[type]});
+        validate();
+        const play=room??session.play;
         const beforeStart=async()=>{
           validate();
           // Time spent waiting for the team can overlap other stamina use.
           await Promise.all(members.map(async m=>Object.assign(m,await energy(m.api))));
           validate();
           if(members.some(m=>m.stamina<m.cost)){
-            verifyRefills(members);
-            await prepareEnergy({members,enabled:team.autoPotion===true,guard:validate,save,refresh,players});
-            for(const m of members)doses.set(m.key,m.used);
+            await refill();
             previous.values=members.map(m=>m.remaining);
             await save({players:players(),stage:"体力复查完成，准备开战"});
           }
@@ -307,9 +312,13 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
       }
     }catch(e){
       const {creating,pendingPotion}=get(id).history[0];
-      await save({state:creating||pendingPotion?"review":"stopped",stage:signal.aborted?
+      const review=session?.conflict||(creating&&!session?.occupied)||pendingPotion;
+      await save({state:review?"review":"stopped",stage:signal.aborted?
         "任务已停止"+(pendingPotion?"，请核对 "+pendingPotion:""):errorMessage(e).slice(0,160)});
-    }finally{held.forEach(x=>locks.delete(x));session?.close();}
+    }finally{
+      try{await session?.close();}
+      finally{held.forEach(x=>locks.delete(x));}
+    }
   }
   function launch(user,team,scheduled,party){
     const id=user.id;

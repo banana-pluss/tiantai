@@ -31,6 +31,7 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
   const sockets=[],joined=new Set(),settled=new Set();
   let room,fault,prepared,started=false,submitted=false,complete,reset=false,closed=false;
   let initial,expectedType,denied,starting=false,confirmed=false,roomVersion=0;
+  let switching,entering,occupied=false,conflict=false;
   let guests=[];
   const all=members=>[...members,...guests];
   const fail=message=>{fault??=Error(message);};
@@ -65,11 +66,15 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
     on("game_you_were_kicked",()=>fail(m.name+" 已被移出房间"));
     for(const event of ["game_error","team_dungeon_error"])on(event,p=>{
       const message=String(p.message||"官网拒绝操作").trim().slice(0,100);
+      if(entering===i&&/已(?:经)?在其[他它]房间/.test(message)){
+        occupied=true;
+        return fail(m.name+" 已在其他房间，本次未用药。请在官网确认并退出原房间后再试");
+      }
       const match=message.match(/^(.+?)\s*体力不足\s*[（(]需要\s*(\d+)\s*[,，]\s*当前\s*(\d+)[）)]$/);
-      if(match&&starting&&!confirmed&&!prepared&&!submitted&&Number(match[3])<Number(match[2])){
+      if(match&&(switching||starting&&!confirmed&&!prepared&&!submitted)&&Number(match[3])<Number(match[2])){
         // The game may send the same refusal to several sockets.
         if(denied&&denied.message!==message)return fail("房间返回多条不同的体力提示，请核对官网");
-        denied={message,required:Number(match[2])};
+        denied={message,required:Number(match[2]),phase:switching?"切换秘境":started?"开战":"准备"};
         return;
       }
       fail(match||message.startsWith(m.name+" ")?message:m.name+" · "+message);
@@ -80,7 +85,10 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
       if(i===0)roomVersion++;
     });
     on("game_started",()=>{
-      if(!started||denied)return fail("房间开战状态冲突，请核对官网");
+      if(!started||denied||switching||complete){
+        conflict=true;
+        return fail("房间开战状态冲突，请核对官网");
+      }
       confirmed=true;
     });
     if(i!==0)return;
@@ -101,7 +109,7 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
       if(submitted)reset=true;
     });
     on("team_dungeon_type_changed",p=>{
-      if(p.dungeonType&&p.dungeonType!==expectedType)fail("秘境被意外切换");
+      if(p.dungeonType&&p.dungeonType!==(switching||expectedType))fail("秘境被意外切换");
     });
     on("game_player_joined",p=>{
       if(same(room?.id,p.roomId)&&!room.players.some(x=>same(playerId(x),playerId(p.player))))room.players.push(p.player);
@@ -133,15 +141,19 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
     }
     const roomPassword=party?.password??randomBytes(10).toString("base64url");
     await save({stage:"队长创建密码房",creating:true});
+    entering=0;
     send(0,"game_create_room",{userId:leader.userId,username:leader.username,roomName:team.roomName||defaultRoomName(team.id),
       gameType:"team_dungeon",roomPassword,betAmount:0,maxPlayers:4,dungeonType:team.type,difficulty:team.difficulty});
     await wait(()=>room,"建房超时");
+    entering=undefined;
     if(!party)validate(room,team,[leader]);
     await save({stage:"等待队员入房并准备",roomId:room.id});
     for(let i=1;i<members.length;i++){
       const m=members[i];
+      entering=i;
       send(i,"game_join_room",{userId:m.userId,username:m.username,experience:m.experience||0,roomPassword});
       await wait(()=>joined.has(i),m.name+" 入房超时");
+      entering=undefined;
       if(!party)validate(room,team,members.slice(0,i+1));
     }
   }
@@ -154,27 +166,63 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
     reset=true;
     party.running();
   }
-  async function resume(team,members){
+  async function waitGuests(team,members){
+    if(!guests.length)return;
+    const ready=()=>guests.every(m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady));
+    if(!ready())await save({stage:"原房间连刷，等待官网玩家再次准备"});
+    await wait(ready,"官网玩家未再次准备，已停止连刷",180000);
+    validate(room,team,all(members));
+  }
+  async function syncRoom(members){
+    await delay(1000);
+    const version=roomVersion;
+    send(0,"game_rejoin_room",{userId:members[0].userId});
+    await wait(()=>roomVersion>version,"体力不足后未收到原房间状态，未重试",8000);
+    check(room.status==="waiting","原房间未确认等待开战，未重试");
+  }
+  async function resume(team,members,{refill,recheck}={}){
     guard();
-    if(!room)return;
+    if(!room){
+      if(!refill)return;
+      // A real lobby can reject a busy host or teammate. Do not spend
+      // inventory until every selected player has actually joined.
+      await open(team,members);
+      room.status??="waiting";
+      reset=true;
+    }
     check(initial.length===members.length&&members.every((m,i)=>same(m.userId,initial[i].userId)&&m.token===initial[i].token),
       "秘境队员或登录状态发生变化");
     await save({stage:"等待原房间返回准备状态"});
     await wait(()=>reset&&room.status==="waiting","官网未确认原房间可继续，已停止，未重新建房",20000);
-    validate(room,{...team,type:expectedType},all(members));
+    const current={...team,type:expectedType};
+    validate(room,current,all(members));
+    await waitGuests(current,members);
+    await save({creating:false});
+    // The server can reject change_type for low stamina before anyone readies.
+    await refill?.();
+    verifyParty(team,members);
     if(team.type!==expectedType){
-      expectedType=team.type;
-      await save({stage:"队长在原房间切换秘境"});
-      send(0,"team_dungeon_change_type",{dungeonType:expectedType});
-      await wait(()=>room.status==="waiting"&&room.dungeonType===expectedType,"原房间切换秘境未确认，已停止");
+      switching=team.type;
+      try{
+        for(let attempt=0;attempt<2;attempt++){
+          await save({stage:"队长在原房间切换秘境"});
+          verifyParty(team,members);
+          denied=undefined;
+          send(0,"team_dungeon_change_type",{dungeonType:switching});
+          await wait(()=>denied||room.status==="waiting"&&room.dungeonType===switching,"原房间切换秘境未确认，已停止");
+          if(!denied)break;
+          if(attempt||!recheck)throw Error("切换秘境仍被拒绝 · "+denied.message);
+          await save({stage:"切换秘境被拒绝，正在复查",roomCheck:"切换秘境 · "+denied.message});
+          await syncRoom(members);
+          validate(room,current,all(members));
+          await recheck(denied);
+          await refill();
+        }
+        expectedType=switching;
+      }finally{switching=undefined;}
     }
     validate(room,team,all(members));
-    if(guests.length){
-      const ready=()=>guests.every(m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady));
-      if(!ready())await save({stage:"原房间连刷，等待官网玩家再次准备"});
-      await wait(ready,"官网玩家未再次准备，已停止连刷",180000);
-      validate(room,team,all(members));
-    }
+    if(current.type!==team.type)await waitGuests(team,members);
   }
   async function startRound(team,members,beforeStart,reused){
     const ready=m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady);
@@ -239,11 +287,8 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
       // Only an explicit pre-battle rejection permits one more attempt. A
       // timeout or a battle token can never enter this path.
       started=false;
-      await save({stage:denied.message+"，正在复查原房间和全队次数"});
-      await delay(1000);
-      const version=roomVersion;
-      send(0,"game_rejoin_room",{userId:members[0].userId});
-      await wait(()=>roomVersion>version,"体力不足后未收到原房间状态，未重试",8000);
+      await save({stage:denied.message+"，正在复查原房间和全队次数",roomCheck:denied.phase+" · "+denied.message});
+      await syncRoom(members);
       validate(room,team,members);
       check(room.status==="waiting","原房间未确认等待开战，未重试");
       await recheck(denied);
@@ -270,23 +315,44 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
     settled.add(prepared.battleToken);
     return {roomId:room.id,rewards:drops(complete,members),floors:complete.floorsCleared??null,died:complete.died===true};
   }
-  function close(){
+  async function close(){
     if(closed)return;
     closed=true;
-    for(let i=sockets.length-1;i>=0;i--){
+    const failed=[];
+    async function leave(i){
       const s=sockets[i];
       try{
-        if(room&&s.connected&&(complete||!started)&&(i===0||joined.has(i)))
+        if(!room?.id||conflict||(started&&!complete)||(i!==0&&!joined.has(i)))return;
+        if(!s.connected){failed.push(initial[i].name);return;}
+        // Socket.IO disconnect can discard a queued leave. Wait for the
+        // official acknowledgement, including on cancellation or errors.
+        const ok=await new Promise(resolve=>{
+          const finish=ok=>{
+            clearTimeout(timer);
+            for(const event of events)s.off(event,ack);
+            s.off("disconnect",lost);
+            resolve(ok);
+          };
+          const ack=p=>{if(p?.roomId==null||same(p.roomId,room.id))finish(true);};
+          const lost=()=>finish(false);
+          const events=["game_left_room","game_room_disbanded","game_room_closed"];
+          const timer=setTimeout(lost,5000);
+          for(const event of events)s.on(event,ack);
+          s.on("disconnect",lost);
           s.emit("game_leave_room",{roomId:room.id,userId:initial[i].userId});
+        });
+        if(!ok)failed.push(initial[i].name);
       }finally{s.disconnect();}
     }
+    await Promise.all(sockets.slice(1).map((_,i)=>leave(i+1)));
+    if(sockets.length)await leave(0);
+    if(failed.length)await save({leaveWarning:failed.join("、")+" 退房未确认，请在官网检查原房间"});
   }
   function verifyParty(team,members){
     guard();
-    if(party){
-      validate(room,team,all(members));
-      check(guests.every(m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady)),"官网玩家准备状态已变化");
-    }
+    check(room?.status==="waiting","房间未处于等待状态，已停止");
+    validate(room,{...team,type:expectedType},all(members));
+    check(guests.every(m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady)),"官网玩家准备状态已变化");
   }
-  return {resume,play,close,guard,gather,verifyParty};
+  return {resume,play,close,guard,gather,verifyParty,get occupied(){return occupied;},get conflict(){return conflict;}};
 }

@@ -96,7 +96,7 @@ async function simulate(size,wrong=false,tired=false,mode="normal"){
       assert.equal(v.roomPassword,password);room.players.push(player);s.emit("game_room_joined",{room});
     });
     s.on("game_player_ready",v=>{ready++;sockets[0].emit("game_player_ready_changed",{playerId:v.userId,roomId:"R",isReady:true});});
-    s.on("game_leave_room",()=>leaves++);
+    s.on("game_leave_room",()=>{leaves++;s.emit("game_left_room",{roomId:"R"});});
     s.on("team_dungeon_change_type",v=>{
       changes++;
       assert.equal(v.roomId,"R");assert.equal(m.userId,1);
@@ -153,7 +153,7 @@ async function simulate(size,wrong=false,tired=false,mode="normal"){
       }
       assert.equal(starts,3);assert.equal(changes,1);assert.equal(ready,3*(size-1));
     }
-  }finally{session.close();}
+  }finally{await session.close();}
   assert.equal(creates,1);assert.equal(settles,mode==="timeout"?0:starts);
   if(!wrong)assert.equal(joins,size-1);
   assert(sockets.every(s=>!s.connected));
@@ -193,6 +193,7 @@ test("mixed dungeon waits for confirmation, refreshes guests and repeats without
   const f=await campaign({room:undefined,apiBase:"https://fixture.invalid",prepare:async()=>async()=>"ok",
     socketFactory(){
       const s=host=new EventEmitter();
+      s.on("game_leave_room",p=>s.emit("game_left_room",p));
       connections++;
       s.connected=true;s.disconnect=()=>{s.connected=false;};
       queueMicrotask(()=>s.emit("authenticated",{success:true}));
@@ -469,7 +470,7 @@ test("scheduled task refills and rotates tiers inside the same password room",as
         s.emit("team_dungeon_complete",{roomId:"one"});
         s.emit("game_room_reset",{roomId:"one"});
       });
-      s.on("game_leave_room",()=>leaves++);
+      s.on("game_leave_room",p=>{leaves++;s.emit("game_left_room",p);});
       return s;
     }});
   f.actors[0].stamina=10;
@@ -480,6 +481,109 @@ test("scheduled task refills and rotates tiers inside the same password room",as
   assert(log.results.every(result=>result.roomId==="one"));
 });
 
+async function goldRun(mode){
+  const exits=[],changes=[],starts=[],closed=[],connections=[];
+  let host,lobby,creates=0,syncs=0;
+  const f=await campaign({room:undefined,apiBase:"https://fixture.invalid",prepare:async()=>async()=>"ok",
+    socketFactory(){
+      const s=new EventEmitter(),id=connections.push(s);
+      s.connected=true;s.disconnect=()=>{closed.push(id);s.connected=false;};
+      queueMicrotask(()=>s.emit("authenticated",{success:true}));
+      const player={id,isHost:id===1};
+      const occupied=()=>s.emit("game_error",{message:"你已经在其他房间中"});
+      s.on("game_create_room",v=>{
+        creates++;host=s;
+        if(mode==="busyHost")return occupied();
+        lobby={id:"gold-room",players:[player],gameType:v.gameType,hasPassword:true,
+          difficulty:v.difficulty,dungeonType:v.dungeonType,status:"waiting"};
+        s.emit("game_room_created",{room:lobby});
+      });
+      s.on("game_join_room",()=>{
+        if(mode==="busyMember")return occupied();
+        lobby.players.push(player);
+        s.emit("game_room_joined",{room:lobby});
+      });
+      s.on("game_player_ready",()=>host.emit("game_player_ready_changed",{roomId:lobby.id,playerId:id,isReady:true}));
+      s.on("team_dungeon_change_type",v=>{
+        changes.push(f.actors.map(a=>a.stamina));
+        if(mode==="unexpected")return s.emit("game_started",{roomId:lobby.id});
+        const stale=!syncs&&["stale","spent","twice"].includes(mode);
+        if(stale||mode==="twice"||f.actors.some(a=>a.stamina<30))
+          return s.emit("game_error",{message:"a 体力不足（需要30，当前26）"});
+        lobby={...lobby,dungeonType:v.dungeonType};
+        s.emit("game_room_updated",{room:lobby});
+      });
+      s.on("game_rejoin_room",()=>{
+        syncs++;
+        if(mode==="spent")f.actors[0].left[3]=0;
+        s.emit("game_room_updated",{room:lobby});
+      });
+      s.on("game_start",()=>{
+        starts.push(lobby.dungeonType);
+        s.emit("team_dungeon_prepare",{battleToken:"t"+starts.length,roomId:lobby.id,
+          teamFighters:lobby.players.map(p=>({userId:p.id})),difficulty:lobby.difficulty,dungeonType:lobby.dungeonType});
+      });
+      s.on("team_dungeon_settle",()=>{
+        for(const a of f.actors){
+          const j=levels.indexOf(lobby.dungeonType);
+          a.left[j]--;a.stamina-=a.costs[j];
+        }
+        s.emit("team_dungeon_complete",{roomId:lobby.id});
+        s.emit("game_room_reset",{roomId:lobby.id});
+      });
+      s.on("game_leave_room",p=>{
+        exits.push(id);
+        assert.equal(p.roomId,lobby.id);
+        s.emit("game_left_room",{roomId:"different"});
+        setImmediate(()=>{assert.ok(s.connected);s.emit("game_left_room",p);});
+      });
+      s.on("game_leave_all_rooms",()=>assert.fail("must not leave unrelated rooms"));
+      return s;
+    }});
+  for(const a of f.actors){
+    a.left=[0,0,4,1,0,0,0];a.costs[2]=25;a.costs[3]=30;
+    a.stamina=mode.startsWith("busy")?1:126;
+  }
+  const log=await f.run();
+  assert.equal(creates,1);assert.equal(closed.length,2);
+  assert.equal(log.leaveWarning,undefined);
+  return {log,changes,starts,exits,uses:f.uses,syncs};
+}
+test("gold to platinum: refill at 26 before the 30-point type switch, then settle in the same room",async()=>{
+  for(const mode of ["normal","stale"]){
+    const {log,starts,uses,changes,exits,syncs}=await goldRun(mode);
+    assert.equal(log.state,"done",log.stage);
+    assert.deepEqual(starts,["gold","gold","gold","gold","platinum"]);
+    assert.deepEqual(uses,["stamina_small","stamina_small"]);
+    assert.deepEqual(changes[0],[46,46]);
+    assert.equal(syncs,mode==="stale"?1:0);
+    assert.equal(changes.length,1+syncs);
+    if(syncs)assert.match(log.roomCheck,/第 5 轮.*切换秘境.*当前26.*a 46/);
+    assert.deepEqual(exits,[2,1]);
+  }
+});
+test("do not retry changed quota or repeatedly rejected switches, do not redose",async()=>{
+  for(const mode of ["spent","twice"]){
+    const {log,starts,uses,changes,syncs}=await goldRun(mode);
+    assert.equal(starts.length,4);assert.equal(syncs,1);assert.equal(log.state,"stopped");
+    assert.equal(changes.length,mode==="spent"?1:2);
+    assert.deepEqual(uses,["stamina_small","stamina_small"]);
+  }
+});
+test("busy host or teammate: no potion, no battle, only leave the room created by this task",async()=>{
+  for(const mode of ["busyHost","busyMember"]){
+    const {log,uses,starts,exits}=await goldRun(mode);
+    assert.equal(log.state,"stopped");assert.match(log.stage,/其他房间.*未用药/);
+    assert.deepEqual(uses,[]);assert.deepEqual(starts,[]);
+    assert.deepEqual(exits,mode==="busyHost"?[]:[1]);
+  }
+});
+test("unexpected start during a tier switch blocks automatic retry and leave",async()=>{
+  const {log,starts,syncs,exits}=await goldRun("unexpected");
+  assert.equal(log.state,"review");assert.equal(starts.length,4);
+  assert.equal(syncs,0);assert.deepEqual(exits,[]);
+});
+
 // On round six the character reports 24 after one small bottle, while the
 // room can still reject the host using its pre-refill value (4).
 async function staleRoom(mode){
@@ -488,6 +592,7 @@ async function staleRoom(mode){
   const f=await campaign({room:undefined,apiBase:"https://fixture.invalid",prepare:async()=>async()=>"ok",
     socketFactory(){
       const s=new EventEmitter(),id=++connections;
+      s.on("game_leave_room",p=>s.emit("game_left_room",p));
       s.connected=true;s.disconnect=()=>{s.connected=false;};
       queueMicrotask(()=>s.emit("authenticated",{success:true}));
       const player={id,isHost:id===1};
