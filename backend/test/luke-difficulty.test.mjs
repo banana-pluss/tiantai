@@ -56,8 +56,15 @@ test("mixed light/dark reserves owned captains only and accepts guest assignment
   const config={mode:"free",ids:["free-light","free-dark"],roomName:"攻坚",password:"enter123",difficulty:"easy"};
   await f.act("open-room",config);
   await t.waitFor(()=>assert.ok(view().party?.phase==="waiting"));
+  const runId=view().run.id;
+  const delta=f.service.view(user,runId);
+  assert.equal(delta.roomOnly,true);
+  assert.deepEqual(delta.party,view().party);
+  assert.equal("members" in delta,false);
+  assert.equal(f.service.view(user,"another-run").roomOnly,undefined);
   await f.act("cancel-room",{partyId:view().party.id});
   await t.waitFor(()=>assert.ok(!view().running));
+  assert.equal(f.service.view(user,runId).roomOnly,undefined);
   assert.equal(f.db().users.u.attempts.length,0);
   await f.act("open-room",config);
   await t.waitFor(()=>assert.ok(view().party?.phase==="waiting"));

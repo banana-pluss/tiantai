@@ -8,7 +8,7 @@ const check = (ok, message) => { if (!ok) throw Error(message); };
 
 // One controller per room. Only the host stream drives routes, avoiding out-of-order
 // snapshots from other players. Each participant owns their own replay acknowledgement.
-export function raidSession({ members, run, connect, update, finish, now, party, recheck }) {
+export function raidSession({ members, run, connect, update, report, finish, now, party, recheck }) {
   const difficulty = lukeDifficulty(run.difficulty);
   const useAntuen = lukeBonus(run.useAntuen);
   const mode = difficulty === "easy" ? "简单" : "困难";
@@ -386,7 +386,7 @@ export function raidSession({ members, run, connect, update, finish, now, party,
   async function prepare() {
     const socket = owner();
     checkLobby();
-    await update({phase:"assigning",message:"正在核对光暗分队和队长"});
+    report("assigning","正在核对光暗分队和队长");
     guard();
     const assigned = () => rosterMatches(members,room.lukeTeams,true,false);
     const configured = () => rosterMatches(members,room.lukeTeams,true);
@@ -404,7 +404,7 @@ export function raidSession({ members, run, connect, update, finish, now, party,
         socket.emit("luke_set_captain", { ...roomId(), targetUserId:captain.userId, team });
       }
     });
-    await update({phase:"readying",message:"等待全部队员准备完成"});
+    report("readying","等待全部队员准备完成");
     guard();
     const ready = m => m.id === host.id || room.players.some(p => sameId(p.id,m.userId) && p.isReady);
     await until(() => members.every(ready), "官网未确认全员准备", () => {
@@ -432,14 +432,25 @@ export function raidSession({ members, run, connect, update, finish, now, party,
 
   let createSent = false;
   async function start() {
-    for (const member of members) {
-      guard();
-      const socket = await connect(member);
-      if (closed || failure) { socket.disconnect(); guard(); }
-      sockets.set(member.id,socket);
-      attach(member,socket);
+    const queue = members.slice();
+    async function authenticate() {
+      while (queue.length) {
+        guard();
+        const member = queue.shift();
+        const socket = await connect(member);
+        if (closed || failure || party?.cancelled) { socket.disconnect(); guard(); }
+        sockets.set(member.id,socket);
+        attach(member,socket);
+      }
     }
-    await update({phase:"creating",message:"正在创建"+mode+"房间"});
+    // Authenticate independently, but keep host creation and join acknowledgements ordered.
+    try {
+      await Promise.all(Array.from({length:Math.min(3,queue.length)},authenticate));
+    } catch (error) {
+      queue.length = 0;
+      throw recordFailure(error);
+    }
+    report("creating","正在创建"+mode+"房间");
     guard();
     check(connected(), "队员连接已断开");
     const password = party?.password ?? crypto.randomBytes(9).toString("base64url");

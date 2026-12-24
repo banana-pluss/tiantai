@@ -21,13 +21,13 @@ export function raidAccounts({users,available,apiBase,reservations}){
     if(!a)throw Error("关联的天台账号未登录、已停用或无权访问");
     return a;
   }
-  async function resolve(id,{accountId,userId}){
+  async function resolve(id,{accountId,userId},readPool){
     const account=current(id,accountId),api=account.api,network=api.network,token=account.signer.token;
     function check(){
       if(current(id,accountId)!==account||account.api!==api||account.signer.token!==token||api.network!==network)
         throw Error("天台账号会话或出口发生变化，请刷新");
     }
-    const raw=await api.get("/user/profile");
+    const raw=await api.get("/user/profile",{}, {readPool});
     check();
     const profile=raw?.data?.user??raw?.data;
     const role=profile?.id??profile?.userId??profile?.uid;
@@ -47,14 +47,14 @@ export function raidAccounts({users,available,apiBase,reservations}){
     }
     return rows;
   }
-  async function read(id,m,path){
-    const session=await resolve(id,m);
-    const result=await session.api.get(path);
+  async function read(id,m,path,readPool){
+    const session=await resolve(id,m,readPool);
+    const result=await session.api.get(path,{}, {readPool});
     session.check();
     return result;
   }
-  async function connect(id,m,socketFactory){
-    const {profile,token,network,check}=await resolve(id,m);
+  async function connect(id,m,socketFactory,readPool){
+    const {profile,token,network,check}=await resolve(id,m,readPool);
     const socket=await connectLobby(apiBase,{...m,token},network,socketFactory,true);
     try{check();}catch(e){socket.disconnect();throw e;}
     m.gameLobbyExp=m.experience=Number(profile.gameLobbyExp)||0;

@@ -378,8 +378,8 @@ export function lobbyAgent(network) {
 }
 
 class EgressHttpsAgent extends https.Agent {
-  constructor(egress) {
-    super({ keepAlive: false });
+  constructor(egress, reuse = false) {
+    super(reuse ? {keepAlive:true, maxFreeSockets:1, timeout:5000} : {keepAlive:false});
     this.egress = egress;
   }
   createConnection(options, callback) {
@@ -388,6 +388,25 @@ class EgressHttpsAgent extends https.Agent {
     connectTlsTarget(host, Number(options.port) || 443, { ...this.egress, servername })
       .then((socket) => callback(null, socket), (error) => callback(error));
   }
+}
+
+// Only explicitly opted-in HTTPS reads reuse a socket. Keep direct egress,
+// account, origin and timeout isolated. Custom trust and tunnels stay one-shot.
+const readAgents = new Map();
+function httpsReadAgent(url, egress, account) {
+  if (!account || egress.proxy || egress.ca) return new EgressHttpsAgent(egress);
+  const key = JSON.stringify([account,url.origin,egress.bindIp,egress.timeoutMs]);
+  const cached = readAgents.get(key);
+  if (cached) {
+    cached.expiry.refresh();
+    return cached.agent;
+  }
+  if (readAgents.size >= 64) return new EgressHttpsAgent(egress);
+  const agent = new EgressHttpsAgent(egress,true);
+  // Drop the reference without interrupting any in-flight response.
+  const expiry = setTimeout(()=>readAgents.delete(key),10000).unref();
+  readAgents.set(key,{agent,expiry});
+  return agent;
 }
 
 class EgressSocksHttpAgent extends http.Agent {
@@ -466,7 +485,7 @@ export async function requestUrl(urlInput, options = {}) {
     let request;
     try {
       if (url.protocol === "https:") {
-        const agent = new EgressHttpsAgent(egress);
+        const agent = httpsReadAgent(url,egress,method === "GET" && options.readPool);
         request = https.request(url, { method, headers, agent, timeout: timeoutMs }, onResponse);
       } else if (url.protocol === "http:") {
         if (proxy && proxy.type === "http") {

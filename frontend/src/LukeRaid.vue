@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import LukeRoom,{type LukeParty} from './LukeRoom.vue'
 import RaidAccounts from './RaidAccounts.vue'
-import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
+import {computed,onBeforeUnmount,onMounted,ref,shallowRef,watch} from 'vue'
 import {Sun,Moon,Settings2,Crown,Users,RefreshCw,Plus,Trash2,Play,ShieldCheck,Route,Clock3} from 'lucide-vue-next'
 import {ElMessage,ElMessageBox,ElRadioButton,ElRadioGroup,ElTag} from 'element-plus'
 import {preview,request,message} from './core'
@@ -19,10 +19,12 @@ type Member={linked?:boolean;entry:Entry|null;quota:string;id:string;username:st
 type Node={id:string;name:string;owner:string;status:string;cleared:boolean}
 type Run={mode:Mode;useAntuen:boolean;difficulty?:Difficulty;id:string;phase:string;message:string;roomId:string;roomName:string;startedAt:number;updatedAt:number;error?:{stage:string;message:string;at:number}|null;members:{id:string;name:string;team:string;captain:boolean;status:string}[];nodes:Node[]}
 type Pool=Config & {choices?:{id:string;name:string;username:string}[];presets:Preset[];members:Member[]}
-type View=Pool & {free:Pool;party?:LukeParty;canLeave?:boolean;results:Result[];refreshing:boolean;teamSizes:{light:number;dark:number};running:boolean;canResume:boolean;canRelease:boolean;run:Run|null;history:{at:number;message:string;level:string}[]}
-const view=ref<View>({free:{members:[],presets:[]},presets:[],results:[],refreshing:false,members:[],teamSizes:{light:4,dark:4},running:false,canResume:false,canRelease:false,run:null,history:[]})
+type View=Pool & {refreshingModes?:Record<Mode,boolean>;free:Pool;party?:LukeParty;canLeave?:boolean;results:Result[];refreshing:boolean;teamSizes:{light:number;dark:number};running:boolean;canResume:boolean;canRelease:boolean;run:Run|null;history:{at:number;message:string;level:string}[]}
+type RoomUpdate=Pick<View,'run'|'party'|'running'|'canLeave'|'canRelease'|'canResume'> & {roomOnly:true}
+const view=shallowRef<View>({free:{members:[],presets:[]},presets:[],results:[],refreshing:false,members:[],teamSizes:{light:4,dark:4},running:false,canResume:false,canRelease:false,run:null,history:[]})
 const tab=ref<Mode>('free'),free=computed(()=>tab.value==='free')
-const data=computed(()=>free.value?{...view.value,...view.value.free}:view.value)
+const data=computed(()=>({...view.value,...(free.value?view.value.free:{}),
+ refreshing:view.value.refreshingModes?.[tab.value]??view.value.refreshing}))
 const showRoom=computed(()=>view.value.running&&view.value.run?.mode===tab.value)
 const leaving=ref(false)
 const modeName=computed(()=>free.value?'自由组队':'固定队伍')
@@ -55,7 +57,8 @@ const useAntuen=computed<boolean>({
  set:value=>{draft.value.useAntuen=value}
 })
 const bonusText=(use:boolean)=>use?'通关时使用安图恩次数':'通关时不使用安图恩次数'
-const current=computed(()=>data.value.presets.find(p=>(p.roomName||'')===roomName.value.trim()&&(p.difficulty??'hard')===difficulty.value&&(p.useAntuen??true)===useAntuen.value&&JSON.stringify(p.rows)===JSON.stringify(roster.value)))
+const rosterKey=computed(()=>JSON.stringify(roster.value))
+const current=computed(()=>data.value.presets.find(p=>(p.roomName||'')===roomName.value.trim()&&(p.difficulty??'hard')===difficulty.value&&(p.useAntuen??true)===useAntuen.value&&JSON.stringify(p.rows)===rosterKey.value))
 function limit(value?:Limit|null){
  return value?.unlimited?'不限':value?.remaining==null?'未确认':value.remaining+'/'+value.limit
 }
@@ -77,33 +80,72 @@ const valid=computed(()=>roster.value.length<=8&&teams.every(t=>counts.value[t.i
 const dirty=computed(()=>sizes.value.light!==data.value.teamSizes.light||sizes.value.dark!==data.value.teamSizes.dark)
 const eligible=computed(()=>data.value.members.filter(m=>!m.quota).length)
 const blocked=computed(()=>data.value.members.some(m=>m.team&&m.quota))
-const ready=computed(()=>editable.value&&valid.value&&!blocked.value&&!data.value.refreshing&&!loading.value)
+const ready=computed(()=>editable.value&&valid.value&&!blocked.value)
 const canOpen=computed(()=>ready.value&&!!roomName.value.trim()&&!!password.value.trim()&&password.value===password.value.trim())
+const shanghaiDay=(at:number)=>Math.floor((at+8*3600000)/86400000)
 function switchTab(mode:Mode){
+ if(mode===tab.value)return
  tab.value=mode
  error.value=''
+ epoch++
+ clearTimeout(timer)
+ const now=Date.now()
+ const stale=data.value.members.some(m=>!m.entry||now<m.entry.at||now-m.entry.at>=30000||
+  shanghaiDay(now)!==shanghaiDay(m.entry.at)||
+  (m.quota&&(!m.entry.daily||!m.entry.weekly)))
+ if(loading.value)void load('auto')
+ else if(!view.value.running&&stale)
+  timer=window.setTimeout(()=>void load('auto'),100)
+ else schedule()
 }
 const phaseText=computed(()=>{
  const p=data.value.run?.phase
  return !p?'尚未开始':({waiting:'等待组队',connecting:'连接账号',creating:'创建房间',joining:'邀请队员',assigning:'分配队伍',readying:'等待队员准备',starting:'启动攻坚',running:'自动推进中',leaving:'正在退出房间',paused:'已暂停，等待核对',complete:'攻坚已完成',failed:'攻坚未完成',stopped:'已停止'} as Record<string,string>)[p]||p
 })
-function dateText(at:number){return at?new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(at):''}
-async function load(sync=false){
+const dateFormat=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})
+function dateText(at:number){return at?dateFormat.format(at):''}
+let lastRoom=''
+function schedule(){
+ clearTimeout(timer)
  if(disposed)return
+ const {running,run,party,refreshing}=data.value
+ const delay=error.value?3000:refreshing?50:!running?5000:party?.phase==='waiting'?500:
+  run?.phase==='running'||run?.phase==='paused'?1400:250
+ timer=window.setTimeout(poll,document.hidden?5000:delay)
+}
+async function load(kind:'read'|'auto'|'manual'|'poll'='read'){
+ if(disposed)return
+ clearTimeout(timer)
  const requestId=++epoch
+ const mode=tab.value
  try{
-  const next=await request<View>('luke-raid',sync&&!preview.value?{action:'refresh-entries'}:undefined)
+  const {running,run,refreshing}=data.value
+  const sync=kind==='auto'||kind==='manual'
+  const query=kind!=='poll'?'':refreshing?'?wait='+mode:
+   running&&run?'?room='+encodeURIComponent(run.id):''
+  const next=await request<View|RoomUpdate>('luke-raid'+query,
+   sync&&!preview.value?{action:'refresh-entries',mode,automatic:kind==='auto'}:undefined)
   if(requestId!==epoch)return
+  error.value=''
+  if('roomOnly' in next){
+   const key=JSON.stringify(next)
+   if(key!==lastRoom)view.value={...view.value,...next}
+   lastRoom=key
+   return
+  }
+  lastRoom=''
   if(!dirty.value||next.running)sizes.value={...next.teamSizes}
   if(loading.value&&next.running&&next.run)tab.value=next.run.mode
   view.value=next
-  error.value=''
  }
- catch(e){if(requestId===epoch)error.value=message(e)}finally{if(requestId===epoch)loading.value=false}
+ catch(e){if(requestId===epoch)error.value=message(e)}
+ finally{if(requestId===epoch){loading.value=false;schedule()}}
 }
 async function act(action:string,input:Record<string,unknown>={}){
  if(working.value||preview.value)return
+ clearTimeout(timer)
  epoch++
+ lastRoom=''
  working.value=true;leaving.value=action==='leave-room';error.value=''
  try{
   const keepDraft=dirty.value&&(free.value||!['team-sizes','load-team'].includes(action))
@@ -114,8 +156,6 @@ async function act(action:string,input:Record<string,unknown>={}){
   if(action==='open-room'&&next.party){
    createdRoom.value={id:next.party.id,password:password.value}
    password.value=randomPassword()
-   clearTimeout(timer)
-   if(!disposed)timer=window.setTimeout(poll,1400)
   }
   if(['load-team','save-team','start','open-room'].includes(action))drafts.value[tab.value]={presetId:presetId.value}
   if(action==='save-team')presetId.value=data.value.presets.find(p=>p.name===input.name)?.id||''
@@ -128,16 +168,18 @@ async function act(action:string,input:Record<string,unknown>={}){
   }else ElMessage.success(tips[action]||'设置已保存')
   return true
  }
- catch(e){error.value=message(e);ElMessage.error(error.value)}finally{working.value=false;leaving.value=false;await load()}
+ catch(e){error.value=message(e);ElMessage.error(error.value);await load()}
+ finally{working.value=false;leaving.value=false;schedule()}
 }
 function openAdd(){form.value={username:'',password:'',displayName:''};dialog.value=true}
 async function add(){
  if(!form.value.username.trim()||!form.value.password){ElMessage.warning('请填写游戏账号和密码');return}
  if(adding.value||preview.value||working.value)return
+ clearTimeout(timer)
  epoch++
  adding.value=true
  try{view.value=await request<View>('luke-raid',{action:'add',mode:tab.value,...form.value});form.value.password='';dialog.value=false;ElMessage.success('攻坚账号登录并添加成功')}
- catch(e){ElMessage.error(message(e))}finally{adding.value=false;await load()}
+ catch(e){ElMessage.error(message(e));await load()}finally{adding.value=false;schedule()}
 }
 async function assign(m:Member,team:string,captain?:boolean){await act('assign',{memberId:m.id,team,...(captain===undefined?{}:{captain})})}
 function joinSide(id:string,side:'light'|'dark'){
@@ -203,23 +245,26 @@ async function acknowledgeNoRoom(){
  if(!runId)return
  try{await ElMessageBox.confirm('请先登录官网核对：本次未开战，房间已关闭或未创建。确认后仅解除本场参战账号的本地预占，不会恢复官网次数。','确认本场未开战',{type:'warning',confirmButtonText:'已核对未开战，解除预占',cancelButtonText:'返回核对'});await act('acknowledge-no-room',{runId})}catch{}
 }
-async function poll(){
- if(!document.hidden&&!adding.value&&(!working.value||data.value.running))await load()
- clearTimeout(timer)
- if(!disposed)timer=window.setTimeout(poll,data.value.party?1400:data.value.refreshing?1500:5000)
+function poll(){
+ if(!document.hidden&&!adding.value&&!working.value)void load('poll')
+ else schedule()
 }
-onMounted(async()=>{
- await load(true)
- if(!disposed)timer=window.setTimeout(poll,data.value.party?1400:data.value.refreshing?1000:5000)
+function onVisible(){if(!document.hidden&&!adding.value&&!working.value&&!loading.value)poll()}
+onMounted(()=>{
+ document.addEventListener('visibilitychange',onVisible)
+ void load('auto')
 })
-onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
+onBeforeUnmount(()=>{
+ disposed=true;epoch++;clearTimeout(timer)
+ document.removeEventListener('visibilitychange',onVisible)
+})
 </script>
 <template>
 <section class="panel luke-raid">
  <div class="lr-head">
   <img src="./luke-sky.svg" class="lr-sky" alt=""/>
   <div><h2><Sun/>光暗核心攻坚</h2><p>房间最多 8 人（含房主和官网队友） · 光暗两队各需 1 名队长</p></div>
-  <el-button :loading="loading||data.refreshing" :disabled="working||adding" @click="load(true)"><RefreshCw/>{{data.refreshing?'同步官网次数':'刷新次数'}}</el-button>
+  <el-button :loading="loading||data.refreshing" :disabled="working||adding" @click="load('manual')"><RefreshCw/>{{data.refreshing?'同步官网次数':'刷新次数'}}</el-button>
  </div>
  <div class="lr-tabs" role="tablist" aria-label="组队方式">
   <button type="button" role="tab" :aria-selected="free" :disabled="working||adding" @click="switchTab('free')"><Users/>自由组队</button>
@@ -316,9 +361,11 @@ onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
   <b>{{modeName}}账号 · {{data.members.length}} 个</b>
   <div v-for="m in data.members" :key="m.id" class="lr-member">
    <div class="lr-member-name"><b>{{m.displayName}}</b><small>{{m.username}} · {{m.linked?'天台账号':'单独录入'}} · Lv.{{m.entry?.level||m.level||'?'}}</small></div>
-   <el-select :model-value="m.team" :disabled="!editable" placeholder="未分组" @change="(value:string)=>assign(m,value)">
-    <el-option label="未分组" value=""/><el-option v-for="t in teams" :key="t.id" :label="t.name" :value="t.id" :disabled="(!m.team&&roster.length>=8)||(t.id!==m.team&&counts[t.id]>=7)"/>
-   </el-select>
+   <select class="lr-side" :aria-label="m.displayName+' 分队'" :value="m.team" :disabled="!editable"
+    @change="assign(m,($event.target as HTMLSelectElement).value)">
+    <option value="">未分组</option>
+    <option v-for="t in teams" :key="t.id" :value="t.id" :disabled="(!m.team&&roster.length>=8)||(t.id!==m.team&&counts[t.id]>=7)">{{t.name}}</option>
+   </select>
    <el-button text type="danger" :aria-label="'删除账号 '+m.displayName" :disabled="!editable" @click="remove(m)"><Trash2/></el-button>
    <div class="lr-quota">
     <span :class="m.quota?'lr-warn':'lr-ok'">{{m.quota||'可挑战'}}</span>
@@ -418,7 +465,9 @@ onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
 .lr-team :deep(.el-select__wrapper){min-height:38px;box-shadow:none;border:1px dashed var(--el-border-color)}
 .lr-member{justify-content:flex-start;padding:11px 12px;border-top:1px solid var(--line)}
 .lr-member-name{display:grid;gap:3px;min-width:110px;flex:1}
-.lr-member .el-select{width:105px}
+.lr-side{width:105px;height:32px;border:1px solid var(--el-border-color);border-radius:var(--el-border-radius-base);padding:0 8px;color:var(--el-text-color-regular);background:var(--el-fill-color-blank);font:inherit;cursor:pointer}
+.lr-side:focus-visible{outline:2px solid var(--el-color-primary)}
+.lr-side:disabled{cursor:not-allowed;color:var(--el-text-color-disabled);background:var(--el-disabled-bg-color)}
 .lr-unassigned{gap:10px;color:var(--soft)}
 .lr-run{padding:17px;border:1px solid var(--line);border-radius:15px;display:grid;gap:14px}
 .lr-run-title small,.lr-form small{color:var(--soft)}

@@ -13,10 +13,11 @@ import { changeTeam, lukeDifficulty, lukeBonus, LUKE_CAPACITY, roster, validateT
 const defaultSizes = () => ({ light: 4, dark: 4 });
 const VALID_TEAMS = new Set(["light", "dark"]);
 
+const dateFormat = new Intl.DateTimeFormat("en-US", {
+  timeZone: "Asia/Shanghai", weekday: "short", year: "numeric", month: "2-digit", day: "2-digit",
+});
 function dateParts(now = Date.now()) {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Shanghai", weekday: "short", year: "numeric", month: "2-digit", day: "2-digit",
-  }).formatToParts(new Date(now));
+  const parts = dateFormat.formatToParts(new Date(now));
   const get = (name) => parts.find((part) => part.type === name)?.value || "";
   const weekday = ({ Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 })[get("weekday")];
   return { weekday, date: `${get("year")}-${get("month")}-${get("day")}` };
@@ -67,7 +68,12 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
   const accountLocks = new Map();
   const changing = new Set();
   const entries = new Map();
-  const querying = new Map();
+  const reads = new Map();
+  const queues = new Map();
+  const roleKey = (user, member) => JSON.stringify([user.id,String(member.userId)]);
+  const readPool = (user,member) => JSON.stringify(["luke",user.id,member.id]);
+  const pending = (user, pool) => pool.members.some(m=>reads.has(roleKey(user,m)));
+  const progress = new Map();
   const save = async next => {
     if (doc) await doc.writeDocument(next);
     else await writeJsonAtomic(dataFile,next,0o600);
@@ -117,15 +123,11 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
       roomName:pool.roomName ?? "", presets:pool.presets || [],
     };
   }
-  function userView(user) {
-    const state = ownState(root, user?.id);
-    const run = state.run || null;
-    return {
-      ...poolView(user,state), free:poolView(user,poolOf(state,true)),
+  function userView(user, knownRunId) {
+    const state = ownState(root, user.id);
+    const run = state.run && {...state.run,...progress.get(state.run.id)};
+    const live = {
       party:active.get(run?.id)?.party?.view(),
-      refreshing:querying.has(user.id),
-      results:state.results || [],
-      teamSizes: state.teamSizes ?? defaultSizes(),
       running: !!run && !["complete", "failed", "stopped"].includes(run.phase),
       canLeave: !!active.get(run?.id)?.canLeave,
       canResume: !!active.get(run?.id)?.canSync,
@@ -135,6 +137,15 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
         difficulty:run.difficulty ?? "hard", roomName: run.roomName || "", startedAt: run.startedAt || 0, updatedAt: run.updatedAt || 0,
         error: run.error || null, members: run.members || [], nodes: run.nodes || [],
       } : null,
+    };
+    // During a run the roster is locked. Return the full view again on exit or run change.
+    if (live.running && knownRunId === run.id) return {roomOnly:true,...live,party:live.party ?? null};
+    const free = poolOf(state,true);
+    const refreshingModes = {fixed:pending(user,state),free:pending(user,free)};
+    return {
+      ...poolView(user,state), free:poolView(user,free), ...live,
+      refreshing:refreshingModes.fixed || refreshingModes.free, refreshingModes,
+      results:state.results || [], teamSizes:state.teamSizes ?? defaultSizes(),
       history: (state.history || []).slice(0, 20),
     };
   }
@@ -171,40 +182,100 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     const entry = entries.get(member.id);
     return entry ? entry.reason : "待查询";
   }
-  async function queryMembers(user, members) {
-    const queue = members.slice();
-    async function worker() {
-      while (queue.length && !stopped) {
-        const member = queue.shift();
-        let result;
-        try {
-          ensureUser(user);
-          result = member.accountId ? parseEntry(await linked.read(user.id,member,"/qpet/raid/bean-status")) : await fetchEntry({
-            apiBase, member, now, network:networkForOwner(user.id) || {},
-            inUse:() => accountLocks.has(String(member.userId)),
-            persist:patch => updateUser(user.id, state => {
-              const current = allMembers(state).find(m => m.id === member.id);
-              if (!current || current.token !== member.token) throw Error("账号已变化，请刷新");
-              Object.assign(current,patch);
-            })
-          });
-        } catch (e) {
-          const reason = errorMessage(e);
-          result = {reason:member.accountId ? "天台账号资格未确认，请检查角色、权限、登录和出口" :
-            /HTTP \d{3}/.test(reason) ? "查询失败 · " + reason.match(/HTTP \d{3}/)[0]
-            : /超时|timeout/i.test(reason) ? "官网查询超时" : "查询失败，请检查登录或网络"};
-        }
-        if (getMember(user.id,member.id)) entries.set(member.id,{...result,at:now()});
-      }
-    }
-    await Promise.all([worker(),worker()]);
+  // Cap all qualification reads for one panel user, including rapid tab switches.
+  function enqueue(user, job, urgent) {
+    const queue = queues.get(user.id) ?? {active:0, waiting:[]};
+    queues.set(user.id,queue);
+    return new Promise((resolve,reject)=>{
+      const run = () => {
+        queue.active++;
+        job().then(resolve,reject).finally(()=>{
+          queue.active--;
+          if (queue.waiting.length) queue.waiting.shift()();
+          else if (!queue.active) queues.delete(user.id);
+        });
+      };
+      if (queue.active < 4) run();
+      else if (urgent) queue.waiting.unshift(run);
+      else queue.waiting.push(run);
+    });
   }
-  function refreshEntries(user) {
-    if (querying.has(user.id)) return querying.get(user.id);
-    const task = queryMembers(user,allMembers(ownState(root,user.id)))
-      .finally(() => querying.delete(user.id));
-    querying.set(user.id,task);
-    return task;
+  async function readMember(user, member) {
+    if (stopped) return;
+    member = getMember(user.id,member.id);
+    if (!member) return;
+    let result;
+    try {
+      ensureUser(user);
+      result = member.accountId ? parseEntry(await linked.read(user.id,member,"/qpet/raid/bean-status",readPool(user,member))) : await fetchEntry({
+        apiBase, member, now, readPool:readPool(user,member), network:networkForOwner(user.id) || {},
+        inUse:() => accountLocks.has(String(member.userId)),
+        persist:patch => updateUser(user.id, state => {
+          const current = allMembers(state).find(m => m.id === member.id);
+          if (!current || current.token !== member.token) throw Error("账号已变化，请刷新");
+          Object.assign(current,patch);
+        })
+      });
+    } catch (e) {
+      const reason = errorMessage(e);
+      result = {reason:member.accountId ? "天台账号资格未确认，请检查角色、权限、登录和出口" :
+        /HTTP \d{3}/.test(reason) ? "查询失败 · " + reason.match(/HTTP \d{3}/)[0]
+        : /超时|timeout/i.test(reason) ? "官网查询超时" : "查询失败，请检查登录或网络"};
+    }
+    if (!getMember(user.id,member.id)) return;
+    const entry = {...result,at:now()};
+    for (const m of allMembers(ownState(root,user.id))) {
+      if (m.id===member.id || (cacheable(entry) && String(m.userId)===String(member.userId)))
+        entries.set(m.id,entry);
+    }
+  }
+  function cacheable(entry) {
+    return !entry.reason || (entry.daily && entry.weekly);
+  }
+  function queryMembers(user, members, purpose="verify") {
+    const urgent = purpose === "verify";
+    const time = now();
+    return Promise.all(members.map(member=>{
+      const key = roleKey(user,member);
+      const previous = reads.get(key);
+      if (previous && !urgent) return previous;
+      const entry = entries.get(member.id);
+      if (purpose==="auto" && entry && cacheable(entry) &&
+          time>=entry.at && time-entry.at<30000 && dateParts(time).date===dateParts(entry.at).date) return;
+      // Never substitute a display cache or a different login for a pre-battle check.
+      const read = () => enqueue(user,()=>readMember(user,member),urgent);
+      const task = (previous ? previous.then(read) : read()).finally(()=>{
+        if (reads.get(key)===task) reads.delete(key);
+      });
+      reads.set(key,task);
+      return task;
+    }));
+  }
+  function refreshEntries(user,mode,automatic=false) {
+    const state = ownState(root,user.id);
+    if (automatic && state.run && !["complete","failed","stopped"].includes(state.run.phase)) return Promise.resolve();
+    const members = mode ? poolOf(state,mode==="free").members : allMembers(state);
+    return queryMembers(user,members,automatic ? "auto" : "manual");
+  }
+  async function waitEntries(user,mode) {
+    const pool = poolOf(ownState(root,user.id),mode==="free");
+    const jobs = pool.members.map(m=>reads.get(roleKey(user,m))).filter(Boolean);
+    if (jobs.length) {
+      let timer;
+      try {
+        await Promise.race([Promise.all(jobs),new Promise(resolve=>{timer=setTimeout(resolve,1500);})]);
+      } finally { clearTimeout(timer); }
+    }
+    ensureUser(user);
+    return userView(user);
+  }
+  function refreshParticipants(user,run) {
+    const pool = poolOf(ownState(root,user.id),run.mode==="free");
+    const selected = pool.members.filter(m=>run.members.some(row=>row.id===m.id));
+    for (const m of allMembers(ownState(root,user.id))) {
+      if (selected.some(s=>String(s.userId)===String(m.userId))) entries.delete(m.id);
+    }
+    queryMembers(user,selected).catch(e=>logger?.warn("lukeRaid",errorMessage(e)));
   }
   function ensureUser(user) {
     const current = users?.findById && user?.id ? users.findById(user.id) : user;
@@ -338,10 +409,11 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     return userView(user);
   }
   function connectMember(user, member) {
-    if(member.accountId)return linked.connect(user.id,member,socketFactory);
+    if(member.accountId)return linked.connect(user.id,member,socketFactory,readPool(user,member));
     return connectLobby(apiBase,member,networkForOwner(user.id) || {},socketFactory,true);
   }
   function release(runId) {
+    progress.delete(runId);
     reservations.get(runId)?.();
     reservations.delete(runId);
     active.get(runId)?.close();
@@ -371,7 +443,6 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     const party = free ? freeRoom({...input, roomName:configuredName, difficulty, useAntuen, ids:ordered(selected).map(m=>m.id)}, "luke") : null;
     if (free && input.ids && JSON.stringify(input.ids)!==JSON.stringify(party.ids))
       throw Error("自由组队名单已变化，请重新选择托管账号");
-    if (querying.has(user.id)) await querying.get(user.id);
     await queryMembers(user,selected);
     ensureUser(user);
     if (stopped) throw Error("攻坚服务正在关闭");
@@ -399,21 +470,30 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
       startedAt:now(), updatedAt:now(), pendingActions:{}, nodes:[], startSent:false,
       members:members.map(m => ({id:m.id,name:m.displayName,team:m.team,captain:m.captain}))
     };
-    const update = (patch, record = false, undo = false) => updateUser(user.id, current => {
-      if (current.run?.id !== runId || !active.has(runId)) throw Error("当前房间已结束");
-      const message = cleanText(patch.message || current.run.message);
-      Object.assign(current.run,structuredClone(patch),{updatedAt:now(),message});
-      if (patch.phase === "paused" && !("error" in patch)) current.run.error = null;
-      if (record) current.history = [{at:now(),message,level:"info"},...(current.history || [])].slice(0,80);
-      if (patch.rewards) {
-        const result = {id:runId,roomName,difficulty,useAntuen,mode:run.mode,teamName:run.teamName,at:now(),phase:patch.phase,rows:patch.rewards};
-        current.results = [result,...(current.results || []).filter(r => r.id !== runId)].slice(0,10);
-        delete current.run.rewards;
-      }
-      if (undo) current.attempts = current.attempts.filter(a => a.runId !== runId);
-    });
+    // Only transient progress labels stay in memory. Room ID, roster, start intent,
+    // pending commands and results must still be durable before advancing.
+    const report = (phase,message) => {
+      if (!active.has(runId)) throw Error("当前房间已结束");
+      progress.set(runId,{phase,message,updatedAt:now()});
+    };
+    const update = (patch, record = false, undo = false) => {
+      if (patch.phase) progress.delete(runId);
+      return updateUser(user.id, current => {
+        if (current.run?.id !== runId || !active.has(runId)) throw Error("当前房间已结束");
+        const message = cleanText(patch.message || current.run.message);
+        Object.assign(current.run,structuredClone(patch),{updatedAt:now(),message});
+        if (patch.phase === "paused" && !("error" in patch)) current.run.error = null;
+        if (record) current.history = [{at:now(),message,level:"info"},...(current.history || [])].slice(0,80);
+        if (patch.rewards) {
+          const result = {id:runId,roomName,difficulty,useAntuen,mode:run.mode,teamName:run.teamName,at:now(),phase:patch.phase,rows:patch.rewards};
+          current.results = [result,...(current.results || []).filter(r => r.id !== runId)].slice(0,10);
+          delete current.run.rewards;
+        }
+        if (undo) current.attempts = current.attempts.filter(a => a.runId !== runId);
+      });
+    };
     const session = raidSession({
-      members, run, now, update, party,
+      members, run, now, update, report, party,
       recheck:async () => {
         const owned=members.filter(m=>!m.guest);
         await queryMembers(user,owned);
@@ -429,10 +509,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
         try { await update({phase,message,rewards,completedAt:now(),error:null,pendingActions:{}},true); }
         catch (e) { logger?.error("lukeRaid",errorMessage(e)); }
         finally { release(runId); }
-        if (!stopped) {
-          if (querying.has(user.id)) await querying.get(user.id);
-          await refreshEntries(user);
-        }
+        if (!stopped) refreshParticipants(user,run);
       }
     });
     if(linked)reservations.set(runId,linked.reserve(members));
@@ -452,7 +529,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     async function handleFailure(error) {
       if (session.closed || !active.has(runId)) return userView(user);
       const created = session.created && (!party || session.startSent);
-      const stage = currentRun(user.id)?.phase;
+      const stage = progress.get(runId)?.phase ?? currentRun(user.id)?.phase;
       const label = {connecting:"连接账号",creating:"创建房间",joining:"队员入房",assigning:"分队",readying:"队员准备",starting:"开战"};
       const detail = runError(errorMessage(error),label[stage] || "启动攻坚");
       session.close();
@@ -477,7 +554,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
         throw Error("当前无法退出，请刷新并核对本次房间");
       if (await session.leave()) {
         release(run.id);
-        refreshEntries(user).catch(e => logger?.warn("lukeRaid",errorMessage(e)));
+        refreshParticipants(user,run);
       }
     } else if (action === "stop" && run.phase === "running" && session) {
       await session.pause();
@@ -501,12 +578,12 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
   }
   async function operate(user,action,input={}) {
     ensureUser(user);
+    if (input.mode !== undefined && !["fixed","free"].includes(input.mode)) throw Error("组队模式无效");
     if (action === "refresh-entries" && !stopped && !changing.has(user.id)) {
-      refreshEntries(user).catch(e => logger?.error("lukeRaid",errorMessage(e)));
+      refreshEntries(user,input.mode,input.automatic===true).catch(e => logger?.error("lukeRaid",errorMessage(e)));
       return userView(user);
     }
     if (stopped || changing.has(user.id)) throw Error("正在处理上一项操作，请稍后再试");
-    if (input.mode !== undefined && !["fixed","free"].includes(input.mode)) throw Error("组队模式无效");
     const free = input.mode === "free";
     if (free && ["start","team-sizes","auto-assign"].includes(action)) throw Error("请在固定队伍页操作");
     if (action === "open-room" && input.mode === "fixed") throw Error("请在自由组队页开房");
@@ -520,11 +597,11 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
       if (action === "add") return await add(user,input,free);
       if(action==="link"&&linked){
         await ensureIdle(user.id);
-        if(querying.has(user.id))await querying.get(user.id);
         const rows=await linked.link(user.id,poolOf(ownState(root,user.id),free).members,input.ids);
         ensureUser(user);
-        await insertMembers(user,rows.map(({name,...m})=>({...m,id:id(),displayName:name,team:"",captain:false})),free);
-        refreshEntries(user).catch(e=>logger?.warn("lukeRaid",errorMessage(e)));
+        const added=rows.map(({name,...m})=>({...m,id:id(),displayName:name,team:"",captain:false}));
+        await insertMembers(user,added,free);
+        queryMembers(user,added,"manual").catch(e=>logger?.warn("lukeRaid",errorMessage(e)));
         return userView(user);
       }
       if (action === "remove") return await remove(user,String(input.memberId || ""),free);
@@ -557,6 +634,6 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     updateQueue = task.catch(() => {});
     await task;
   }
-  const service = { init, view:userView, summary, operate, stopAll, removeUser };
+  const service = { init, view:userView, waitEntries, summary, operate, stopAll, removeUser };
   return service;
 }

@@ -704,7 +704,12 @@ export class Dashboard {
         const service = url.pathname === "/api/dungeon" ? this.accountManager.dungeon : url.pathname === "/api/furnace" ? this.accountManager.furnace : this.accountManager.lukeRaid;
         if (!service) throw Error("组队模块尚未启动");
         if (method === "GET") {
-          this.json(response,200,service.view(user));
+          const wait = url.searchParams.get("wait");
+          if (url.pathname === "/api/luke-raid" && (wait === "free" || wait === "fixed")) {
+            this.json(response,200,await service.waitEntries(user,wait));
+          } else {
+            this.json(response,200,url.pathname === "/api/luke-raid" ? service.view(user,url.searchParams.get("room")) : service.view(user));
+          }
           return;
         }
         if (method !== "POST" || this.preview) {

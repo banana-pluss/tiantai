@@ -40,7 +40,7 @@ export async function readEntry(options) {
   return parseEntry(await readGameStatus(options,"raid"));
 }
 
-export async function readGameStatus({apiBase, member, network, now, persist, inUse}, game) {
+export async function readGameStatus({apiBase, member, network, now, persist, inUse, readPool}, game) {
   const path = game === "dungeon" ? "/qpet/dungeon/status" : game === "furnace" ? "/qpet/furnace/shop" : "/qpet/raid/bean-status";
   const url = new URL(apiBase.replace(/\/+$/, "") + path);
   let auth = member;
@@ -75,7 +75,7 @@ export async function readGameStatus({apiBase, member, network, now, persist, in
     const headers = await new Signer(auth).signHeaders("GET",url,null);
     const response = await requestUrl(url,{
       method:"GET", headers:{...headers,Accept:"application/json"}, timeoutMs:10000,
-      proxy:network.proxy, bindIp:network.bindIp
+      proxy:network.proxy, bindIp:network.bindIp, readPool
     });
     const text = await response.text();
     if (response.status === 401 && !renewed && !inUse()) {

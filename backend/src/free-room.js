@@ -23,6 +23,7 @@ export function freeRoom(input,kind){
     bid:kind==="furnace"&&ids.length>1&&input.bid===true,
     autoPotion:kind==="dungeon"&&input.autoPotion===true};
   let read,managed=[],phase="joining",accepted,cancelled=false,version=0;
+  let wake;
   const isWaiting=()=>phase==="joining"||phase==="waiting";
   function observe(socket,get){
     read=get;
@@ -63,7 +64,7 @@ export function freeRoom(input,kind){
   }
   function control(action,input){
     check(input.partyId===id&&isWaiting()&&!cancelled,"房间已变化，请刷新");
-    if(action==="cancel-room"){cancelled=true;return;}
+    if(action==="cancel-room"){cancelled=true;wake?.();return;}
     const {players:rows,revision}=view();
     check(phase==="waiting"&&input.confirm===true&&input.rosterVersion===revision,"房间成员或准备状态已变化，请重新确认");
     validate(rows);
@@ -78,6 +79,7 @@ export function freeRoom(input,kind){
     }
     accepted={rows,revision};
     phase="starting";
+    wake?.();
   }
   function guard(){
     check(!cancelled,"已取消自由组队");
@@ -96,7 +98,14 @@ export function freeRoom(input,kind){
     while(!accepted){
       guard();verify();validate(players());
       if(Date.now()>deadline){cancelled=true;throw Error("等待组队超过 30 分钟，已取消");}
-      await sleep(180);
+      if(kind==="luke"){
+        // Wake immediately on begin/cancel, still check connection health on timeout.
+        await new Promise(resolve=>{
+          const timer=setTimeout(resolve,180);
+          wake=()=>{clearTimeout(timer);resolve();};
+        });
+        wake=undefined;
+      }else await sleep(180);
     }
     verify();
     validate(players());

@@ -81,6 +81,7 @@ export class ApiClient {
           headers: finalHeaders,
           body: effectiveBody === null || effectiveBody === undefined ? undefined : JSON.stringify(effectiveBody),
           timeoutMs,
+          readPool: options.readPool,
           proxy: this.network.proxy,
           bindIp: this.network.bindIp,
         });
