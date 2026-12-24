@@ -45,7 +45,7 @@ function territory(){
 }
 
 // ── 胜率库（服务端：职业榜/配置快照/离线千场/全量重抓/定时抓取）──
-const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
+const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',me:{id:0,name:'',hasProfile:false,updated:0},roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
 const wr=computed<Winrate>(()=>props.data.winrate||EMPTY_WR)
 const wrSearch=ref(''),wrCls=ref('all'),wrState=ref('all'),wrSort=ref('rate_desc')
 const wrClasses=computed(()=>{
@@ -87,7 +87,7 @@ function wrAction(job:string){
 async function wrFullRefresh(){
  const n=wr.value.counts.roster
  const calc=wr.value.settings.autoRefreshCalc?'完成后自动重算胜率':'不会自动重算（需再点「计算胜率」）'
- await confirmAction(`将重新抓取全部对手配置快照${n?`（约 ${n} 人）`:'（名单为空会先刷新职业榜）'}，并刷新我方快照。\n每人 1 次 prepareBattle 请求，不结算、不耗体力；当前节奏 ${wr.value.speed.label}。\n${calc}。`,'立即全量重抓')
+ await confirmAction(`将重新抓取全部对手配置快照${n?`（约 ${n} 人）`:'（名单为空会先刷新职业榜）'}并写入全局共享缓存，同时刷新我方快照。\n每人 1 次 prepareBattle 请求，不结算、不耗体力；当前节奏 ${wr.value.speed.label}。\n${calc}。`,'立即全量重抓')
  wrAction('refresh')
 }
 function wrStop(){
@@ -171,7 +171,7 @@ const wrEta=computed(()=>{
  </div>
  <div class="stats wr-stats">
   <div><small>职业榜</small><strong>{{wr.counts.roster}}</strong></div>
-  <div><small>已有配置</small><strong>{{wr.counts.profiles}}</strong></div>
+  <div><small>对手配置</small><strong>{{wr.counts.profiles}}</strong></div>
   <div><small>已算胜率</small><strong class="good">{{wr.counts.computed}}</strong></div>
   <div><small>已过期</small><strong :class="wr.counts.stale?'danger':''">{{wr.counts.stale}}</strong></div>
   <div><small>未配置</small><strong>{{wr.counts.missing}}</strong></div>
@@ -190,7 +190,8 @@ const wrEta=computed(()=>{
   <label>重抓间隔<el-select :model-value="wr.settings.autoRefreshDays" :disabled="preview||!!wr.job||!wr.settings.autoRefreshEnabled" @change="wrSetDays"><el-option v-for="d in 14" :key="d" :value="d" :label="'每 '+d+' 天'"/></el-select></label>
   <label>重抓后自动重算胜率<el-switch :model-value="wr.settings.autoRefreshCalc" :disabled="preview||!!wr.job" @change="wrSetCalc"/></label>
  </div>
- <p class="hint">上次全量重抓：{{wr.settings.lastFullRefreshAt?fmt(wr.settings.lastFullRefreshAt):'从未执行'}} · {{wr.settings.autoRefreshEnabled?'定时抓取已开启：后台每分钟检查，距上次超过 '+wr.settings.autoRefreshDays+' 天自动跑一轮（不弹确认，可点「暂停」）':'定时抓取已关闭'}}。排名数据与配置快照、胜率均保存在服务器数据库；只发职业榜与 prepareBattle 快照请求，不结算、不耗体力</p>
+ <p class="hint">上次全量重抓：{{wr.settings.lastFullRefreshAt?fmt(wr.settings.lastFullRefreshAt):'从未执行'}} · {{wr.settings.autoRefreshEnabled?'定时抓取已开启：后台每分钟检查，距上次超过 '+wr.settings.autoRefreshDays+' 天自动跑一轮（不弹确认，可点「暂停」）':'定时抓取已关闭'}}。职业榜与对手快照为全局共享缓存（同一服务器的多个游戏账号复用一份）；我方快照、胜率与设置按游戏账号分别存储在服务器数据库；只发职业榜与 prepareBattle 快照请求，不结算、不耗体力</p>
+ <p v-if="!wr.me.hasProfile" class="hint">当前账号还没有我方对战快照：点「补齐配置」或「立即全量重抓」抓取一次即可（对手配置已共享，通常只需 1 次请求）。</p>
  <div class="inline wr-toolbar">
   <el-input v-model="wrSearch" placeholder="搜索玩家昵称 / ID" clearable style="max-width:200px"/>
   <el-select v-model="wrCls" style="max-width:150px"><el-option value="all" label="全部职业"/><el-option v-for="[value,label] in wrClasses" :key="value" :value="value" :label="label"/></el-select>

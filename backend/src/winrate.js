@@ -52,46 +52,174 @@ function normalizeSettings(input = {}) {
   };
 }
 
+function isPlainObject(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isDeepEqual(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** 单账号状态：只有我方快照 + 胜率 + 设置；职业榜与对手快照在全局共享区 */
 function defaultAccountState() {
   return {
     settings: normalizeSettings({}),
-    roster: { players: [], me: 0, meName: "", updated: 0 },
-    profiles: {},
+    me: 0,
+    meName: "",
+    meProfile: null,
     scores: {},
+  };
+}
+
+function defaultShared() {
+  return {
+    roster: { players: [], updated: 0 },
+    profiles: {},
+  };
+}
+
+function normalizeProfile(raw) {
+  if (!isPlainObject(raw) || !isPlainObject(raw.data)) return null;
+  if (typeof raw.hash !== "string" || !raw.hash) return null;
+  return {
+    id: raw.id,
+    data: raw.data,
+    stamp: Number(raw.stamp) || 0,
+    hash: raw.hash,
   };
 }
 
 function normalizeAccountState(raw) {
   const base = defaultAccountState();
-  if (!raw || typeof raw !== "object") return base;
-  const roster = raw.roster && typeof raw.roster === "object" && Array.isArray(raw.roster.players)
-    ? {
-        players: raw.roster.players,
-        me: Number(raw.roster.me) || 0,
-        meName: String(raw.roster.meName || ""),
-        updated: Number(raw.roster.updated) || 0,
-      }
-    : base.roster;
+  if (!isPlainObject(raw)) return base;
   return {
     settings: normalizeSettings(raw.settings),
-    roster,
-    profiles: raw.profiles && typeof raw.profiles === "object" && !Array.isArray(raw.profiles) ? raw.profiles : {},
-    scores: raw.scores && typeof raw.scores === "object" && !Array.isArray(raw.scores) ? raw.scores : {},
+    me: Number(raw.me) || 0,
+    meName: String(raw.meName || ""),
+    meProfile: normalizeProfile(raw.meProfile),
+    scores: isPlainObject(raw.scores) ? raw.scores : {},
   };
+}
+
+function legacyAccount(raw) {
+  return isPlainObject(raw) && (raw.roster !== undefined || raw.profiles !== undefined || raw.me === undefined);
+}
+
+function legacyFlatScores(raw, meId) {
+  const scores = isPlainObject(raw?.scores) ? raw.scores : {};
+  const nested = meId ? scores[String(meId)] : null;
+  if (isPlainObject(nested)) return nested;
+  const flat = {};
+  for (const [key, value] of Object.entries(scores)) {
+    if (Array.isArray(value)) flat[key] = value;
+  }
+  return flat;
+}
+
+/**
+ * 把旧的「每账号各自一份名单+快照+胜率」文档升级为：
+ *   shared = { roster, profiles }（全局共享职业榜与对手快照）
+ *   accounts[id] = { settings, me, meName, meProfile, scores }（我方快照与胜率按账号区分）
+ * 升级是幂等的，重复启动不会改动已升级的数据。
+ */
+function normalizeStoreDoc(doc) {
+  let changed = false;
+  if (!isPlainObject(doc.accounts)) {
+    doc.accounts = {};
+    changed = true;
+  }
+  if (!isPlainObject(doc.shared)) {
+    doc.shared = defaultShared();
+    changed = true;
+  }
+  const shared = doc.shared;
+  if (!isPlainObject(shared.roster) || !Array.isArray(shared.roster.players)) {
+    shared.roster = { players: [], updated: 0 };
+    changed = true;
+  } else if (!Number.isFinite(Number(shared.roster.updated))) {
+    shared.roster.updated = 0;
+    changed = true;
+  }
+  if (!isPlainObject(shared.profiles)) {
+    shared.profiles = {};
+    changed = true;
+  }
+  for (const [key, row] of Object.entries(shared.profiles)) {
+    const profile = normalizeProfile(row);
+    if (!profile) {
+      delete shared.profiles[key];
+      changed = true;
+    } else if (!isDeepEqual(profile, row)) {
+      shared.profiles[key] = profile;
+      changed = true;
+    }
+  }
+
+  let bestRoster = { players: shared.roster.players, updated: Number(shared.roster.updated) || 0 };
+  for (const [accountId, raw] of Object.entries(doc.accounts)) {
+    if (!legacyAccount(raw)) {
+      const normalized = normalizeAccountState(raw);
+      if (!isDeepEqual(normalized, raw)) {
+        doc.accounts[accountId] = normalized;
+        changed = true;
+      }
+      continue;
+    }
+    changed = true;
+    const lr = isPlainObject(raw.roster) && Array.isArray(raw.roster.players) ? raw.roster : null;
+    const lp = isPlainObject(raw.profiles) ? raw.profiles : {};
+    let meId = Number(lr?.me) || 0;
+    if (!meId) {
+      const nestedKey = Object.keys(isPlainObject(raw.scores) ? raw.scores : {}).find((key) => isPlainObject(raw.scores[key]));
+      meId = Number(nestedKey) || 0;
+    }
+    const meName = String(lr?.meName || "");
+    const updated = Number(lr?.updated) || 0;
+    if (lr && lr.players.length && (!bestRoster.players.length || updated > bestRoster.updated)) {
+      bestRoster = { players: lr.players, updated };
+    }
+    for (const [pid, row] of Object.entries(lp)) {
+      if (meId && String(pid) === String(meId)) continue; // 我方（attacker）快照按账号保存，不放进共享区
+      const profile = normalizeProfile(row);
+      if (!profile) continue;
+      const existing = shared.profiles[String(pid)];
+      if (!existing || (Number(profile.stamp) || 0) > (Number(existing.stamp) || 0)) {
+        shared.profiles[String(pid)] = profile;
+      }
+    }
+    doc.accounts[accountId] = {
+      settings: normalizeSettings(raw.settings),
+      me: meId,
+      meName,
+      meProfile: meId ? normalizeProfile(lp[String(meId)]) : null,
+      scores: legacyFlatScores(raw, meId),
+    };
+  }
+  const nextRoster = { players: bestRoster.players, updated: Number(bestRoster.updated) || 0 };
+  if (!isDeepEqual(shared.roster, nextRoster)) {
+    shared.roster = nextRoster;
+    changed = true;
+  }
+  return changed;
 }
 
 /**
  * 胜率库文档存储：全量 MySQL 模式下写入运行库 settings（label=winrate，加密），
  * 文件模式写入 data 目录 winrate.json；与通知配置/熔炉/光暗等模块同一套路。
+ * 文档内 shared 为全局共享的职业榜与对手快照；accounts 按游戏账号保存我方快照、胜率与设置。
  */
 export async function createWinRateStore({ storage = null, file, logger = null }) {
   const target = storage?.globalDoc("winrate") ?? file;
   let doc = await readJson(target, null);
-  if (!doc || typeof doc !== "object" || Array.isArray(doc)) doc = {};
-  if (!doc.accounts || typeof doc.accounts !== "object" || Array.isArray(doc.accounts)) doc.accounts = {};
+  if (!isPlainObject(doc)) doc = {};
+  const migrated = normalizeStoreDoc(doc);
   let writing = Promise.resolve();
-  let dirty = false;
-  function markDirty() { dirty = true; }
+  let dirty = migrated;
+  let revision = 0;
+  function markDirty() {
+    dirty = true;
+    revision += 1;
+  }
   function flush() {
     const task = writing.catch(() => {}).then(async () => {
       if (!dirty) return;
@@ -108,17 +236,24 @@ export async function createWinRateStore({ storage = null, file, logger = null }
   }
   return {
     doc,
+    shared: doc.shared,
+    get revision() { return revision; },
     state(accountId) {
-      if (!doc.accounts[accountId]) doc.accounts[accountId] = defaultAccountState();
-      else if (!doc.accounts[accountId].settings) doc.accounts[accountId] = normalizeAccountState(doc.accounts[accountId]);
-      return doc.accounts[accountId];
+      const raw = doc.accounts[accountId];
+      if (!isPlainObject(raw) || legacyAccount(raw) || !raw.settings || !isPlainObject(raw.scores)) {
+        doc.accounts[accountId] = normalizeAccountState(raw);
+      }
+      const state = doc.accounts[accountId];
+      if (!isPlainObject(state.scores)) state.scores = {};
+      if (!isPlainObject(state.settings)) state.settings = normalizeSettings({});
+      return state;
     },
     markDirty,
     flush,
     async remove(accountId) {
       if (!Object.hasOwn(doc.accounts, accountId)) return;
       delete doc.accounts[accountId];
-      dirty = true;
+      markDirty();
       await flush();
     },
   };
@@ -211,8 +346,9 @@ async function runPool(items, concurrency, worker, shouldAbort) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * 单个游戏账号的胜率库：职业榜 / 对战快照 / 离线千场 / 全量重抓 / 定时重抓 + 攻打时的胜率判定。
- * 数据（名单、配置快照、胜率、设置）持久化在 winrate 文档（MySQL 或 winrate.json）。
+ * 单个游戏账号的胜率库视图：
+ * - 全局共享：职业榜（九职业名单）与对手快照（defender 侧），所有游戏账号复用同一份；
+ * - 按账号区分：我方快照（attacker 侧）、「我 vs 对手」胜率、请求节奏/并发/定时重抓设置。
  */
 export class WinRateService {
   constructor({ account, store, logger }) {
@@ -227,7 +363,7 @@ export class WinRateService {
     this.engine = null;
     this.engineReady = false;
     this.engineError = "";
-    this.nameIndex = null;
+    this.nameIndexCache = null;
     this.flushCounter = 0;
     this.lastFlushAt = 0;
     this.autoRetryAt = 0;
@@ -235,15 +371,16 @@ export class WinRateService {
   }
 
   get settings() { return this.data.settings; }
-  get roster() { return this.data.roster; }
-  get profiles() { return this.data.profiles; }
+  get roster() { return this.store.shared.roster; }
+  get profiles() { return this.store.shared.profiles; }
+  get myProfile() { return this.data.meProfile; }
   get scores() { return this.data.scores; }
 
   speedPreset() {
     return WIN_RATE_SPEED_PRESETS[this.settings.speed] || WIN_RATE_SPEED_PRESETS.standard;
   }
 
-  invalidate() { this.nameIndex = null; }
+  invalidate() { this.nameIndexCache = null; }
 
   async persist(immediate = false) {
     this.store.markDirty();
@@ -317,38 +454,61 @@ export class WinRateService {
         players.push({ id, rank, name: row.pet_name, cls, level: row.level });
       }
     }
-    const oldPlayers = Array.isArray(this.roster.players) ? this.roster.players.slice() : [];
-    for (const p of oldPlayers) {
-      if (!players.some((q) => q.id === p.id && q.name === p.name)) {
-        delete this.profiles[String(p.id)];
-        for (const values of Object.values(this.scores)) {
-          if (values && typeof values === "object") delete values[String(p.id)];
-        }
+    // 共享职业榜更新：掉榜或改名的玩家，清掉共享对手快照，并清理所有账号里对应的旧胜率
+    const oldPlayers = Array.isArray(this.roster.players) ? this.roster.players : [];
+    const oldName = new Map(oldPlayers.map((p) => [String(p.id), p?.name || ""]));
+    const renamed = new Set();
+    for (const p of players) {
+      const key = String(p.id);
+      if (oldName.has(key) && oldName.get(key) !== p.name) renamed.add(key);
+    }
+    for (const key of Object.keys(this.profiles)) {
+      if (!ids.has(Number(key)) || renamed.has(key)) delete this.profiles[key];
+    }
+    // 清理所有游戏账号里已掉榜或已改名玩家的旧胜率（共享快照变化后各账号的胜率复用判定会一并失效）
+    for (const accountId of Object.keys(this.store.doc.accounts)) {
+      const state = this.store.state(accountId);
+      for (const key of Object.keys(state.scores)) {
+        if (!ids.has(Number(key)) || renamed.has(key)) delete state.scores[key];
       }
     }
-    this.roster.players = players;
-    this.roster.me = Number(me.user_id);
-    this.roster.meName = String(me.nickname || "");
-    this.roster.updated = Date.now();
+    this.store.shared.roster = { players, updated: Date.now() };
+    this.data.me = Number(me.user_id);
+    this.data.meName = String(me.nickname || "");
     this.invalidate();
     this.progress.message = `已更新职业榜 ${players.length} 人`;
-    this.logger?.info("winrate", `${this.progress.message}（未请求任何对战）`);
+    this.logger?.info("winrate", `${this.progress.message}（全局共享，未请求任何对战）`);
     await this.persist(true);
   }
 
   async jobProfiles(full = false) {
-    const roster = this.roster;
-    if (!roster.me || !(roster.players || []).length) throw Error("名单为空：请先点「刷新职业榜」");
+    const players = Array.isArray(this.roster?.players) ? this.roster.players : [];
+    if (!players.length) throw Error("名单为空：请先点「刷新职业榜」");
     const me = await this.#request((api) => api.get("/qpet/character", {}, { retries: 1, label: "胜率库-角色" }), "读取角色");
-    const own = { id: me.user_id, name: me.nickname };
-    if (Number(own.id) !== Number(roster.me)) throw Error("读取账号已变化，请重新刷新职业榜");
-    if (own.name !== roster.meName) throw Error("角色名已变化，请重新刷新职业榜");
-    if (!Number.isFinite(Number(me.stamina)) || Number(me.stamina) < 10) throw Error("当前体力不足 10 点，未消耗道具");
-    const targets = roster.players.filter((p) => p.id !== own.id && (full || !this.profiles[String(p.id)]));
+    const ownId = Number(me?.user_id);
+    const ownName = String(me?.nickname || "");
+    if (!Number.isSafeInteger(ownId) || !ownName) throw Error("读取账号信息失败，请稍后重试");
+    const own = { id: ownId, name: ownName };
+    if (this.data.me && Number(this.data.me) !== ownId) throw Error("读取账号已变化，请重新刷新职业榜");
+    if (!this.data.me) {
+      this.data.me = ownId;
+      this.data.meName = ownName;
+    } else if (this.data.meName !== ownName) {
+      this.logger?.info("winrate", `账号 ${this.account?.name || this.data.me} 角色名已更新：${this.data.meName} → ${ownName}`);
+      this.data.meName = ownName;
+    }
+    const meId = Number(this.data.me);
+    const targets = players.filter((p) => Number(p.id) !== meId && (full || !this.profiles[String(p.id)]));
+    // 共享缓存里对手快照已齐全，但本账号还没有我方快照：借任意一名对手抓一次快照
+    if (!full && !this.data.meProfile && !targets.length) {
+      const opponent = players.find((p) => Number(p.id) !== meId);
+      if (opponent) targets.push(opponent);
+    }
     if (!targets.length) {
       this.progress.message = full ? "名单里没有可抓取的对手，请先刷新职业榜" : "对手配置已齐全，可直接点「计算胜率」";
       return { ok: 0, failed: 0, total: 0 };
     }
+    if (!Number.isFinite(Number(me.stamina)) || Number(me.stamina) < 10) throw Error("当前体力不足 10 点，未消耗道具");
     try {
       this.engine = this.engine || await prepareWinRateEngine();
       this.engineReady = true;
@@ -359,7 +519,7 @@ export class WinRateService {
     const preset = this.speedPreset();
     this.progress.total = targets.length;
     this.progress.done = 0;
-    this.progress.label = `${full ? "全量重抓配置" : "读取对战配置"}（${preset.label}）`;
+    this.progress.label = `${full ? "全量重抓配置" : this.data.meProfile ? "读取对战配置" : "读取我方与对手配置"}（${preset.label}）`;
     let failed = 0;
     let okCount = 0;
     let lastFail = "";
@@ -374,11 +534,11 @@ export class WinRateService {
         const stamp = Date.now();
         const a = extractSide(data, true, own);
         const d = extractSide(data, false, p);
-        const rows = [
-          { id: a.fighter.user_id, data: a, stamp, hash: sha256Json(a) },
-          { id: d.fighter.user_id, data: d, stamp, hash: sha256Json(d) },
-        ];
-        for (const row of rows) this.profiles[String(row.id)] = row;
+        const meRow = { id: a.fighter.user_id, data: a, stamp, hash: sha256Json(a) };
+        const defRow = { id: d.fighter.user_id, data: d, stamp, hash: sha256Json(d) };
+        this.data.meProfile = meRow;
+        // 只有仍在本轮名单里的对手快照写入全局共享缓存
+        if (players.some((q) => q.id === p.id)) this.profiles[String(defRow.id)] = defRow;
         this.invalidate();
         okCount += 1;
         this.progress.done += 1;
@@ -397,26 +557,24 @@ export class WinRateService {
     if (fatal) throw fatal;
     if (this.stop) return { ok: okCount, failed, total: targets.length, stopped: true };
     this.progress.message = full
-      ? `全量重抓完成：成功 ${okCount}/${targets.length}${failed ? `，失败 ${failed}（${lastFail}）` : ""}；未提交战斗结算`
-      : `配置已补齐：成功 ${okCount}，失败 ${failed}${failed ? `（${lastFail}）` : ""}；未提交战斗结算`;
+      ? `全量重抓完成：成功 ${okCount}/${targets.length}${failed ? `，失败 ${failed}（${lastFail}）` : ""}；对手快照已写入共享缓存，未提交战斗结算`
+      : `配置已补齐：成功 ${okCount}，失败 ${failed}${failed ? `（${lastFail}）` : ""}；对手快照写入共享缓存，未提交战斗结算`;
     this.logger?.info("winrate", this.progress.message);
     await this.persist(true);
     return { ok: okCount, failed, total: targets.length };
   }
 
   async jobCalc() {
-    const roster = this.roster;
-    const meId = Number(roster?.me);
-    const meProfile = this.profiles[String(meId)];
+    const meId = Number(this.data.me);
+    const meProfile = this.data.meProfile;
     if (!meId || !meProfile) throw Error("缺少我的配置快照：请先点「补齐配置」或「全量重抓」");
     this.engine = this.engine || await prepareWinRateEngine();
     this.engineReady = true;
-    const defenders = (roster.players || []).filter((p) => p.id !== meId && this.profiles[String(p.id)]);
+    const players = Array.isArray(this.roster?.players) ? this.roster.players : [];
+    const defenders = players.filter((p) => Number(p.id) !== meId && this.profiles[String(p.id)]);
     if (!defenders.length) throw Error("还没有任何对手配置，请先点「补齐配置」");
     const myHash = meProfile.hash;
-    let values = this.scores[String(meId)];
-    if (!values || typeof values !== "object") values = {};
-    this.scores[String(meId)] = values;
+    const values = this.data.scores;
     const concurrency = winRateWorkerCount(this.settings.workers);
     this.progress.total = defenders.length;
     this.progress.done = 0;
@@ -445,7 +603,7 @@ export class WinRateService {
     }, () => this.stop || !!fatal);
     if (fatal) throw fatal;
     if (this.stop) return;
-    // 清掉已不在名单/配置里的旧分数键，避免文档无限增长
+    // 清掉已不在名单/配置里的旧分数键，避免账号数据无限增长
     const validIds = new Set(defenders.map((p) => String(p.id)));
     for (const key of Object.keys(values)) {
       if (!validIds.has(key)) delete values[key];
@@ -457,7 +615,7 @@ export class WinRateService {
   }
 
   async jobFullRefresh() {
-    if (!this.roster.me || !(this.roster.players || []).length) {
+    if (!(this.roster?.players || []).length) {
       this.progress.label = "名单为空，先刷新职业榜";
       await this.jobRanks();
     }
@@ -567,20 +725,18 @@ export class WinRateService {
     return this.account?.runtime?.territory || {};
   }
 
-  /** 名称 → 胜率记录（含是否过期），懒构建；数据变动后 invalidate() */
+  /** 名称 → 胜率记录（含是否过期），按胜率库文档修订号缓存；共享或本账号数据变动后自动重建 */
   #buildNameIndex() {
-    const meId = Number(this.roster?.me);
-    const values = (meId && this.scores[String(meId)]) || {};
+    const myHash = this.data.meProfile?.hash;
     const rosterName = new Map((this.roster?.players || []).map((p) => [String(p.id), p?.name || ""]));
     const byName = new Map();
-    for (const [defRaw, arr] of Object.entries(values)) {
+    for (const [defRaw, arr] of Object.entries(this.data.scores || {})) {
       if (!Array.isArray(arr)) continue;
       const wins = Number(arr[0]);
       if (!Number.isFinite(wins)) continue;
       const prof = this.profiles[String(defRaw)];
       const name = String(prof?.data?.fighter?.nickname || rosterName.get(String(defRaw)) || "").trim();
       if (!name) continue;
-      const myHash = this.profiles[String(meId)]?.hash;
       const stale = !prof || arr[3] !== myHash || arr[4] !== prof.hash;
       byName.set(name, { rate: Math.round((wins / WINRATE_TRIALS) * 1000) / 10, stale });
     }
@@ -598,8 +754,11 @@ export class WinRateService {
     if (!name) return { allowed: true, state: "empty" };
     const threshold = clampNumber(cfg.winRateMinPercent, 0, 100, 55);
     const allowUnknown = cfg.winRateAllowUnknown === true;
-    this.nameIndex = this.nameIndex || this.#buildNameIndex();
-    const row = this.nameIndex.get(name);
+    const revision = this.store.revision;
+    if (!this.nameIndexCache || this.nameIndexCache.revision !== revision) {
+      this.nameIndexCache = { revision, map: this.#buildNameIndex() };
+    }
+    const row = this.nameIndexCache.map.get(name);
     if (row && !row.stale && Number.isFinite(row.rate)) {
       return { allowed: row.rate > threshold, state: "fresh", rate: row.rate };
     }
@@ -609,17 +768,16 @@ export class WinRateService {
   // ---- 面板视图 ----
 
   view() {
-    const meId = Number(this.roster?.me);
-    const values = (meId && this.scores[String(meId)]) || {};
-    const meProfile = this.profiles[String(meId)];
+    const meId = Number(this.data.me);
+    const meProfile = this.data.meProfile;
     const myHash = meProfile?.hash;
-    const rosterIds = new Set();
+    const players = Array.isArray(this.roster?.players) ? this.roster.players : [];
+    const scores = this.data.scores || {};
     const rows = [];
-    for (const p of this.roster?.players || []) {
-      if (p.id === meId) continue;
-      rosterIds.add(p.id);
+    for (const p of players) {
+      if (Number(p.id) === meId) continue;
       const prof = this.profiles[String(p.id)];
-      const arr = values[String(p.id)];
+      const arr = scores[String(p.id)];
       let rate = null;
       let stale = false;
       if (Array.isArray(arr) && prof) {
@@ -638,23 +796,6 @@ export class WinRateService {
         hasProfile: !!prof,
       });
     }
-    for (const [idKey, arr] of Object.entries(values)) {
-      const nid = Number(idKey);
-      if (nid === meId || rosterIds.has(nid) || !Array.isArray(arr)) continue;
-      const prof = this.profiles[String(nid)];
-      if (!prof) continue;
-      rows.push({
-        id: nid,
-        name: String(prof?.data?.fighter?.nickname || "#" + nid),
-        cls: "",
-        clsName: "",
-        rank: null,
-        level: prof?.data?.fighter?.level ?? "",
-        rate: Math.round((Number(arr[0]) / WINRATE_TRIALS) * 1000) / 10,
-        stale: arr[3] !== myHash || arr[4] !== prof.hash,
-        hasProfile: true,
-      });
-    }
     const cfg = this.#territoryConfig();
     const threshold = clampNumber(cfg.winRateMinPercent, 0, 100, 55);
     const enabled = cfg.winRateFilterEnabled === true;
@@ -662,6 +803,7 @@ export class WinRateService {
     const computed = rows.filter((r) => r.rate !== null && !r.stale).length;
     const staleCount = rows.filter((r) => r.stale).length;
     const missing = rows.filter((r) => !r.hasProfile).length;
+    const profiles = rows.filter((r) => r.hasProfile).length;
     for (const row of rows) {
       let willAttack = false;
       if (row.rate !== null && !row.stale) willAttack = row.rate > threshold;
@@ -678,10 +820,11 @@ export class WinRateService {
       filter: { enabled, minPercent: threshold, allowUnknown },
       engineReady: this.engineReady,
       engineError: this.engineError,
-      roster: { me: meId, meName: this.roster.meName || "", updated: this.roster.updated || 0, count: (this.roster.players || []).length },
+      me: { id: meId, name: String(this.data.meName || ""), hasProfile: !!meProfile, updated: Number(meProfile?.stamp) || 0 },
+      roster: { me: meId, meName: this.data.meName || "", updated: Number(this.roster?.updated) || 0, count: players.length },
       counts: {
-        roster: (this.roster.players || []).length,
-        profiles: Object.keys(this.profiles).length,
+        roster: players.length,
+        profiles,
         computed,
         stale: staleCount,
         missing,
