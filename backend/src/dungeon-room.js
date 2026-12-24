@@ -32,6 +32,8 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
   let room,fault,prepared,started=false,submitted=false,complete,reset=false,closed=false;
   let initial,expectedType,denied,starting=false,confirmed=false,roomVersion=0;
   let switching,entering,occupied=false,conflict=false;
+  const settledGames=new Set(),notified=new Set();
+  let gameId,lateNotice=false,checkingSettlement=false;
   let guests=[];
   const all=members=>[...members,...guests];
   const fail=message=>{fault??=Error(message);};
@@ -91,11 +93,29 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
       room=p.room;joined.add(i);
       if(i===0)roomVersion++;
     });
-    on("game_started",()=>{
-      if(!started||denied||switching||complete){
-        conflict=true;
-        return fail("房间开战状态冲突，请核对官网");
+    on("game_started",p=>{
+      const token=p.battleToken??p.gameData?.battleToken;
+      const id=p.gameData?.id??p.gameId;
+      const ref=p.roomId??p.room?.id??p.gameData?.roomId;
+      const matchesRoom=same(ref,room?.id)||(ref==null&&p.gameType==="team_dungeon"&&!!room);
+      const wrongType=p.gameType&&p.gameType!=="team_dungeon";
+      if(!wrongType&&matchesRoom&&(token?settled.has(token):id!=null&&settledGames.has(id)))return;
+      // Team sockets are independent. A member may receive its first start
+      // notification after the leader has received the settlement.
+      if(complete&&!checkingSettlement&&!switching&&!denied&&i!==0&&!notified.has(i)&&
+         matchesRoom&&!wrongType&&!token&&id==null){
+        notified.add(i);
+        lateNotice=true;
+        return;
       }
+      if(wrongType||!started||denied||switching||complete||
+         (id!=null&&gameId!=null&&!same(id,gameId))||(token&&prepared&&token!==prepared.battleToken)){
+        conflict=true;
+        const phase=switching?"切换秘境时":denied?"体力被拒后":complete?"结算后":started?"本轮开战时":"发起开战前";
+        return fail("房间开战状态冲突 · "+phase+"收到 "+m.name+" 的异常开战通知，请核对官网房间和次数");
+      }
+      notified.add(i);
+      gameId??=id;
       confirmed=true;
     });
     if(i!==0)return;
@@ -134,7 +154,10 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
       prepared??=p;
     });
     on("team_dungeon_complete",p=>{
-      if(submitted&&!complete&&(!p.battleToken||p.battleToken===prepared.battleToken))complete=p;
+      if(!submitted||complete||(p.battleToken&&p.battleToken!==prepared.battleToken))return;
+      complete=p;
+      settled.add(prepared.battleToken);
+      if(gameId!=null)settledGames.add(gameId);
     });
   }
   async function open(team,members,recoverEntry){
@@ -189,12 +212,30 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
     await wait(ready,"官网玩家未再次准备，已停止连刷",180000);
     validate(room,team,all(members));
   }
-  async function syncRoom(members){
+  async function syncRoom(members,reason="体力不足后"){
     await delay(1000);
     const version=roomVersion;
     send(0,"game_rejoin_room",{userId:members[0].userId});
-    await wait(()=>roomVersion>version,"体力不足后未收到原房间状态，未重试",8000);
+    await wait(()=>roomVersion>version,reason+"未收到原房间状态，未重试",8000);
     check(room.status==="waiting","原房间未确认等待开战，未重试");
+  }
+  async function checkSettlement(team,members,verifyQuota){
+    checkingSettlement=true;
+    guard();
+    if(!lateNotice)return;
+    // Do not start, refill or leave on an ambiguous broadcast. Read the
+    // original room and verify the exact cost of the one recorded round.
+    await save({stage:"结算后收到队员开战通知，正在复查原房间和全队次数"});
+    await wait(()=>reset,"结算后未确认房间重置，请核对官网",20000);
+    check(room.status==="waiting","结算后房间未处于等待状态，请核对官网");
+    await syncRoom(members,"结算后");
+    validate(room,team,all(members));
+    await verifyQuota();
+    guard();
+    check(room.status==="waiting","复查时房间状态已变化，请核对官网");
+    validate(room,team,all(members));
+    lateNotice=false;
+    await save({roomCheck:"结算后收到延迟开战通知，已确认原房间等待中、全队仅消耗一轮，继续连刷"});
   }
   async function resume(team,members,{refill,recheck,recoverEntry}={}){
     guard();
@@ -284,6 +325,9 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
       await save({creating:true,stage:"原房间重新准备"});
     }
     prepared=complete=denied=undefined;
+    notified.clear();
+    gameId=undefined;
+    checkingSettlement=false;
     started=submitted=reset=confirmed=false;
     starting=true;
     // Give the existing room a chance to receive the inventory update before
@@ -327,8 +371,12 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
     await save({stage:"等待官网结算"});
     submitted=true;
     send(0,"team_dungeon_settle",{battleToken:prepared.battleToken,secure});
-    await wait(()=>complete,"结算超时，请核对官网",45000);
-    settled.add(prepared.battleToken);
+    try{await wait(()=>complete,"结算超时，请核对官网",45000);}
+    catch(e){
+      // Preserve an accepted result before checkSettlement surfaces a
+      // subsequent conflicting start. Other failures still stop immediately.
+      if(!complete||!conflict)throw e;
+    }
     return {roomId:room.id,rewards:drops(complete,members),floors:complete.floorsCleared??null,died:complete.died===true};
   }
   async function close(){
@@ -338,7 +386,7 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
     async function leave(i){
       const s=sockets[i];
       try{
-        if(!room?.id||conflict||(started&&!complete)||(i!==0&&!joined.has(i)))return;
+        if(!room?.id||conflict||lateNotice||(started&&!complete)||(i!==0&&!joined.has(i)))return;
         if(!s.connected){failed.push(initial[i].name);return;}
         // Socket.IO disconnect can discard a queued leave. Wait for the
         // official acknowledgement, including on cancellation or errors.
@@ -379,5 +427,5 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
     validate(room,{...team,type:expectedType},all(members));
     check(guests.every(m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady)),"官网玩家准备状态已变化");
   }
-  return {resume,play,close,guard,gather,verifyParty,get occupied(){return occupied;},get conflict(){return conflict;}};
+  return {resume,play,close,guard,gather,verifyParty,checkSettlement,get occupied(){return occupied;},get conflict(){return conflict||lateNotice;}};
 }

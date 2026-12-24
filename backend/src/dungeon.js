@@ -294,7 +294,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           validate();
           verifyRefills(members);
           check(m.stamina>=m.cost,m.name+" 入房体力仍不足，未重试");
-          await save({players:players(),roomCheck:refusal.phase+" · "+refusal.message+" · "+m.name+" 复查体力 "+m.stamina+"，重试一次"});
+          await save({players:players(),roomCheck:"第 "+(rounds+1)+" 轮 · "+refusal.phase+" · "+refusal.message+" · "+m.name+" 复查体力 "+m.stamina+"，重试一次"});
         };
         if(session)await session.resume(roundTeam,members,{refill,recheck,recoverEntry});
         else await refill();
@@ -319,6 +319,15 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
         await save({results,rounds,creating:false,stage:"本轮已结算，重新查询次数"});
         if(signal.aborted)throw Error("已停止");
         await delay(3000,undefined,{signal});
+        await session?.checkSettlement(roundTeam,members,async()=>{
+          for(const m of members){
+            guard();
+            const after=quota(await m.api.get("/qpet/dungeon/status"),type);
+            check(after.cost===m.cost&&after.ticketCost===m.ticketCost&&after.remaining===m.remaining-1&&
+              after.daily===(m.daily==null?null:m.daily-1)&&after.tickets===(m.tickets==null?null:m.tickets-m.ticketCost),
+              m.name+" 结算后次数或门票与一轮消耗不符，已暂停，请核对官网");
+          }
+        });
       }
     }catch(e){
       const {creating,pendingPotion}=get(id).history[0];

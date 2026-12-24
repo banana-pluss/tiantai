@@ -567,6 +567,7 @@ test("entry rejects changed quota, wrong player, depleted ally, duplicate denial
 });
 
 async function goldRun(mode){
+  const trio=mode==="lateMaster";
   const exits=[],changes=[],starts=[],closed=[],connections=[];
   let host,lobby,creates=0,syncs=0;
   const f=await campaign({room:undefined,apiBase:"https://fixture.invalid",prepare:async()=>async()=>"ok",
@@ -600,11 +601,15 @@ async function goldRun(mode){
       });
       s.on("game_rejoin_room",()=>{
         syncs++;
+        if(trio)assert.deepEqual(f.actors.map(a=>a.left[5]),[1,1,1]);
+        if(mode==="latePlaying")lobby.status="playing";
         if(mode==="spent")f.actors[0].left[3]=0;
         s.emit("game_room_updated",{room:lobby});
       });
       s.on("game_start",()=>{
         starts.push(lobby.dungeonType);
+        if(mode.startsWith("late")||mode==="replay")
+          s.emit("game_started",{roomId:lobby.id,gameType:"team_dungeon",gameData:{id:"g"+starts.length}});
         s.emit("team_dungeon_prepare",{battleToken:"t"+starts.length,roomId:lobby.id,
           teamFighters:lobby.players.map(p=>({userId:p.id})),difficulty:lobby.difficulty,dungeonType:lobby.dungeonType});
       });
@@ -615,6 +620,19 @@ async function goldRun(mode){
         }
         s.emit("team_dungeon_complete",{roomId:lobby.id});
         s.emit("game_room_reset",{roomId:lobby.id});
+        if(starts.length===(trio?7:3)&&mode.startsWith("late")){
+          if(mode==="lateSpent")f.actors[1].left[2]--;
+          const packet={roomId:lobby.id,gameType:"team_dungeon"};
+          if(mode==="lateUnknown")packet.gameData={id:"different"};
+          if(mode==="lateUntypedRoom")delete packet.roomId;
+          if(mode==="lateRoster")lobby.players[1].id=99;
+          connections[1].emit("game_started",packet);
+          if(trio)connections[2].emit("game_started",packet);
+        }
+        if(starts.length===4&&mode==="replay"){
+          connections[1].emit("game_started",{roomId:lobby.id,gameData:{id:"g3"}});
+          connections[1].emit("game_started",{roomId:lobby.id,battleToken:"t4"});
+        }
       });
       s.on("game_leave_room",p=>{
         exits.push(id);
@@ -624,13 +642,16 @@ async function goldRun(mode){
       });
       s.on("game_leave_all_rooms",()=>assert.fail("must not leave unrelated rooms"));
       return s;
-    }});
+    }},trio?3:2);
   for(const a of f.actors){
     a.left=[0,0,4,1,0,0,0];a.costs[2]=25;a.costs[3]=30;
     a.stamina=mode.startsWith("busy")?1:126;
+    if(trio){
+      a.left=[0,0,6,0,0,2,0];a.costs[5]=50;a.stamina=200;
+    }
   }
-  const log=await f.run();
-  assert.equal(creates,1);assert.equal(closed.length,2);
+  const log=await f.run(trio?{...ordinary,members:["game:a","game:b","game:c"]}:ordinary);
+  assert.equal(creates,1);assert.equal(closed.length,f.actors.length);
   assert.equal(log.leaveWarning,undefined);
   return {log,changes,starts,exits,uses:f.uses,syncs};
 }
@@ -667,6 +688,36 @@ test("unexpected start during a tier switch blocks automatic retry and leave",as
   const {log,starts,syncs,exits}=await goldRun("unexpected");
   assert.equal(log.state,"review");assert.equal(starts.length,4);
   assert.equal(syncs,0);assert.deepEqual(exits,[]);
+});
+test("settled start echoes do not duplicate a round, dose or settlement",async()=>{
+  for(const mode of ["replay","late","lateUntypedRoom"]){
+    const {log,starts,uses,syncs,exits}=await goldRun(mode);
+    assert.equal(log.state,"done",log.stage);
+    assert.equal(syncs,mode==="replay"?0:1);
+    assert.deepEqual(starts,["gold","gold","gold","gold","platinum"]);
+    assert.equal(log.results.length,5);
+    assert.deepEqual(uses,["stamina_small","stamina_small"]);
+    assert.deepEqual(exits,[2,1]);
+  }
+});
+test("three players, round seven settled: verify one master entry each before refilling and playing round eight",async()=>{
+  const {log,starts,uses,syncs,exits}=await goldRun("lateMaster");
+  assert.equal(log.state,"done",log.stage);
+  assert.equal(syncs,1);
+  assert.deepEqual(starts,[...Array(6).fill("gold"),"master","master"]);
+  assert.deepEqual(log.results.map(r=>r.round),[8,7,6,5,4,3,2,1]);
+  assert.deepEqual(uses,Array(3).fill("stamina_medium"));
+  assert.deepEqual(exits,[2,3,1]);
+});
+test("unrecognized start, active room or extra quota spend prevents retry and leave",async()=>{
+  for(const mode of ["lateUnknown","latePlaying","lateSpent","lateRoster"]){
+    const {log,starts,uses,syncs,exits}=await goldRun(mode);
+    assert.equal(log.state,"review",log.stage);
+    assert.equal(starts.length,3);
+    assert.equal(log.rounds,3);
+    assert.equal(syncs,mode==="lateUnknown"?0:1);
+    assert.deepEqual(uses,[]);assert.deepEqual(exits,[]);
+  }
 });
 
 // On round six the character reports 24 after one small bottle, while the
