@@ -7,7 +7,7 @@ import { errorMessage, readJson, writeJsonAtomic } from "./utils.js";
 import { raidSession } from "./luke-session.js";
 
 import { readEntry, parseEntry } from "./luke-entry.js";
-import { changeTeam, roster, validateTeam } from "./luke-roster.js";
+import { changeTeam, lukeDifficulty, roster, validateTeam } from "./luke-roster.js";
 
 const MAX_MEMBERS = 12;
 const VALID_TEAMS = new Set(["light", "dark"]);
@@ -104,6 +104,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
         ...publicMember(m), linked:!!m.accountId, quota:quota(m), entry:entries.get(m.id) || null
       })),
       refreshing:querying.has(user.id),
+      difficulty:state.difficulty ?? "hard",
       presets:state.presets || [],
       results:state.results || [],
       teamSizes: { light: Number(state.teamSizes?.light) || 0, dark: Number(state.teamSizes?.dark) || 0 },
@@ -112,7 +113,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
       canRelease: run?.startSent === false,
       run: run ? {
         id: run.id, phase: run.phase, message: run.message || "", roomId: run.roomId || "",
-        roomName: run.roomName || "", startedAt: run.startedAt || 0, updatedAt: run.updatedAt || 0,
+        difficulty:run.difficulty ?? "hard", roomName: run.roomName || "", startedAt: run.startedAt || 0, updatedAt: run.updatedAt || 0,
         error: run.error || null, members: run.members || [], nodes: run.nodes || [],
       } : null,
       history: (state.history || []).slice(0, 20),
@@ -318,6 +319,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
   async function start(user,input) {
     await ensureIdle(user.id);
     if (stopped) throw Error("攻坚服务正在关闭");
+    const difficulty = lukeDifficulty(input.difficulty === undefined ? ownState(root,user.id).difficulty : input.difficulty);
     const selected = ownState(root,user.id).members.filter(m => VALID_TEAMS.has(m.team));
     validateTeam(selected);
     if (input.roster && JSON.stringify(roster(selected)) !== JSON.stringify(input.roster))
@@ -329,7 +331,8 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     const state = ownState(root,user.id);
     const members = state.members.filter(m => VALID_TEAMS.has(m.team)).map(m=>({...m}));
     validateTeam(members);
-    const preset = state.presets?.find(p => JSON.stringify(p.rows) === JSON.stringify(roster(members)));
+    const rows = JSON.stringify(roster(members));
+    const preset = state.presets?.find(p => (p.difficulty ?? "hard") === difficulty && JSON.stringify(p.rows) === rows);
     const today = dateParts(now()).date;
     const ids = members.map(m => String(m.userId));
     if (new Set(ids).size !== members.length) throw Error("两队中有重复的游戏角色");
@@ -345,7 +348,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     if (!roomName) throw Error("请填写房间名称");
     const runId = id();
     const run = {
-      id:runId, teamName:preset?.name || "临时分队", phase:"connecting", message:"正在连接攻坚账号", roomId:"", roomName,
+      id:runId, difficulty, teamName:preset?.name || "临时分队", phase:"connecting", message:"正在连接攻坚账号", roomId:"", roomName,
       startedAt:now(), updatedAt:now(), pendingActions:{}, nodes:[], startSent:false,
       members:members.map(m => ({id:m.id,name:m.displayName,team:m.team,captain:m.captain}))
     };
@@ -356,7 +359,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
       if (patch.phase === "paused" && !("error" in patch)) current.run.error = null;
       if (record) current.history = [{at:now(),message,level:"info"},...(current.history || [])].slice(0,80);
       if (patch.rewards) {
-        const result = {id:runId,roomName,teamName:run.teamName,at:now(),phase:patch.phase,rows:patch.rewards};
+        const result = {id:runId,roomName,difficulty,teamName:run.teamName,at:now(),phase:patch.phase,rows:patch.rewards};
         current.results = [result,...(current.results || []).filter(r => r.id !== runId)].slice(0,10);
         delete current.run.rewards;
       }
@@ -382,6 +385,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
       await updateUser(user.id,current => {
         current.attempts = (current.attempts || []).filter(a => a.week === weekKey(now()));
         current.attempts.push({date:today, week:weekKey(now()), at:now(), ids, runId});
+        current.difficulty = difficulty;
         current.run = run;
       });
       await session.start();

@@ -377,6 +377,16 @@ ApiClient.prototype.request=async function(method,path,o){
       pg.get_by_text('天台账号',exact=False).first.wait_for()
       assert get('/api/'+endpoint,A)['members']==[]
      print('PASS logged-in multi-select in furnace and light/dark, isolated roster',flush=True)
+     modes=pg.locator('.lr-difficulty')
+     pg.get_by_role('button',name='创建困难房间并攻坚').wait_for()
+     modes.get_by_text('简单',exact=True).click()
+     pg.get_by_role('button',name='创建简单房间并攻坚').wait_for()
+     with pg.expect_response(lambda r:'/api/luke-raid' in r.url and r.request.method=='POST'):
+      pg.locator('.lr-head button').first.click()
+     assert modes.locator('input[value=easy]').is_checked()
+     modes.get_by_text('困难',exact=True).click()
+     pg.get_by_role('button',name='创建困难房间并攻坚').wait_for()
+     print('PASS Luke hard default, easy selection, refresh and switching back',flush=True)
      pg.click('[data-tab=overview]')
      pg.wait_for_selector('[data-manage=acc3]')
      pg.set_viewport_size({'width':390,'height':844})

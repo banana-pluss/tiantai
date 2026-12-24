@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { rewardTracker } from "./luke-rewards.js";
+import { lukeDifficulty } from "./luke-roster.js";
 import { errorMessage } from "./utils.js";
 import { teams, teamName, sameId, rosterMatches, raidSnapshot, completion, routePlan } from "./luke-route.js";
 
@@ -8,6 +9,8 @@ const check = (ok, message) => { if (!ok) throw Error(message); };
 // One controller per room. Only the host stream drives routes, avoiding out-of-order
 // snapshots from other players. Each participant owns their own replay acknowledgement.
 export function raidSession({ members, run, connect, update, finish, now }) {
+  const difficulty = lukeDifficulty(run.difficulty);
+  const mode = difficulty === "easy" ? "简单" : "困难";
   const host = members.find(m => m.team === "light" && m.captain);
   const rewards = rewardTracker(members);
   let resultTimer, finalMap, ending = false;
@@ -296,10 +299,15 @@ export function raidSession({ members, run, connect, update, finish, now }) {
       if (active()) { watch(); schedule(); }
     }
   }
+  function checkDifficulty() {
+    const reported = [room.lukeDifficulty,room.raidDifficulty].filter(v => v != null);
+    check(reported.length && reported.every(v => v === difficulty),
+      "官网未确认所选的"+mode+"难度，未启动");
+  }
   function checkLobby() {
-    check(room?.gameType === "raid" && room.raidVersion === "luke" &&
-      (room.lukeDifficulty ?? room.raidDifficulty) === "hard" && room.lukeAntuenBonusEnabled,
-      "官网未确认困难光暗核心和安图恩奖励，未启动");
+    checkDifficulty();
+    check(room.gameType === "raid" && room.raidVersion === "luke" && room.lukeAntuenBonusEnabled,
+      "官网未确认光暗核心和安图恩奖励，未启动");
     check(room.players?.length === members.length && members.every(m =>
       room.players.some(p => sameId(p.id,m.userId))), "房间成员与选定名单不符");
   }
@@ -341,7 +349,7 @@ export function raidSession({ members, run, connect, update, finish, now }) {
       p => matches(p) && (!p.gameType || p.gameType === "raid"));
     if (!latest) onState(event.gameData);
     guard();
-    await update({phase:"running",message:"困难攻坚已启动，正在同步地图",confirmedStart:true},true);
+    await update({phase:"running",message:mode+"攻坚已启动，正在同步地图",confirmedStart:true},true);
     guard();
     started = true;
     watch();
@@ -358,18 +366,19 @@ export function raidSession({ members, run, connect, update, finish, now }) {
       sockets.set(member.id,socket);
       attach(member,socket);
     }
-    await update({phase:"creating",message:"正在创建困难房间"});
+    await update({phase:"creating",message:"正在创建"+mode+"房间"});
     guard();
     check(connected(), "队员连接已断开");
     const password = crypto.randomBytes(9).toString("base64url");
     createSent = true;
     const created = await command(owner(),"game_create_room","game_room_created",{
       userId:host.userId, username:host.username, roomName:run.roomName, gameType:"raid", betAmount:0,
-      maxPlayers:members.length, raidVersion:"luke", raidDifficulty:"hard", lukeAntuenBonusEnabled:true,
+      maxPlayers:members.length, raidVersion:"luke", raidDifficulty:difficulty, lukeAntuenBonusEnabled:true,
       roomPassword:password
     },p => !!p?.room?.id);
     room = created.room;
-    await update({roomId:room.id,phase:"joining",message:"正在加入困难房间"});
+    await update({roomId:room.id,phase:"joining",message:"正在加入"+mode+"房间"});
+    if (room.lukeDifficulty != null || room.raidDifficulty != null) checkDifficulty();
     for (const m of members) {
       if (m.id === host.id) continue;
       const joined = await command(sockets.get(m.id),"game_join_room","game_room_joined",{

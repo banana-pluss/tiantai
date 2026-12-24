@@ -1,5 +1,10 @@
 const teams = ["light","dark"];
 
+export function lukeDifficulty(value="hard") {
+  if (value !== "easy" && value !== "hard") throw Error("光暗核心难度只能选择简单或困难");
+  return value;
+}
+
 export function roster(members) {
   return members.filter(m => teams.includes(m.team))
     .map(m => ({id:m.id,team:m.team,captain:m.captain === true}));
@@ -30,6 +35,7 @@ export function changeTeam(state,action,input,newId) {
   if (action === "load-team") {
     validateTeam(preset.rows);
     if (preset.rows.some(row => !state.members.some(m => m.id === row.id))) throw Error("该队伍有账号已移除");
+    state.difficulty = lukeDifficulty(preset.difficulty);
     for (const m of state.members) {
       const row = preset.rows.find(r => r.id === m.id);
       m.team = row?.team || "";
@@ -45,7 +51,9 @@ export function changeTeam(state,action,input,newId) {
   validateTeam(rows);
   if (input.roster && JSON.stringify(rows) !== JSON.stringify(input.roster))
     throw Error("当前分队已变化，请刷新后重新保存");
+  const difficulty = lukeDifficulty(input.difficulty === undefined ? preset?.difficulty : input.difficulty);
   const revision = newId();
-  if (preset) Object.assign(preset,{name,rows,revision});
-  else saved.push({id:newId(),name,rows,revision});
+  state.difficulty = difficulty;
+  if (preset) Object.assign(preset,{name,rows,revision,difficulty});
+  else saved.push({id:newId(),name,rows,revision,difficulty});
 }
