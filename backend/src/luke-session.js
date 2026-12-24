@@ -8,11 +8,11 @@ const check = (ok, message) => { if (!ok) throw Error(message); };
 
 // One controller per room. Only the host stream drives routes, avoiding out-of-order
 // snapshots from other players. Each participant owns their own replay acknowledgement.
-export function raidSession({ members, run, connect, update, finish, now }) {
+export function raidSession({ members, run, connect, update, finish, now, party, recheck }) {
   const difficulty = lukeDifficulty(run.difficulty);
   const mode = difficulty === "easy" ? "简单" : "困难";
   const host = members.find(m => m.team === "light" && m.captain);
-  const rewards = rewardTracker(members);
+  let rewards = rewardTracker(members);
   let resultTimer, finalMap, ending = false;
   const sockets = new Map();
   const timers = new Set();
@@ -25,10 +25,11 @@ export function raidSession({ members, run, connect, update, finish, now }) {
   let lastProgress = "", progressAt = now(), sharedWait = null;
   const captainSocket = team => sockets.get(members.find(m => m.team === team && m.captain).id);
   const owner = () => sockets.get(host.id);
-  const connected = () => !closed && sockets.size === members.length && [...sockets.values()].every(s => s.connected);
+  const connected = () => !closed && sockets.size === members.filter(m=>!m.guest).length && [...sockets.values()].every(s => s.connected);
   const active = () => started && !ending && connected() && !paused && !failure;
   const matches = p => !p?.roomId || sameId(p.roomId,room?.id);
   function guard() {
+    party?.guard();
     if (failure) throw failure;
     check(!closed && !paused, "攻坚流程已中止");
   }
@@ -39,6 +40,10 @@ export function raidSession({ members, run, connect, update, finish, now }) {
     clearInterval(poll);
     clearTimeout(scheduled);
     for (const timer of timers) clearTimeout(timer);
+    if(party&&room&&!startSent)for(const m of [...members].reverse()){
+      const socket=sockets.get(m.id);
+      if(socket?.connected)socket.emit("game_leave_room",{...roomId(),userId:m.userId});
+    }
     for (const socket of sockets.values()) socket.disconnect();
     sockets.clear();
   }
@@ -68,7 +73,7 @@ export function raidSession({ members, run, connect, update, finish, now }) {
   function signal() {
     if (waiting?.ready()) waiting.resolve();
   }
-  function until(ready, message, send) {
+  function until(ready, message, send, timeout=12000) {
     check(!closed && !waiting, "房间正在处理上一条指令");
     return new Promise((resolve, reject) => {
       const done = (fn, arg) => {
@@ -76,7 +81,7 @@ export function raidSession({ members, run, connect, update, finish, now }) {
         waiting = null;
         fn(arg);
       };
-      const timer = setTimeout(() => done(reject, Error(message)), 12000);
+      const timer = setTimeout(() => done(reject, Error(message)), timeout);
       waiting = { ready, resolve: () => done(resolve), reject: err => done(reject, err) };
       try { send(); signal(); } catch (e) { if (waiting) done(reject,e); }
     });
@@ -188,6 +193,9 @@ export function raidSession({ members, run, connect, update, finish, now }) {
       }
     });
     if (!isHost) return;
+    party?.observe(socket,()=>room);
+    if(party)for(const event of ["game_host_changed","game_room_disbanded","game_you_were_kicked"])
+      socket.on(event,p=>{if(room&&matches(p)&&!startSent)fault("房间关闭或房主发生变化，请核对官网");});
     socket.on("game_room_updated", p => {
       if (!sameId(p?.room?.id,room?.id) || closed) return;
       room = { ...room, ...p.room };
@@ -336,14 +344,15 @@ export function raidSession({ members, run, connect, update, finish, now }) {
     guard();
     const ready = m => m.id === host.id || room.players.some(p => sameId(p.id,m.userId) && p.isReady);
     await until(() => members.every(ready), "官网未确认全员准备", () => {
-      for (const m of members) if (!ready(m)) sockets.get(m.id).emit("game_player_ready",
+      for (const m of members) if (!m.guest && !ready(m)) sockets.get(m.id).emit("game_player_ready",
         { ...roomId(), userId:m.userId, isReady:true });
-    });
+    },party?120000:12000);
     guard();
     await update({phase:"starting",message:"全员就绪，正在启动攻坚",startSent:true});
     guard();
     checkLobby();
     check(configured() && members.every(ready) && connected(), "分队或准备状态已变化，未启动");
+    party?.running();
     startSent = true;
     const event = await command(socket,"game_start","game_started",{ ...roomId(),userId:host.userId },
       p => matches(p) && (!p.gameType || p.gameType === "raid"));
@@ -369,11 +378,11 @@ export function raidSession({ members, run, connect, update, finish, now }) {
     await update({phase:"creating",message:"正在创建"+mode+"房间"});
     guard();
     check(connected(), "队员连接已断开");
-    const password = crypto.randomBytes(9).toString("base64url");
+    const password = party?.password ?? crypto.randomBytes(9).toString("base64url");
     createSent = true;
     const created = await command(owner(),"game_create_room","game_room_created",{
       userId:host.userId, username:host.username, roomName:run.roomName, gameType:"raid", betAmount:0,
-      maxPlayers:members.length, raidVersion:"luke", raidDifficulty:difficulty, lukeAntuenBonusEnabled:true,
+      maxPlayers:party?.capacity??members.length, raidVersion:"luke", raidDifficulty:difficulty, lukeAntuenBonusEnabled:true,
       roomPassword:password
     },p => !!p?.room?.id);
     room = created.room;
@@ -386,10 +395,18 @@ export function raidSession({ members, run, connect, update, finish, now }) {
       },p => sameId(p?.room?.id,room.id));
       room = { ...room,...joined.room };
     }
+    if(party){
+      await update({phase:"waiting",message:"等待官网玩家加入，确认分队后手动开始"});
+      members.push(...await party.hold(members,guard));
+      await recheck();
+      guard();
+      rewards=rewardTracker(members);
+      await update({members:members.map(m=>({id:m.id,name:m.displayName,team:m.team,captain:m.captain}))});
+    }
     await prepare();
   }
   return {
-    start, sync, pause, close,
+    start, sync, pause, close, party,
     get canSync() { return started && !ending && connected(); },
     get created() { return createSent; },
     get startSent() { return startSent; },

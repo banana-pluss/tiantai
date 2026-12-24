@@ -1,3 +1,4 @@
+import {freeRoom,controlRoom} from "./free-room.js";
 import {randomUUID as uuid} from "node:crypto";
 import {setTimeout as sleep} from "node:timers/promises";
 import {chinaDateKey,errorMessage,readJson,writeJsonAtomic} from "./utils.js";
@@ -123,7 +124,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
       const cached=snapshots.get(user.id)?.get(m.id);
       return {...m,status:m.ready&&cached?.username===m.username?cached?.status:undefined};
     });
-    return {members,types,difficulties,normal:Object.keys(normal),refreshing:refreshing.has(user.id),
+    return {party:job?.party?.view(),members,types,difficulties,normal:Object.keys(normal),refreshing:refreshing.has(user.id),
       revision:s.revision,teams:s.teams.map(({identities,...team})=>({...team,defaultRoom:defaultRoomName(team.id)})),history:s.history,
       active:!!job,jobId:job?.id,review:s.history[0]?.state==="review"};
   }
@@ -198,7 +199,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
       s.history.unshift(row);s.history.length=Math.min(30,s.history.length);
     });
     let held=[],previous=null,rounds=0;
-    const session=room?null:dungeonSession({save,signal,engine:prepare,
+    const session=room?null:dungeonSession({save,signal,party:job.party,engine:prepare,
       connect:m=>connectLobby(apiBase,m,m.network,socketFactory,true)});
     const doses=new Map();
     function guard(){
@@ -245,7 +246,11 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           return;
         }
         const roundTeam={...team,type};
-        const validate=()=>{guard();session?.guard();for(const m of members)m.valid?.();};
+        const validate=()=>{guard();session?.verifyParty(roundTeam,members);for(const m of members)m.valid?.();};
+        if(job.party?.isWaiting()){
+          await session.gather(roundTeam,members);
+          continue; // Refresh the managed roster, stamina and tickets after the human wait.
+        }
         await session?.resume(roundTeam,members);
         const quotaKey=m=>[m.remaining,m.daily,m.tickets,m.ticketCost,m.cost].join("/");
         const baseline=members.map(quotaKey);
@@ -306,11 +311,11 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
         "任务已停止"+(pendingPotion?"，请核对 "+pendingPotion:""):errorMessage(e).slice(0,160)});
     }finally{held.forEach(x=>locks.delete(x));session?.close();}
   }
-  function launch(user,team,scheduled){
+  function launch(user,team,scheduled,party){
     const id=user.id;
     check(!team.members.some(k=>reservations.has(k)),"队员正在其他组队任务中");
     team.members.forEach(k=>reservations.add(k));
-    const job={id:uuid(),controller:new AbortController()};
+    const job={id:uuid(),party,controller:new AbortController()};
     active.set(id,job);
     job.done=execute(user,team,job,scheduled).catch(e=>logger?.warn("dungeon",errorMessage(e))).finally(()=>{
       active.delete(id);team.members.forEach(k=>reservations.delete(k));
@@ -322,6 +327,10 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
     check(!stopping&&users.findById(id)?.enabled,"用户不可用");
     if(action==="refresh"){
       refreshRoster(user);
+      return view(user);
+    }
+    if(action==="begin-room"||action==="cancel-room"){
+      controlRoom(active.get(id)?.party,action,input);
       return view(user);
     }
     if(action==="stop"){
@@ -341,7 +350,15 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
       check(last?.state!=="review"&&last?.state!=="running","请先核对上一场秘境");
       check(input.revision===s.revision,"配置已变化，请刷新");
       const edit=fn=>update(id,d=>{fn(d);d.revision=uuid();});
-      if(action==="add"){
+      if(action==="open-room"){
+        const party=freeRoom(input,"dungeon"),pool=roster(user);
+        check(party.ids.every(k=>pool.some(m=>m.id===k&&m.ready)),"托管账号未登录或不可用");
+        check(Object.hasOwn(types,input.type)&&Object.hasOwn(difficulties,input.difficulty)&&
+          (!input.type.endsWith("_dungeon")||input.difficulty==="abyss"),"请选择秘境和难度");
+        launch(user,{id:uuid(),name:"自由组队",roomName:party.name,type:input.type,difficulty:input.difficulty,
+          members:party.ids,autoPotion:input.autoPotion===true,
+          identities:Object.fromEntries(party.ids.map(k=>[k,pool.find(m=>m.id===k).username]))},false,party);
+      }else if(action==="add"){
         const username=String(input.username||"").trim(),password=String(input.password||"");
         check(username&&password&&username.length<=80&&password.length<=256,"请输入账号和密码");
         check(!roster(user).some(m=>m.username?.toLowerCase()===username.toLowerCase()),"账号已在名单中");

@@ -5,6 +5,7 @@ import { setImmediate as tick } from 'node:timers/promises';
 import { furnaceService, qualification } from '../src/furnace.js';
 import { checkRoom, runFurnace } from '../src/furnace-room.js';
 import { auctionBook } from '../src/furnace-auction.js';
+import { freeRoom } from '../src/free-room.js';
 
 const members = [1,2,3].map(userId => ({id:'a'+userId,userId,name:'n'+userId,username:'u'+userId}));
 const valid = {id:'lobby',gameType:'lost_furnace',hasPassword:true,furnaceDifficulty:'hard',
@@ -48,7 +49,9 @@ test('durable once per lot, never chase, ignore late snapshots',async()=>{
   assert.equal(bids.length,2);
 });
 
-test('password lobby, one team, three fights and bidder-only auction',async()=>{
+for(const size of [3,2,1])test('password lobby, three fights and auction with '+size+' managed players',async t=>{
+  const owned=members.slice(0,size);
+  const party=size===3?undefined:freeRoom({ids:owned.map(m=>m.id),roomName:'周四',password:'thursday',bid:true},'furnace');
   const room={...valid,players:[],furnaceTeams:{red:[]}};
   const sockets=[],route=[],bids=[],saved={};
   const positions={},followState={},doorStatus={};
@@ -68,7 +71,7 @@ test('password lobby, one team, three fights and bidder-only auction',async()=>{
       assert.ok(password);
       assert.equal(p.furnaceMode,'challenge');
       assert.equal(p.difficulty,'hard');
-      room.players.push({id:m.userId});
+      room.players.push({id:m.userId,isHost:true});
       s.emit('game_room_created',{room:structuredClone(room)});
     });
     s.on('game_join_room',p=>{
@@ -85,6 +88,8 @@ test('password lobby, one team, three fights and bidder-only auction',async()=>{
     s.on('game_start',()=>{
       for(const x of members)positions[x.userId]={x:0,y:10,roomId:'R0'};
       host.emit('furnace_prepare',{mode:'challenge',mapInstance:{rooms},teams:room.furnaceTeams,playerPositions:positions});
+      for(const other of members.slice(size))followState[other.userId]=true;
+      host.emit('furnace_follow_state',{followState});
     });
     s.on('furnace_toggle_follow',()=>{
       followState[m.userId]=true;
@@ -103,7 +108,11 @@ test('password lobby, one team, three fights and bidder-only auction',async()=>{
       if(key==='R8')host.emit('furnace_complete',{mode:'challenge',auctionActive:true,
         rewards:[{userId:2,items:[{itemName:'ticket',quantity:150}]}]});
     });
-    s.on('furnace_auction_sync',()=>s.emit('furnace_auction_started',snapshot('a')));
+    s.on('furnace_auction_sync',()=>{
+      s.emit('furnace_auction_started',snapshot('a'));
+      if(size===1)queueMicrotask(()=>s.emit('furnace_auction_finished',{closedLots:[
+        {lot:lot('a'),settlement:{sold:true,winnerId:2,amount:1}}]}));
+    });
     s.on('furnace_auction_bid',p=>{
       bids.push([m.userId,p.amount]);
       queueMicrotask(()=>s.emit('furnace_auction_finished',{closedLots:[
@@ -111,11 +120,22 @@ test('password lobby, one team, three fights and bidder-only auction',async()=>{
     });
     return s;
   }
-  await runFurnace({members,connect,save:async p=>Object.assign(saved,p),
+  const task=runFurnace({members:owned,connect,party,recheck:async()=>assert.equal(owned.length,size),save:async p=>Object.assign(saved,p),
     signal:new AbortController().signal,now:()=>clock,delay:async ms=>{clock+=ms;await tick();}});
+  if(party){
+    await t.waitFor(()=>assert.equal(party.view().phase,'waiting'));
+    assert.equal(password,'thursday');
+    assert.equal(route.length,0);
+    for(const m of members.slice(size))sockets[0].emit('game_player_joined',{
+      roomId:room.id,player:{id:m.userId,username:m.username,isReady:true}});
+    const p=party.view();
+    party.control('begin-room',{partyId:p.id,rosterVersion:p.revision,confirm:true});
+  }
+  await task;
+  assert.equal(sockets.length,size);
   assert.deepEqual(route,['R1','R6','R8']);
-  assert.deepEqual(bids,[[2,1]]);
-  assert.ok(saved.lots[0].won);
+  assert.deepEqual(bids,size===1?[]:[[2,1]]);
+  assert.equal(saved.lots[0].won,size>1);
   assert.equal(saved.rewards[1].items[0].count,150);
   assert.ok(sockets.every(s=>!s.connected));
   assert.ok(!JSON.stringify(saved).includes(password));

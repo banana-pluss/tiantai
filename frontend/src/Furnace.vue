@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FreeRoom,{type Party} from './FreeRoom.vue'
 import RaidAccounts from './RaidAccounts.vue'
 import {computed,onBeforeUnmount,onMounted,ref} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
@@ -10,7 +11,7 @@ type Team={name:string;members:string[]}
 type Item={name:string;count:number|null}
 type Lot={lotId:string;item:string;quantity:number|null;at:number;bidder:string;requestedAt?:number;reserved?:boolean;winner?:string;price?:number;won?:boolean;status:string;dividends?:{name:string;amount:number}[]}
 type Run={ids?:string[];id:string;roomId?:string;at:number;team:string;names:string[];stage:string;state:string;lots:Lot[];rewards:{name:string;confirmed:boolean;rewarded?:boolean;items:Item[];medals:Item[]}[]}
-type View={choices?:{id:string;name:string;username:string}[];members:Member[];captain:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean}
+type View={party?:Party;choices?:{id:string;name:string;username:string}[];members:Member[];captain:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean}
 const data=ref<View>({members:[],teams:[],captain:'',revision:'',active:false,review:false,history:[],refreshing:false,mysql:false})
 const tabs=['账号管理','队伍管理','自动攻坚','竞拍记录','收益统计']
 const tab=ref(0),busy=ref(false),err=ref(''),dialog=ref(false)
@@ -103,9 +104,10 @@ function start(index?:number){
 <template>
 <section class="panel furnace">
  <header>
-  <div><h2><Flame/>失落熔炉</h2><p>困难挑战 · 三人红队 · 随机密码房 · {{data.mysql?'MySQL':'本地文件'}}</p></div>
+  <div><h2><Flame/>失落熔炉</h2><p>困难挑战 · 三人红队 · 密码房 · {{data.mysql?'MySQL':'本地文件'}}</p></div>
   <el-button :disabled="locked" :loading="data.refreshing" @click="call('refresh')"><RefreshCw/>刷新次数</el-button>
  </header>
+ <FreeRoom kind="furnace" :party="data.party" :members="data.members" :disabled="locked||dirty" :busy="busy" :apply="call"/>
  <div class="metrics">
   <div><small>可挑战 / 已录入</small><strong>{{eligible}} / {{data.members.length}}</strong></div>
   <div><small>固定队长</small><strong>{{name(data.captain)}}</strong></div>
@@ -115,8 +117,8 @@ function start(index?:number){
  <el-alert v-if="err" type="error" :title="err" :closable="false"/>
  <div v-if="data.active||data.review" class="live">
   <div><b>{{latest?.team}} · {{latest?.stage||'准备中'}}</b><p>房间 {{latest?.roomId||'待确认'}} · {{latest?.lots.length||0}} 件拍品</p></div>
-  <el-button v-if="data.active" type="danger" :disabled="busy||preview" @click="confirm('stop','停止整个队列并断开连接，已提交的出价仍然有效。',{jobId:data.jobId})">停止并核对</el-button>
-  <el-button v-else :disabled="busy||preview" @click="confirm('review','请确认官网原房间已结束并核对出价。仅归档此记录，不重开房或重新出价。',{runId:latest?.id})">已核对，归档</el-button>
+  <el-button v-if="data.active&&data.party?.phase!=='waiting'" type="danger" :disabled="busy||preview" @click="confirm('stop','停止整个队列并断开连接，已提交的出价仍然有效。',{jobId:data.jobId})">停止并核对</el-button>
+  <el-button v-else-if="data.review" :disabled="busy||preview" @click="confirm('review','请确认官网原房间已结束并核对出价。仅归档此记录，不重开房或重新出价。',{runId:latest?.id})">已核对，归档</el-button>
  </div>
  <nav><button v-for="(title,i) in tabs" :key="title" :class="{chosen:tab===i}" @click="tab=i">{{title}}</button></nav>
  <div v-if="tab===0" class="stack">

@@ -27,15 +27,18 @@ export function defaultRoomName(id){
 }
 
 // One connection set per task, with a separate battle token for each round.
-export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,delay=sleep,now=Date.now}) {
+export function dungeonSession({connect,save,signal,party,engine=prepareDungeonEngine,delay=sleep,now=Date.now}) {
   const sockets=[],joined=new Set(),settled=new Set();
   let room,fault,prepared,started=false,submitted=false,complete,reset=false,closed=false;
   let initial,expectedType,denied,starting=false,confirmed=false,roomVersion=0;
+  let guests=[];
+  const all=members=>[...members,...guests];
   const fail=message=>{fault??=Error(message);};
   function guard() {
     check(!closed,"房间已关闭");
     if(signal.aborted)throw Error("任务已停止");
     if(fault)throw fault;
+    party?.guard();
     check(sockets.every(s=>s.connected),"队员连接已断开");
   }
   function send(i,event,data) {
@@ -81,6 +84,7 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
       confirmed=true;
     });
     if(i!==0)return;
+    party?.observe(s,()=>room);
     on("game_room_created",p=>{if(!room)room=p.room;});
     on("game_room_updated",p=>{
       if(!same(room?.id,p.room?.id))return;
@@ -103,7 +107,7 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
       if(same(room?.id,p.roomId)&&!room.players.some(x=>same(playerId(x),playerId(p.player))))room.players.push(p.player);
     });
     for(const event of ["game_host_changed","game_player_left","game_room_closed","game_room_disbanded"])
-      on(event,()=>{if(room)fail("房间或成员发生变化，已暂停");});
+      on(event,()=>{if(room&&!(event==="game_player_left"&&party?.isWaiting()))fail("房间或成员发生变化，已暂停");});
     on("game_player_ready_changed",p=>{
       const player=room?.players?.find(x=>same(playerId(x),p.playerId));
       if(player)player.isReady=p.isReady;
@@ -127,19 +131,28 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
       const socket=await connect(m);
       sockets.push(socket);listen(socket,i,m);
     }
-    const roomPassword=randomBytes(10).toString("base64url");
+    const roomPassword=party?.password??randomBytes(10).toString("base64url");
     await save({stage:"队长创建密码房",creating:true});
     send(0,"game_create_room",{userId:leader.userId,username:leader.username,roomName:team.roomName||defaultRoomName(team.id),
       gameType:"team_dungeon",roomPassword,betAmount:0,maxPlayers:4,dungeonType:team.type,difficulty:team.difficulty});
     await wait(()=>room,"建房超时");
-    validate(room,team,[leader]);
+    if(!party)validate(room,team,[leader]);
     await save({stage:"等待队员入房并准备",roomId:room.id});
     for(let i=1;i<members.length;i++){
       const m=members[i];
       send(i,"game_join_room",{userId:m.userId,username:m.username,experience:m.experience||0,roomPassword});
       await wait(()=>joined.has(i),m.name+" 入房超时");
-      validate(room,team,members.slice(0,i+1));
+      if(!party)validate(room,team,members.slice(0,i+1));
     }
+  }
+  async function gather(team,members){
+    await open(team,members);
+    await save({stage:"等待官网玩家加入，请在自由组队中点击开始",creating:false});
+    guests=await party.hold(members,guard);
+    validate(room,team,all(members));
+    room.status??="waiting";
+    reset=true;
+    party.running();
   }
   async function resume(team,members){
     guard();
@@ -148,19 +161,25 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
       "秘境队员或登录状态发生变化");
     await save({stage:"等待原房间返回准备状态"});
     await wait(()=>reset&&room.status==="waiting","官网未确认原房间可继续，已停止，未重新建房",20000);
-    validate(room,{...team,type:expectedType},members);
+    validate(room,{...team,type:expectedType},all(members));
     if(team.type!==expectedType){
       expectedType=team.type;
       await save({stage:"队长在原房间切换秘境"});
       send(0,"team_dungeon_change_type",{dungeonType:expectedType});
       await wait(()=>room.status==="waiting"&&room.dungeonType===expectedType,"原房间切换秘境未确认，已停止");
     }
-    validate(room,team,members);
+    validate(room,team,all(members));
+    if(guests.length){
+      const ready=()=>guests.every(m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady));
+      if(!ready())await save({stage:"原房间连刷，等待官网玩家再次准备"});
+      await wait(ready,"官网玩家未再次准备，已停止连刷",180000);
+      validate(room,team,all(members));
+    }
   }
   async function startRound(team,members,beforeStart,reused){
     const ready=m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady);
-    for(let i=1;!denied&&i<members.length;i++)if(!ready(members[i]))send(i,"game_player_ready",{userId:members[i].userId,isReady:true});
-    await wait(()=>denied||members.slice(1).every(ready),"等待准备超时");
+    for(let i=1;!denied&&i<members.length;i++)if(!members[i].guest&&!ready(members[i]))send(i,"game_player_ready",{userId:members[i].userId,isReady:true});
+    await wait(()=>denied||members.slice(1).every(ready),"等待准备超时",guests.length?180000:15000);
     if(denied)return;
     await save({stage:"准备开战"});
     validate(room,team,members);
@@ -190,6 +209,7 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
     await wait(()=>prepared||denied,"等待战斗数据超时",30000);
   }
   async function play({team,members,beforeStart,recheck}){
+    members=all(members);
     const calculate=await engine();
     const reused=!!room;
     if(!reused)await open(team,members);
@@ -261,5 +281,12 @@ export function dungeonSession({connect,save,signal,engine=prepareDungeonEngine,
       }finally{s.disconnect();}
     }
   }
-  return {resume,play,close,guard};
+  function verifyParty(team,members){
+    guard();
+    if(party){
+      validate(room,team,all(members));
+      check(guests.every(m=>room.players.some(p=>same(playerId(p),m.userId)&&p.isReady)),"官网玩家准备状态已变化");
+    }
+  }
+  return {resume,play,close,guard,gather,verifyParty};
 }

@@ -337,6 +337,16 @@ ApiClient.prototype.request=async function(method,path,o){
      screenshot('gang-boss')
      pg.click('[data-tab=dungeon]')
      pg.wait_for_selector('#addDungeon')
+     def check_free_room():
+      panel=pg.locator('.free-room')
+      panel.get_by_text('创建组队房间',exact=True).click()
+      panel.locator('input[maxlength="20"]').first.fill('周末组队')
+      password=panel.locator('input[type=password]')
+      assert password.input_value()
+      password.fill('test-room')
+      assert panel.get_by_role('button',name='建房并等待').is_disabled()
+      panel.get_by_text('收起',exact=True).click()
+     check_free_room()
      pg.get_by_text('自动分组',exact=True).click()
      pg.locator('.dungeon .resources').filter(has_text='体力 35 / 300 · 深渊票 29').first.wait_for()
      assert '可打 2 次' in pg.locator('.dungeon .quotas').first.inner_text()
@@ -363,10 +373,48 @@ ApiClient.prototype.request=async function(method,path,o){
      pg.set_viewport_size({'width':390,'height':844})
      assert pg.evaluate("document.documentElement.scrollWidth<=innerWidth"),'dungeon'
      screenshot('dungeon')
+     # Drive the browser against a simulated game room, never a real lobby.
+     room_view=get('/api/dungeon',admin)
+     calls=[]
+     def fake_room(route):
+      if route.request.method=='POST':
+       body=route.request.post_data_json
+       calls.append(body)
+       if body['action']=='open-room':
+        room_view.update(active=True,party=dict(id='party1',name=body['roomName'],capacity=4,roomId='one',
+         phase='waiting',revision='snapshot1',difficulty='normal',players=[
+          dict(id='1',name='房主账号',managed=True,ready=True,host=True),
+          dict(id='2',name='官网队友',managed=False,ready=False,host=False)]))
+       elif body['action']=='begin-room':
+        room_view['party']['phase']='running'
+      route.fulfill(json=room_view)
+     pg.route('**/api/dungeon',fake_room)
+     panel=pg.locator('.free-room')
+     panel.get_by_text('创建组队房间',exact=True).click()
+     panel.locator('input[maxlength="20"]').first.fill('周末组队')
+     panel.locator('input[type=password]').fill('test-room')
+     panel.locator('.el-select').first.click()
+     pg.locator('.el-select-dropdown__item:visible:not(.is-disabled)').first.click()
+     pg.keyboard.press('Escape')
+     panel.get_by_text('建房并等待',exact=True).click()
+     panel.get_by_text('官网队友',exact=True).wait_for()
+     panel.get_by_text('复制房名和密码',exact=True).wait_for()
+     assert len(calls)==1 and calls[0]['password']=='test-room' and len(calls[0]['ids'])==1
+     assert panel.get_by_role('button',name='开始攻打').is_disabled()
+     assert pg.evaluate("document.documentElement.scrollWidth<=innerWidth"),'mobile waiting room'
+     room_view['party']['players'][1]['ready']=True
+     room_view['party']['revision']='snapshot2'
+     panel.get_by_text('开始攻打',exact=True).click()
+     pg.locator('.el-message-box').get_by_role('button',name='确认',exact=True).click()
+     panel.get_by_text('自动挑战中',exact=True).wait_for()
+     assert calls[-1]['rosterVersion']=='snapshot2' and 'password' not in calls[-1]
+     pg.unroute('**/api/dungeon',fake_room)
+     print('PASS mobile mixed room, guest readiness, manual start with refreshed roster',flush=True)
      pg.set_viewport_size({'width':1400,'height':900})
      print('PASS dungeon auto-group, three players, difficulty, persistence, isolation and mobile',flush=True)
      for page,endpoint in [('furnace','furnace'),('lukeRaid','luke-raid')]:
       pg.click('[data-tab='+page+']')
+      check_free_room()
       pg.get_by_role('button',name='选择已登录账号').click()
       pg.locator('.picker .el-checkbox').filter(has_text='acc3').click()
       pg.locator('.picker .el-checkbox').filter(has_text='acc4').click()

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FreeRoom,{type Party} from './FreeRoom.vue'
 import RaidAccounts from './RaidAccounts.vue'
 import {computed,onBeforeUnmount,onMounted,ref} from 'vue'
 import {Sun,Users,RefreshCw,Plus,Trash2,Play,Pause,ShieldCheck,Route,Clock3} from 'lucide-vue-next'
@@ -15,7 +16,7 @@ type Result={difficulty?:Difficulty;id:string;roomName:string;teamName:string;at
 type Member={linked?:boolean;entry:Entry|null;quota:string;id:string;username:string;displayName:string;userId:string|number;team:''|'light'|'dark';captain:boolean;level:number;connected:boolean;status:string}
 type Node={id:string;name:string;owner:string;status:string;cleared:boolean}
 type Run={difficulty?:Difficulty;id:string;phase:string;message:string;roomId:string;roomName:string;startedAt:number;updatedAt:number;error?:{stage:string;message:string;at:number}|null;members:{id:string;name:string;team:string;captain:boolean;status:string}[];nodes:Node[]}
-type View={difficulty?:Difficulty;choices?:{id:string;name:string;username:string}[];presets:Preset[];results:Result[];refreshing:boolean;members:Member[];teamSizes:{light:number;dark:number};running:boolean;canResume:boolean;canRelease:boolean;run:Run|null;history:{at:number;message:string;level:string}[]}
+type View={party?:Party;difficulty?:Difficulty;choices?:{id:string;name:string;username:string}[];presets:Preset[];results:Result[];refreshing:boolean;members:Member[];teamSizes:{light:number;dark:number};running:boolean;canResume:boolean;canRelease:boolean;run:Run|null;history:{at:number;message:string;level:string}[]}
 const data=ref<View>({presets:[],results:[],refreshing:false,members:[],teamSizes:{light:4,dark:4},running:false,canResume:false,canRelease:false,run:null,history:[]})
 const loading=ref(true),error=ref(''),adding=ref(false),working=ref(false),dialog=ref(false)
 const form=ref({username:'',password:'',displayName:''})
@@ -54,7 +55,7 @@ const eligible=computed(()=>data.value.members.filter(m=>!m.quota).length)
 const blocked=computed(()=>data.value.members.some(m=>m.team&&m.quota))
 const phaseText=computed(()=>{
  const p=data.value.run?.phase
- return !p?'尚未开始':({connecting:'连接账号',creating:'创建房间',joining:'邀请队员',assigning:'分配队伍',readying:'等待队员准备',starting:'启动攻坚',running:'自动推进中',paused:'已暂停，等待核对',complete:'攻坚已完成',failed:'攻坚未完成',stopped:'已停止'} as Record<string,string>)[p]||p
+ return !p?'尚未开始':({waiting:'等待组队',connecting:'连接账号',creating:'创建房间',joining:'邀请队员',assigning:'分配队伍',readying:'等待队员准备',starting:'启动攻坚',running:'自动推进中',paused:'已暂停，等待核对',complete:'攻坚已完成',failed:'攻坚未完成',stopped:'已停止'} as Record<string,string>)[p]||p
 })
 function dateText(at:number){return at?new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(at):''}
 async function load(sync=false){
@@ -83,7 +84,7 @@ async function act(action:string,input:Record<string,unknown>={}){
   if(action==='save-team')presetId.value=next.presets.find(p=>p.name===input.name)?.id||''
   if(action==='delete-team')presetId.value=''
   if(action==='start')resultId.value=''
-  const tips:Record<string,string>={start:'攻坚流程已启动',stop:'路线已暂停',resume:'已同步并继续',refresh:'房间状态已同步','auto-assign':'已按可用账号重新分组'}
+  const tips:Record<string,string>={'open-room':'正在建房','begin-room':'正在核对分队','cancel-room':'正在取消组队',start:'攻坚流程已启动',stop:'路线已暂停',resume:'已同步并继续',refresh:'房间状态已同步','auto-assign':'已按可用账号重新分组'}
   ElMessage.success(tips[action]||'设置已保存')
   return true
  }
@@ -146,11 +147,11 @@ async function acknowledgeNoRoom(){
 }
 async function poll(){
  if(!document.hidden&&!adding.value&&(!working.value||data.value.running))await load()
- if(!disposed)timer=window.setTimeout(poll,data.value.refreshing?1500:5000)
+ if(!disposed)timer=window.setTimeout(poll,data.value.party?1400:data.value.refreshing?1500:5000)
 }
 onMounted(async()=>{
  await load(true)
- if(!disposed)timer=window.setTimeout(poll,data.value.refreshing?1000:5000)
+ if(!disposed)timer=window.setTimeout(poll,data.value.party?1400:data.value.refreshing?1000:5000)
 })
 onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
 </script>
@@ -163,6 +164,7 @@ onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
    <el-button type="primary" :disabled="preview||working||data.running||dirty" @click="openAdd"><Plus/>添加攻坚账号</el-button>
   </div>
  </div>
+ <FreeRoom kind="luke" :party="data.party" :members="data.members" :disabled="!editable||dirty||loading" :busy="working" :apply="act" :difficulty="difficulty"/>
  <div class="lr-rules">
   <span><Users/>建议 8 人双队协作，人数可调整</span><span><Clock3/>周二、周四、周日开放 · 每日 1 次 · 每周 3 次</span><span><ShieldCheck/>通关时使用安图恩次数</span>
  </div>

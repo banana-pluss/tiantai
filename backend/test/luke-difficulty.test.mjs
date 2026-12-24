@@ -25,13 +25,17 @@ async function fixture(reply={}){
       s.on("game_create_room",request=>{
         created.push(request);
         room={id:"R",gameType:"raid",raidVersion:"luke",lukeAntuenBonusEnabled:true,
-          lukeDifficulty:request.raidDifficulty,...reply,players:[{id:1}],
+          lukeDifficulty:request.raidDifficulty,...reply,players:[{id:1,isHost:true}],
           lukeTeams:{light:[{userId:1,isCaptain:true}],dark:[{userId:2,isCaptain:true}]}};
         s.emit("game_room_created",{room});
       });
       s.on("game_join_room",()=>{
         room.players.push({id:2,isReady:true});
         s.emit("game_room_joined",{room});
+      });
+      s.on("luke_assign_team",p=>{
+        room.lukeTeams[p.team].push({userId:p.targetUserId});
+        s.emit("game_room_updated",{room});
       });
       s.on("game_start",request=>{
         starts.push(request);
@@ -41,8 +45,37 @@ async function fixture(reply={}){
     }
   }).init();
   const service=await init();
-  return {service,init,created,starts,sockets,act:(action,params)=>service.operate(user,action,params)};
+  return {service,init,created,starts,sockets,db:()=>db,act:(action,params)=>service.operate(user,action,params)};
 }
+
+test("mixed light/dark reserves owned captains only and accepts guest assignments after confirmation",async t=>{
+  const f=await fixture({hasPassword:true});
+  t.after(()=>f.service.stopAll());
+  const view=()=>f.service.view(user);
+  const config={ids:["light","dark"],roomName:"攻坚",password:"enter123",difficulty:"easy"};
+  await f.act("open-room",config);
+  await t.waitFor(()=>assert.ok(view().party?.phase==="waiting"));
+  await f.act("cancel-room",{partyId:view().party.id});
+  await t.waitFor(()=>assert.ok(!view().running));
+  assert.equal(f.db().users.u.attempts.length,0);
+  await f.act("open-room",config);
+  await t.waitFor(()=>assert.ok(view().party?.phase==="waiting"));
+  f.sockets[2].emit("game_player_joined",{roomId:"R",player:{id:3,username:"客人",isReady:true}});
+  const p=view().party;
+  assert.equal(p.players.length,3);
+  assert.equal(f.created[1].roomPassword,config.password);
+  assert.equal(f.created[1].raidDifficulty,"easy");
+  assert.equal(f.starts.length,0);
+  const body={partyId:p.id,confirm:true,rosterVersion:p.revision};
+  await assert.rejects(f.act("begin-room",body),/分队/);
+  await f.act("begin-room",{...body,teams:{3:"dark"}});
+  await t.waitFor(()=>assert.ok(view().run.phase==="running"));
+  assert.equal(f.starts.length,1);
+  assert.equal(f.sockets.length,4);
+  assert.equal(view().run.members[2].team,"dark");
+  assert.equal(f.db().users.u.members.length,2);
+  assert.ok(!JSON.stringify([f.db(),view()]).includes(config.password));
+});
 
 test("Luke presets restore difficulty, legacy teams default to hard, invalid modes never create rooms",async()=>{
   const f=await fixture();

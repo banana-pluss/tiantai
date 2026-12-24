@@ -1,3 +1,4 @@
+import {freeRoom,controlRoom} from "./free-room.js";
 import {randomUUID as uuid} from "node:crypto";
 import {readJson,writeJsonAtomic,errorMessage} from "./utils.js";
 import {passwordLogin} from "./account-login.js";
@@ -62,6 +63,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
   function view(user) {
     const s=get(user.id);
     return {
+      party:active.get(user.id)?.party?.view(),
       choices:linked?.choices(user.id,s.members)??[],
       members:s.members.map(m=>({id:m.id,name:m.name,username:m.username,linked:!!m.accountId,entry:entries.get(m.id)})),
       teams:s.teams,captain:s.captain,revision:s.revision,history:s.history,
@@ -107,15 +109,15 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       .catch(e=>logger?.warn("furnace",errorMessage(e))).finally(()=>refreshing.delete(id));
     refreshing.set(id,task);
   }
-  async function batch(id,teams,controller) {
+  async function batch(id,teams,controller,party) {
     const signal=controller.signal;
     for (const team of teams) {
       if (signal.aborted || stopping) return;
       const state=get(id);
-      const members=[state.captain,...team.members].map(key=>structuredClone(state.members.find(m=>m.id===key)));
+      const members=(party?.ids??[state.captain,...team.members]).map(key=>structuredClone(state.members.find(m=>m.id===key)));
       const keys=members.map(m=>String(m.userId));
-      const run={id:uuid(),at:now(),team:team.name,names:members.map(m=>m.name),
-        ids:members.map(m=>m.id),state:"running",stage:"查询三人资格",lots:[],rewards:[]};
+      const run={id:uuid(),at:now(),team:team.name,roomName:party?.name,names:members.map(m=>m.name),
+        ids:members.map(m=>m.id),state:"running",stage:"查询托管账号资格",lots:[],rewards:[]};
       const save=patch=>update(id,s=>{
         const row=s.history[0];
         check(row?.id===run.id && row.state==="running","当前队伍已变化");
@@ -138,7 +140,14 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
           await save({state:"skipped",stage:members[skip].name+" 今日次数已用完"});
           continue;
         }
-        await room({members,now,save,signal,
+        await room({members,now,save,signal,party,
+          recheck:async()=>{
+            await sync(id,members);
+            for(const m of members){
+              const e=entries.get(m.id);
+              check(e&&!e.reason&&now()-e.at<=90000,m.name+" · "+(e?.reason||"资格未确认"));
+            }
+          },
           connect:m=>m.accountId?linked.connect(id,m,socketFactory):connectLobby(apiBase,m,network(id),socketFactory,true)});
         await save({state:"done",stage:"本场已结束"});
         await sync(id,members);
@@ -157,6 +166,10 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
   async function operate(user,action,input={}) {
     const id=user.id,s=get(id);
     check(!stopping && users.findById(id)?.enabled,"用户不可用");
+    if(action==="begin-room"||action==="cancel-room"){
+      controlRoom(active.get(id)?.party,action,input);
+      return view(user);
+    }
     if (action==="stop") {
       const job=active.get(id);
       check(job && input.jobId===job.id,"任务已变化，请刷新");
@@ -207,13 +220,16 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
           return {name:String(t.name||"").trim().slice(0,25)||"第 "+(index+1)+" 队",members:t.members};
         });
         await edit(d=>{d.captain=captain||"";d.teams=rows;});
-      } else if (action==="start") {
-        check(input.bid===true,"请确认每件拍品最多出价 1 经验");
-        const teams=input.index===undefined?s.teams:[s.teams[input.index]];
+      } else if (action==="start"||action==="open-room") {
+        const party=action==="open-room"?freeRoom(input,"furnace"):null;
+        if(party){
+          check(party.ids.every(key=>s.members.some(m=>m.id===key)),"请选择熔炉名单中的账号");
+        }else check(input.bid===true,"请确认每件拍品最多出价 1 经验");
+        const teams=party?[{name:"自由组队",members:party.ids}]:input.index===undefined?s.teams:[s.teams[input.index]];
         check(teams.length && teams.every(t=>Array.isArray(t?.members)),"请选择已保存队伍");
-        const job={controller:new AbortController(),id:uuid()};
+        const job={controller:new AbortController(),id:uuid(),party};
         active.set(id,job);
-        job.task=batch(id,teams,job.controller)
+        job.task=batch(id,teams,job.controller,party)
           .catch(e=>logger?.error("furnace",errorMessage(e)))
           .finally(()=>active.delete(id));
       } else throw Error("未知熔炉操作");

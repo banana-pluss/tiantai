@@ -17,16 +17,16 @@ export function rewardsFor(members, data) {
 
 // One instance per game room. Listen on the designated bidder only. A full
 // auction snapshot can repeat current and closed lots after every sync.
-export function auctionBook({members, now, save, send}) {
+export function auctionBook({members, now, save, send, autoBid=true}) {
   const lots = new Map();
   let current = "", finished = false, queue = Promise.resolve();
-  const bidder = members[1];
+  const bidder = autoBid ? members[1] : null;
   function get(lot) {
     const key = id(lot?.lotId);
     if (!key) return;
     if (!lots.has(key)) lots.set(key,{
       lotId:key,item:label(lot.itemName || lot.name || lot.itemId || "拍品"),
-      quantity:number(lot.quantity),bidder:bidder.name,at:now(),status:"等待开拍"
+      quantity:number(lot.quantity),bidder:bidder?.name||"仅记录",at:now(),status:"等待开拍"
     });
     return lots.get(key);
   }
@@ -42,7 +42,7 @@ export function auctionBook({members, now, save, send}) {
     row.settled = true;
     row.winner = label(s.winnerName || members.find(m => id(m.userId) === id(s.winnerId))?.name);
     row.price = number(s.amount);
-    row.won = s.sold === true && id(s.winnerId) === id(bidder.userId);
+    row.won = !!bidder && s.sold === true && id(s.winnerId) === id(bidder.userId);
     row.status = s.sold ? (row.won ? "竞拍成功" : "他人成交") :
       s.reason === "no_bid" ? "流拍" : "未成交";
     row.dividends = members.map(m => {
@@ -68,7 +68,9 @@ export function auctionBook({members, now, save, send}) {
       current = row.lotId;
       if (p.currentBid != null) {
         row.hasBid = true;
-        row.status = id(p.currentBid.userId) === id(bidder.userId) ? "暂时领先" : "已有出价，不追价";
+        row.status = bidder && id(p.currentBid.userId) === id(bidder.userId) ? "暂时领先" : "已有出价，不追价";
+      } else if (!bidder) {
+        row.status = "仅记录，不自动出价";
       } else if ((!p.status || p.status === "active") &&
           Object.hasOwn(p,"currentBid") && !row.reserved && !row.hasBid && !row.skipped) {
         row.reserved = true;

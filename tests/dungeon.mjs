@@ -188,6 +188,69 @@ test("dungeon sockets keep the selected proxy and isolate connections",async()=>
 
 const levels=["bronze","silver","gold","platinum","diamond","master","legend"];
 const ordinary={...team,type:"sequence",autoPotion:true};
+test("mixed dungeon waits for confirmation, refreshes guests and repeats without impersonation or reopening",async t=>{
+  let host,lobby,connections=0,starts=0,creates=0,ready=0;
+  const f=await campaign({room:undefined,apiBase:"https://fixture.invalid",prepare:async()=>async()=>"ok",
+    socketFactory(){
+      const s=host=new EventEmitter();
+      connections++;
+      s.connected=true;s.disconnect=()=>{s.connected=false;};
+      queueMicrotask(()=>s.emit("authenticated",{success:true}));
+      s.on("game_create_room",v=>{
+        creates++;
+        assert.equal(v.roomName,"周末");assert.equal(v.roomPassword,"join-me");
+        lobby={id:"one",players:[{id:1,isHost:true}],gameType:v.gameType,hasPassword:true,
+          difficulty:v.difficulty,dungeonType:v.dungeonType,status:"waiting"};
+        s.emit("game_room_created",{room:lobby});
+      });
+      s.on("game_player_ready",()=>ready++);
+      s.on("game_start",()=>s.emit("team_dungeon_prepare",{battleToken:"t"+(++starts),roomId:"one",
+        teamFighters:lobby.players.map(p=>({userId:p.id})),difficulty:lobby.difficulty,dungeonType:lobby.dungeonType}));
+      s.on("team_dungeon_settle",()=>{
+        f.actors[0].left[0]--;f.actors[0].stamina-=10;
+        s.emit("team_dungeon_complete",{roomId:"one"});
+        s.emit("game_room_reset",{roomId:"one"});
+        if(starts>1)setTimeout(markReady,20);
+      });
+      return s;
+    }});
+  t.after(()=>f.service.stopAll());
+  const act=(action,args)=>f.service.operate(f.user,action,args);
+  const view=()=>f.service.view(f.user);
+  const markReady=()=>host.emit("game_player_ready_changed",{roomId:"one",playerId:7,isReady:true});
+  const config={revision:"",roomName:"周末",password:"join-me",ids:["game:a"],type:"bronze",difficulty:"brave",autoPotion:true};
+  await assert.rejects(act("open-room",{...config,password:""}),/房间密码/);
+  await assert.rejects(act("open-room",{...config,roomName:"a".repeat(21)}),/房间名称/);
+  await assert.rejects(act("open-room",{...config,ids:["game:a","game:a"]}),/不同的托管账号/);
+  await assert.rejects(act("open-room",{...config,ids:["game:foreign"]}),/未登录/);
+  await act("open-room",config);
+  await t.waitFor(()=>assert.ok(view().party?.phase==="waiting"));
+  const partyId=view().party.id;
+  await assert.rejects(act("cancel-room",{partyId:"previous-room"}),/变化/);
+  assert.ok(!JSON.stringify(view()).includes(config.password));
+  const begin=(rosterVersion=view().party.revision)=>act("begin-room",{partyId,rosterVersion,confirm:true});
+  await assert.rejects(begin(),/至少/);
+  host.emit("game_player_joined",{roomId:"one",player:{id:7,username:"官网嘉宾"}});
+  await assert.rejects(begin(),/准备/);
+  markReady();
+  const first=view().party;
+  host.emit("game_player_left",{roomId:"one",playerId:7});
+  assert.equal(view().party.players.length,1);
+  host.emit("game_player_joined",{roomId:"one",player:{id:7,username:"官网嘉宾",isReady:true}});
+  await assert.rejects(begin(first.revision),/变化/);
+  assert.equal(starts,0);assert.equal(f.uses.length,0);
+  await begin();
+  await assert.rejects(begin(),/变化/);
+  await t.waitFor(()=>assert.ok(view().history[0].stage.includes("再次准备")));
+  assert.equal(starts,1);
+  markReady();
+  await t.waitFor(()=>assert.ok(!view().active));
+  const log=view().history[0];
+  assert.equal(log.state,"done",log.stage);
+  assert.equal(log.results[0].rewards[1].name,"官网嘉宾");
+  assert.deepEqual([connections,creates,starts,ready],[1,1,3,0]);
+  assert.ok(!JSON.stringify(view()).includes("join-me"));
+});
 async function campaign(overrides={}){
   const user={id:"u",enabled:true},rooms=[],uses=[],db={};
   const actors=[0,1].map(i=>({

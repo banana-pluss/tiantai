@@ -6,12 +6,15 @@ function requireState(ok, message) { if (!ok) throw Error(message); }
 const same = (a,b) => a != null && b != null && String(a) === String(b);
 const targets = {R1:"左门",R6:"右门",R8:"阿戈隆"};
 
-export function checkRoom(room, members) {
+function checkMode(room) {
   requireState(room?.id && room.gameType === "lost_furnace", "未确认失落熔炉房间");
   requireState(room.furnaceMode === "challenge" && !room.furnaceAssistMode &&
     !room.furnacePractice && !room.practice && !room.assistMode, "未确认正常挑战，禁止助力和练习房");
   requireState((room.furnaceDifficulty ?? room.difficulty) === "hard" && room.hasPassword === true,
     "未确认困难难度或密码保护");
+}
+export function checkRoom(room, members) {
+  checkMode(room);
   requireState(room.players?.length === members.length && members.every(m =>
     room.players.some(p => same(p.id ?? p.userId,m.userId))), "房内成员与名单不一致");
 }
@@ -48,13 +51,15 @@ export function destination(points) {
   return target;
 }
 
-export async function runFurnace({members,connect,save,signal,now=Date.now,delay=sleep}) {
+export async function runFurnace({members,connect,save,signal,party,recheck,now=Date.now,delay=sleep}) {
+  members=members.slice();
+  const observer=members.length>1?1:0;
   const sockets = [];
   const [leader] = members;
   const game = {playerPositions:{},doorStatus:{},clearedRooms:[],followState:{}};
   let room, fault, started=false, prepared=false, boss=false, complete, auctionDone=false;
   let target, battle, result, auctionSync, pendingAuction;
-  const book = auctionBook({members, now,
+  const book = auctionBook({members, now, autoBid:party?party.bid===true:true,
     save:lots => save({lots}),
     send:request => emit(1,"furnace_auction_bid",request)
   });
@@ -62,6 +67,7 @@ export async function runFurnace({members,connect,save,signal,now=Date.now,delay
   function guard() {
     if (signal.aborted) throw Error("已停止自动操作，请核对官网房间");
     if (fault) throw fault;
+    party?.guard();
     requireState(sockets.every(s=>s.connected),"队员连接已断开");
   }
   function emit(index,event,data={}) {
@@ -96,7 +102,7 @@ export async function runFurnace({members,connect,save,signal,now=Date.now,delay
     }
     if (!complete.auctionActive) return;
     book.record(event,p).then(()=>{ if (book.finished) auctionDone=true; }).catch(fail);
-    if (event==="update" && p.currentLot && !Object.hasOwn(p,"currentBid")) emit(1,"furnace_auction_sync");
+    if (event==="update" && p.currentLot && !Object.hasOwn(p,"currentBid")) emit(observer,"furnace_auction_sync");
   }
   function attach(socket,i) {
     function on(event,fn) {
@@ -110,11 +116,14 @@ export async function runFurnace({members,connect,save,signal,now=Date.now,delay
     on("disconnect",()=>{if (!auctionDone) fail(members[i].name+" 连接断开");});
     for (const event of ["game_error","furnace_error","furnace_failed","furnace_cycle_reset","furnace_boss_interrupted"])
       on(event,()=>fail(members[i].name+" · "+event+"，请核对官网"));
-    if (i===1) {
+    if (i===observer) {
       for (const [event,kind] of Object.entries({started:"started",bid_update:"update",lot_closed:"closed",finished:"finished",error:"error"}))
         on("furnace_auction_"+event,p=>{if(boss) auction(kind,p);});
     }
     if (i!==0) return;
+    party?.observe(socket,()=>room);
+    if(party)for(const event of ["game_host_changed","game_room_closed","game_room_disbanded","game_you_were_kicked"])
+      on(event,()=>{if(!started&&room)fail("房间已关闭或房主变化，请重新组队");});
     on("game_room_created",p=>{if(!room && p.room?.id) room=p.room;});
     on("game_room_updated",p=>{
       if (same(room?.id,p.room?.id)) {
@@ -126,7 +135,7 @@ export async function runFurnace({members,connect,save,signal,now=Date.now,delay
       const row=room?.players?.find(m=>same(m.id??m.userId,p.playerId));
       if(row) row.isReady=p.isReady;
     });
-    on("game_player_left",()=>{if (!complete) fail("有人离开队伍");});
+    on("game_player_left",()=>{if (!complete&&!party?.isWaiting()) fail("有人离开队伍");});
     on("game_started",p=>{
       if (p.gameType && p.gameType!=="lost_furnace") fail("开战类型不符");
       if (p.room) checkRoom(p.room,members);
@@ -176,15 +185,16 @@ export async function runFurnace({members,connect,save,signal,now=Date.now,delay
       sockets.push(s);
       attach(s,i);
     }
-    const password = randomBytes(10).toString("base64url");
+    const password = party?.password??randomBytes(10).toString("base64url");
     await save({stage:"创建困难挑战密码房",creating:true});
     emit(0,"game_create_room",{userId:leader.userId,username:leader.username,
-      roomName:"天台熔炉-"+now().toString().slice(-6),gameType:"lost_furnace",betAmount:0,
+      roomName:party?.name??("天台熔炉-"+now().toString().slice(-6)),gameType:"lost_furnace",betAmount:0,
       maxPlayers:3,difficulty:"hard",furnaceMode:"challenge",roomPassword:password});
     await waitFor(()=>room,"建房结果未确认");
     await save({stage:"校验密码房和队员",roomId:room.id});
-    checkRoom(room,[leader]);
-    for (let i=1;i<3;i++) {
+    checkMode(room);
+    if(!party)checkRoom(room,[leader]);
+    for (let i=1;i<members.length;i++) {
       const m=members[i];
       let joined=false;
       sockets[i].once("game_room_joined",p=>{
@@ -194,7 +204,16 @@ export async function runFurnace({members,connect,save,signal,now=Date.now,delay
       });
       emit(i,"game_join_room",{userId:m.userId,username:m.username,experience:m.experience,roomPassword:password});
       await waitFor(()=>joined,"队员入房未确认");
-      checkRoom(room,members.slice(0,i+1));
+      if(!party)checkRoom(room,members.slice(0,i+1));
+    }
+    if(party){
+      checkMode(room);
+      await save({stage:"等待官网玩家加入，请在自由组队中点击开始",creating:false});
+      members.push(...await party.hold(members,guard));
+      await recheck();
+      guard();
+      checkRoom(room,members);
+      await save({names:members.map(m=>m.name),creating:true});
     }
     await save({stage:"分配红队并等待准备"});
     for (const [i,m] of members.entries()) {
@@ -203,19 +222,21 @@ export async function runFurnace({members,connect,save,signal,now=Date.now,delay
       await waitFor(matches,"未确认红队分配");
     }
     const ready=m=>room.players.some(p=>same(p.id??p.userId,m.userId) && p.isReady===true);
-    for(const i of [1,2]) if(!ready(members[i])) emit(i,"game_player_ready",{userId:members[i].userId,isReady:true});
-    await waitFor(()=>members.slice(1).every(ready),"等待队员准备超时");
+    for(let i=1;i<sockets.length;i++) if(!ready(members[i])) emit(i,"game_player_ready",{userId:members[i].userId,isReady:true});
+    await waitFor(()=>members.slice(1).every(ready),"等待队员准备超时",party?120000:15000);
     await save({stage:"准备开战"});
     checkRoom(room,members);
     requireState(assigned(room.furnaceTeams,members) && members.slice(1).every(ready),"分队、队长或准备状态发生变化");
+    party?.running();
     started=true;
     emit(0,"game_start",{userId:leader.userId});
     await waitFor(()=>prepared && game.mapInstance && game.teams,"未收到熔炉地图",20000,true);
     requireState(assigned(game.teams,members),"未确认战斗小队");
     for (const i of [1,2]) {
       const following=()=>!!game.followState[members[i].userId];
-      if (!following()) emit(i,"furnace_toggle_follow",{follow:true});
-      await waitFor(following,"队员跟随未确认",12000,true);
+      if (members[i].guest)await save({stage:"等待 "+members[i].name+" 在官网开启跟随"});
+      else if (!following()) emit(i,"furnace_toggle_follow",{follow:true});
+      await waitFor(following,"队员跟随未确认",members[i].guest?120000:12000,true);
     }
   }
   async function fight(key) {
@@ -280,16 +301,19 @@ export async function runFurnace({members,connect,save,signal,now=Date.now,delay
     await save({stage:"队员竞拍中"});
     auctionSync=setInterval(()=>{
       if (!book.finished && !fault && !signal.aborted) {
-        try { emit(1,"furnace_auction_sync"); } catch(e){ fail(e); }
+        try { emit(observer,"furnace_auction_sync"); } catch(e){ fail(e); }
       }
     },4000);
-    if(!book.finished) emit(1,"furnace_auction_sync");
+    if(!book.finished) emit(observer,"furnace_auction_sync");
     await waitFor(()=>auctionDone,"拍卖结算超时",600000);
     await book.drain();
   } finally {
     clearInterval(auctionSync);
     fail("房间流程已结束");
-    for(const s of sockets) s.disconnect();
+    for(const [i,s] of sockets.entries()){
+      if(party&&room&&!started&&s.connected)s.emit("game_leave_room",{roomId:room.id,userId:members[i].userId});
+      s.disconnect();
+    }
     await book.drain();
   }
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import FreeRoom,{type Party} from './FreeRoom.vue'
 import {computed,onMounted,onBeforeUnmount,ref} from 'vue'
 import {Castle,Users,Play,Plus,Save,Trash2,RefreshCw,Crown,Clock3,History,Square} from 'lucide-vue-next'
 import {ElMessage} from 'element-plus'
@@ -11,7 +12,7 @@ type Team={id?:string;name:string;roomName?:string;defaultRoom?:string;members:s
 type Result={round:number;type?:string;at:number;floors:number|null;died:boolean;rewards:{name:string;items:string[];reported:boolean}[]}
 type Log={id:string;team:string;stage:string;roomCheck?:string;at:number;state:string;scheduled:boolean;rounds:number;type:string;difficulty:string;
  current?:string;roomId?:string;roomName?:string;players:{name:string;remaining:number;tickets:number|null;used?:number;stamina?:number;needed?:number}[];results:Result[]}
-type View={members:Member[];teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Log[];
+type View={party?:Party;members:Member[];teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Log[];
  normal:string[];refreshing:boolean;types:Record<string,string>;difficulties:Record<string,string>}
 const data=ref<View>(),teams=ref<Team[]>([]),revision=ref(''),tab=ref(0),dirty=ref(false)
 const error=ref(''),saving=ref(false),dialog=ref(false),size=ref(4),pool=ref<string[]>([])
@@ -124,11 +125,12 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
  </div>
  <p v-if="error" class="danger">{{error}}</p>
  <template v-if="data">
+ <FreeRoom kind="dungeon" :party="data.party" :members="data.members" :disabled="locked||dirty" :busy="saving" :apply="act" :types="data.types" :difficulties="data.difficulties"/>
   <div class="tabs"><button v-for="(name,i) in ['我的队伍','账号与分组','挑战记录']" :key="name" :class="{chosen:i===tab}" @click="tab=i">
    <component :is="[Castle,Users,History][i]"/>{{name}} <b>{{[teams.length,data.members.length,data.history.length][i]}}</b>
   </button></div>
   <div v-if="latest" class="latest"><span><b>{{latest.team}} · {{latest.rounds}} 轮</b>　{{latest.stage}}</span>
-   <el-button v-if="data.active" :disabled="saving||preview" @click="act('stop',{jobId:data.jobId},'确认停止？若已开战，请核对官网结算。')"><Square/>停止</el-button>
+   <el-button v-if="data.active&&data.party?.phase!=='waiting'" :disabled="saving||preview" @click="act('stop',{jobId:data.jobId},'确认停止？若已开战，请核对官网结算。')"><Square/>停止</el-button>
    <el-button v-if="data.review" :disabled="saving||preview" type="warning" @click="act('review',{runId:latest.id,confirm:true},'请确认已在官网核对房间、次数和结算，再恢复定时任务。')">已核对</el-button>
   </div>
   <template v-if="tab===0">
