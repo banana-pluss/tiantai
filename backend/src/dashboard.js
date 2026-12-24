@@ -37,7 +37,80 @@ export class Dashboard {
     this.latencyCache = { at: 0, map: new Map() };
     this.latencyPromise = null;
     this.loginFailures = new Map();
+    this.winrateRecalc = null;
     this.server = null;
+  }
+
+  /** 当前面板用户可见的其他游戏账号的胜率库摘要（不含当前选中的账号） */
+  winratePeersView(user, excludeId) {
+    const peers = this.userAccounts(user).filter((acct) => acct.id !== excludeId && acct.winRate?.summary);
+    const accounts = peers.map((acct) => {
+      const s = acct.winRate.summary();
+      return {
+        id: acct.id,
+        name: acct.name,
+        meName: s.me.name,
+        hasProfile: s.me.hasProfile,
+        stale: s.counts.stale,
+        computed: s.counts.computed,
+        missing: s.counts.missing,
+        total: s.counts.total,
+        job: s.job,
+        progress: s.progress,
+        autoRefreshEnabled: s.settings.autoRefreshEnabled,
+      };
+    });
+    return {
+      running: this.winrateRecalc?.running === true,
+      staleTotal: accounts.reduce((sum, item) => sum + item.stale, 0),
+      accounts,
+    };
+  }
+
+  /** 后台依次重算当前面板用户可见账号的过期胜率（只做本地离线模拟，不发官网快照请求） */
+  recalcStaleWinrates(user) {
+    if (this.winrateRecalc?.running) throw Error("已有过期胜率重算正在进行中，请等待完成");
+    const candidates = this.userAccounts(user).filter((acct) => acct.winRate?.summary);
+    const targets = candidates.filter((acct) => {
+      if (acct.winRate.job) return false;
+      const s = acct.winRate.summary();
+      return s.me.hasProfile && s.counts.stale > 0;
+    });
+    if (!targets.length) {
+      return { started: [], skipped: candidates.length, running: false, message: "没有需要重算的过期胜率" };
+    }
+    const state = { running: true, startedAt: Date.now(), total: targets.length, done: 0, skipped: 0, errors: [], userId: user?.id || "" };
+    this.winrateRecalc = state;
+    (async () => {
+      for (const acct of targets) {
+        const svc = acct.winRate;
+        try {
+          if (svc.job) {
+            state.skipped += 1;
+          } else {
+            await svc.startJob("calc");
+          }
+        } catch (error) {
+          state.skipped += 1;
+          state.errors.push(`${acct.name || acct.id}: ${errorMessage(error)}`);
+        }
+        state.done += 1;
+      }
+    })().catch((error) => {
+      state.errors.push(errorMessage(error));
+    }).finally(() => {
+      state.running = false;
+      this.logger?.info?.(
+        "winrate",
+        `过期胜率批量重算结束：完成 ${state.done - state.skipped}/${state.total} 个账号${state.errors.length ? `，跳过或失败 ${state.errors.length} 个（${state.errors.slice(0, 3).join("；")}）` : ""}`,
+      );
+    });
+    return {
+      started: targets.map((acct) => acct.id),
+      skipped: candidates.length - targets.length,
+      running: true,
+      message: `已开始依次重算 ${targets.length} 个账号的过期胜率`,
+    };
   }
 
   ownerView(user, acct) {
@@ -682,6 +755,20 @@ export class Dashboard {
         await this.handleAdmin(request, response, url, user, token);
         return;
       }
+      if (url.pathname === "/api/winrate/recalc-all") {
+        if (method !== "POST") {
+          this.json(response, 405, { error: "method not allowed" });
+          return;
+        }
+        if (this.preview) {
+          this.json(response, 403, { error: "只读预览" });
+          return;
+        }
+        await readJsonBody(request).catch(() => ({}));
+        const result = this.recalcStaleWinrates(user);
+        this.json(response, 200, { ok: true, ...result });
+        return;
+      }
       if (url.pathname === "/api/winrate/action" || url.pathname === "/api/winrate/settings") {
         if (method !== "POST") {
           this.json(response, 405, { error: "method not allowed" });
@@ -850,6 +937,7 @@ export class Dashboard {
             return;
           }
           const view = this.accountPayload(acct);
+          view.winratePeers = this.winratePeersView(user, acct.id);
           if (managesAllAccounts(user)) {
             const owner = acct.owner ? this.users.findById(acct.owner) : user;
             Object.assign(view, this.ownerView(user, acct), { ownerNetwork: owner ? this.networkView(owner.network) : null });

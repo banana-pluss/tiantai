@@ -174,6 +174,14 @@ label:not(.el-checkbox,.scope-label,.el-radio){font-size:13px;color:#505572;disp
 .wr-panel h2 small{font-weight:400;margin-left:6px}
 .wr-actions{margin-top:0;gap:8px;justify-content:flex-end}
 .wr-stats{grid-template-columns:repeat(auto-fit,minmax(92px,1fr))}
+.wr-peers{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:14px 0 2px}
+.wr-peer-list{display:flex;gap:8px;flex-wrap:wrap;flex:1;min-width:0}
+.wr-peer{font-size:12px;line-height:1.5;border-radius:8px;padding:4px 9px;background:#eef1f8;color:var(--soft);white-space:nowrap}
+.wr-peer.is-ok{background:#e8f8f1;color:#14866a}
+.wr-peer.is-stale{background:#fff4e5;color:#a8690f}
+.wr-peer.is-busy{background:var(--light);color:var(--brand)}
+.wr-peer.is-muted{background:#f2f3f8;color:var(--muted)}
+.wr-peers small{margin-left:auto}
 .wr-progress{margin:16px 0 4px;background:#f7f8fd;border:1px solid var(--line);border-radius:12px;padding:13px 16px}
 .wr-progress-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px}
 .wr-progress-head b{font-size:14px;color:var(--ink)}

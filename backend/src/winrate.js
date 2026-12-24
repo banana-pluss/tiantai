@@ -481,7 +481,9 @@ export class WinRateService {
     await this.persist(true);
   }
 
-  async jobProfiles(full = false) {
+  async jobProfiles(full = false, options = {}) {
+    const refreshMe = options.refreshMe === true;
+    const scheduled = options.scheduled === true;
     const players = Array.isArray(this.roster?.players) ? this.roster.players : [];
     if (!players.length) throw Error("名单为空：请先点「刷新职业榜」");
     const me = await this.#request((api) => api.get("/qpet/character", {}, { retries: 1, label: "胜率库-角色" }), "读取角色");
@@ -498,14 +500,18 @@ export class WinRateService {
       this.data.meName = ownName;
     }
     const meId = Number(this.data.me);
-    const targets = players.filter((p) => Number(p.id) !== meId && (full || !this.profiles[String(p.id)]));
-    // 共享缓存里对手快照已齐全，但本账号还没有我方快照：借任意一名对手抓一次快照
-    if (!full && !this.data.meProfile && !targets.length) {
-      const opponent = players.find((p) => Number(p.id) !== meId);
+    const opponents = players.filter((p) => Number(p.id) !== meId);
+    const targets = opponents.filter((p) => full || !this.profiles[String(p.id)]);
+    // 共享缓存里对手快照已齐全，但需要本账号的我方快照（首次配置，或定时任务强制刷新）：借任意一名对手抓一次快照
+    const needMe = !this.data.meProfile || refreshMe;
+    if (!full && needMe && !targets.length) {
+      const opponent = opponents[0];
       if (opponent) targets.push(opponent);
     }
     if (!targets.length) {
-      this.progress.message = full ? "名单里没有可抓取的对手，请先刷新职业榜" : "对手配置已齐全，可直接点「计算胜率」";
+      this.progress.message = scheduled
+        ? "共享对手配置较新，且本账号我方快照已是最新"
+        : full ? "名单里没有可抓取的对手，请先刷新职业榜" : "对手配置已齐全，可直接点「计算胜率」";
       return { ok: 0, failed: 0, total: 0 };
     }
     if (!Number.isFinite(Number(me.stamina)) || Number(me.stamina) < 10) throw Error("当前体力不足 10 点，未消耗道具");
@@ -519,7 +525,7 @@ export class WinRateService {
     const preset = this.speedPreset();
     this.progress.total = targets.length;
     this.progress.done = 0;
-    this.progress.label = `${full ? "全量重抓配置" : this.data.meProfile ? "读取对战配置" : "读取我方与对手配置"}（${preset.label}）`;
+    this.progress.label = `${full ? "全量重抓配置" : scheduled ? "刷新我方快照（共享对手配置较新）" : needMe ? "读取我方与对手配置" : "读取对战配置"}（${preset.label}）`;
     let failed = 0;
     let okCount = 0;
     let lastFail = "";
@@ -556,12 +562,15 @@ export class WinRateService {
     }, () => this.stop || !!fatal);
     if (fatal) throw fatal;
     if (this.stop) return { ok: okCount, failed, total: targets.length, stopped: true };
+    const skippedOpponents = scheduled ? Math.max(0, opponents.length - targets.length) : 0;
     this.progress.message = full
       ? `全量重抓完成：成功 ${okCount}/${targets.length}${failed ? `，失败 ${failed}（${lastFail}）` : ""}；对手快照已写入共享缓存，未提交战斗结算`
-      : `配置已补齐：成功 ${okCount}，失败 ${failed}${failed ? `（${lastFail}）` : ""}；对手快照写入共享缓存，未提交战斗结算`;
+      : scheduled
+        ? `定时重抓完成：共享对手配置较新，跳过 ${skippedOpponents} 名对手快照重抓，已刷新我方快照${failed ? `，失败 ${failed}（${lastFail}）` : ""}；未提交战斗结算`
+        : `配置已补齐：成功 ${okCount}，失败 ${failed}${failed ? `（${lastFail}）` : ""}；对手快照写入共享缓存，未提交战斗结算`;
     this.logger?.info("winrate", this.progress.message);
     await this.persist(true);
-    return { ok: okCount, failed, total: targets.length };
+    return { ok: okCount, failed, total: targets.length, skippedOpponents };
   }
 
   async jobCalc() {
@@ -614,15 +623,40 @@ export class WinRateService {
     await this.persist(true);
   }
 
-  async jobFullRefresh() {
+  /** 共享对手快照是否仍在有效期内：全部对手都有快照，且最旧的快照也在本账号重抓间隔（按天）之内 */
+  #sharedProfilesFresh() {
+    const players = Array.isArray(this.roster?.players) ? this.roster.players : [];
+    if (!players.length) return false;
+    const meId = Number(this.data.me);
+    const opponents = players.filter((p) => Number(p.id) !== meId);
+    if (!opponents.length) return true;
+    const days = Math.max(1, Number(this.settings.autoRefreshDays) || 3);
+    const cutoff = Date.now() - days * 86400000;
+    return opponents.every((p) => {
+      const profile = this.profiles[String(p.id)];
+      return !!profile && (Number(profile.stamp) || 0) >= cutoff;
+    });
+  }
+
+  /**
+   * 全量重抓：手动触发时始终重抓全部对手快照；定时触发（auto=true）时若全局共享对手快照仍在有效期内，
+   * 跳过对手快照重抓，只刷新我方快照并按指纹重算过期胜率。
+   */
+  async jobFullRefresh(auto = false) {
     if (!(this.roster?.players || []).length) {
       this.progress.label = "名单为空，先刷新职业榜";
       await this.jobRanks();
     }
     if (this.stop) return;
-    const stats = await this.jobProfiles(true);
+    let stats;
+    if (auto && this.#sharedProfilesFresh()) {
+      this.logger?.info("winrate", `定时重抓：共享对手配置仍在有效期内（${Math.max(1, Number(this.settings.autoRefreshDays) || 3)} 天），跳过对手快照重抓，仅刷新我方快照`);
+      stats = await this.jobProfiles(false, { refreshMe: true, scheduled: true });
+    } else {
+      stats = await this.jobProfiles(true);
+    }
     if (this.stop || !stats || stats.stopped) return;
-    if (stats.total > 0 && stats.ok === 0) throw Error(`全量重抓全部失败：${this.progress.message || "请稍后重试"}`);
+    if (stats.total > 0 && stats.ok === 0) throw Error(`重抓失败：${this.progress.message || "请稍后重试"}`);
     this.settings.lastFullRefreshAt = Date.now();
     await this.persist(true);
     if (this.settings.autoRefreshCalc !== false) {
@@ -633,7 +667,7 @@ export class WinRateService {
 
   // ---- 任务调度 ----
 
-  startJob(kind) {
+  startJob(kind, options = {}) {
     if (!["ranks", "profiles", "calc", "refresh"].includes(kind)) throw Error("未知的胜率库任务");
     if (this.job) throw Error("已有胜率库任务进行中，请等待完成或先暂停");
     this.#api();
@@ -648,11 +682,11 @@ export class WinRateService {
       startedAt: Date.now(),
     };
     this.logger?.info("winrate", `开始任务：${this.progress.label}`);
-    (async () => {
+    const task = (async () => {
       try {
         if (kind === "ranks") await this.jobRanks();
         else if (kind === "profiles") await this.jobProfiles(false);
-        else if (kind === "refresh") await this.jobFullRefresh();
+        else if (kind === "refresh") await this.jobFullRefresh(options.auto === true);
         else await this.jobCalc();
       } catch (error) {
         if (!this.stop) {
@@ -674,6 +708,7 @@ export class WinRateService {
         await this.persist(true);
       }
     })();
+    return task;
   }
 
   stopJob() {
@@ -713,7 +748,7 @@ export class WinRateService {
     this.autoRetryAt = Date.now() + 30 * 60 * 1000;
     this.logger?.info("winrate", `已到定时全量重抓时间（每 ${s.autoRefreshDays} 天，上次 ${last ? new Date(last).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "从未执行"}），自动开始`);
     try {
-      this.startJob("refresh");
+      this.startJob("refresh", { auto: true });
     } catch (error) {
       this.logger?.warn("winrate", `定时全量重抓未能开始：${errorMessage(error)}`);
     }
@@ -766,6 +801,46 @@ export class WinRateService {
   }
 
   // ---- 面板视图 ----
+
+  /** 轻量摘要：给「其他账号过期统计 / 批量重算」用，不构建明细行 */
+  summary() {
+    const meId = Number(this.data.me);
+    const meProfile = this.data.meProfile;
+    const myHash = meProfile?.hash;
+    const players = Array.isArray(this.roster?.players) ? this.roster.players : [];
+    const scores = this.data.scores || {};
+    let total = 0;
+    let computed = 0;
+    let stale = 0;
+    let missing = 0;
+    let profiles = 0;
+    for (const p of players) {
+      if (Number(p.id) === meId) continue;
+      total += 1;
+      const prof = this.profiles[String(p.id)];
+      if (!prof) {
+        missing += 1;
+        continue;
+      }
+      profiles += 1;
+      const arr = scores[String(p.id)];
+      if (Array.isArray(arr)) {
+        if (arr[3] === myHash && arr[4] === prof.hash) computed += 1;
+        else stale += 1;
+      }
+    }
+    return {
+      me: { id: meId, name: String(this.data.meName || ""), hasProfile: !!meProfile },
+      counts: { roster: players.length, profiles, computed, stale, missing, total },
+      job: this.job,
+      progress: { label: this.progress.label, done: this.progress.done, total: this.progress.total },
+      settings: {
+        autoRefreshEnabled: this.settings.autoRefreshEnabled,
+        autoRefreshDays: this.settings.autoRefreshDays,
+        autoRefreshCalc: this.settings.autoRefreshCalc,
+      },
+    };
+  }
 
   view() {
     const meId = Number(this.data.me);

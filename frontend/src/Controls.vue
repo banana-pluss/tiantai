@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
 import {Leaf,Swords,ScrollText,MapPinned,Settings2,Wallet,Pause,Play,Save,Activity} from 'lucide-vue-next'
-import {page,fmt,preview,query,request,run,busy,refresh,go,confirmAction,type Detail,type Numbers,type Farm,type Territory,type Winrate,type WinrateRow} from './core'
+import {page,fmt,preview,query,request,run,busy,refresh,go,confirmAction,type Detail,type Numbers,type Farm,type Territory,type Winrate,type WinrateRow,type WinratePeers} from './core'
 const props=defineProps<{data:Detail}>()
 const copy=<T,>(x:T):T=>JSON.parse(JSON.stringify(x))
 const f=ref(copy(props.data.farmControl)),t=ref(copy(props.data.territoryControl))
@@ -47,6 +47,8 @@ function territory(){
 // ── 胜率库（服务端：职业榜/配置快照/离线千场/全量重抓/定时抓取）──
 const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',me:{id:0,name:'',hasProfile:false,updated:0},roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
 const wr=computed<Winrate>(()=>props.data.winrate||EMPTY_WR)
+const wrPeers=computed<WinratePeers|null>(()=>props.data.winratePeers||null)
+const wrCanRecalcAll=computed(()=>!!wrPeers.value&&!wrPeers.value.running&&((wrPeers.value.staleTotal||0)+(wr.value.counts.stale||0)>0))
 const wrSearch=ref(''),wrCls=ref('all'),wrState=ref('all'),wrSort=ref('rate_desc')
 const wrClasses=computed(()=>{
  const map=new Map<string,string>()
@@ -95,6 +97,12 @@ function wrStop(){
   await request<{winrate:Winrate}>('winrate/action'+q,{action:'stop'})
   await refresh()
  },'已请求暂停胜率库任务')
+}
+function wrRecalcAll(){
+ run('winrate',async()=>{
+  await request('winrate/recalc-all'+q,{action:'stale'})
+  await refresh()
+ },'已开始重算所有账号的过期胜率')
 }
 function wrSave(patch:Record<string,unknown>){
  run('winrate',async()=>{
@@ -175,6 +183,16 @@ const wrEta=computed(()=>{
   <div><small>已算胜率</small><strong class="good">{{wr.counts.computed}}</strong></div>
   <div><small>已过期</small><strong :class="wr.counts.stale?'danger':''">{{wr.counts.stale}}</strong></div>
   <div><small>未配置</small><strong>{{wr.counts.missing}}</strong></div>
+ </div>
+ <div class="wr-peers">
+  <div class="wr-peer-list">
+   <span v-if="!wrPeers||!wrPeers.accounts.length" class="wr-peer is-ok">暂无其他游戏账号</span>
+   <span v-for="p in (wrPeers?.accounts||[])" :key="p.id" class="wr-peer" :class="p.job?'is-busy':!p.hasProfile?'is-muted':p.stale?'is-stale':'is-ok'">
+    {{p.name}}<template v-if="p.job"> · {{p.job==='calc'?'重算中':'任务中'}} <template v-if="p.progress.total">{{p.progress.done}}/{{p.progress.total}}</template></template><template v-else-if="!p.hasProfile"> · 未抓我方快照</template><template v-else-if="p.stale"> · 过期 {{p.stale}}</template><template v-else> · 最新</template>
+   </span>
+  </div>
+  <small>其他账号过期 {{wrPeers?.staleTotal??0}} 条</small>
+  <el-button id="wrRecalcAll" size="small" :disabled="preview||!wrCanRecalcAll" @click="wrRecalcAll">{{wrPeers?.running?'正在依次重算…':'重算所有账号过期胜率'}}</el-button>
  </div>
  <div v-if="wr.job" class="wr-progress">
   <div class="wr-progress-head"><b>{{wrJobs[wr.job]||wr.job}}</b><span>{{wr.progress.label}} <em v-if="wr.progress.total"> {{wr.progress.done}}/{{wr.progress.total}}</em></span><small v-if="wrEta">预计剩余 {{wrEta}}</small></div>
