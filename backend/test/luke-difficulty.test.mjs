@@ -187,3 +187,131 @@ test("room limit includes the host, managed accounts and guests",async t=>{
   await assert.rejects(f.act("begin-room",{partyId:p.id,confirm:true,rosterVersion:p.revision}),/8 人/);
   assert.equal(f.starts.length,0);
 });
+
+test("fixed raid leaves members before the host, cancels playback and preserves the attempt",async t=>{
+  const f=await fixture();
+  t.after(()=>f.service.stopAll());
+  const initial=await f.act("start");
+  const runId=initial.run.id, sent=[];
+  assert.equal(initial.canLeave,true);
+  await assert.rejects(f.act("leave-room",{}),/刷新/);
+  await assert.rejects(f.act("leave-room",{runId:"previous"}),/变化/);
+  let confirmMember;
+  const gate=new Promise(resolve=>{confirmMember=resolve;});
+  for(const s of f.sockets){
+    s.on("game_leave_room",p=>{
+      sent.push(p);
+      assert.equal(s.connected,true);
+      s.emit("game_left_room",{...p,roomId:"other-room"});
+      gate.then(()=>s.emit("game_left_room",p));
+    });
+    s.on("luke_playback_done",()=>assert.fail("playback after leave"));
+    s.emit("luke_room_battle_started",{roomId:"R",runId:"replay",completed:true,playbackMs:25});
+  }
+  const leaving=f.act("leave-room",{runId});
+  await t.waitFor(()=>assert.equal(sent.length,1),{interval:2});
+  await assert.rejects(f.act("leave-room",{runId}),/上一项/);
+  await new Promise(resolve=>setTimeout(resolve,40));
+  assert.equal(sent.length,1);
+  confirmMember();
+  const view=await leaving;
+  assert.deepEqual(sent,[{roomId:"R",userId:2},{roomId:"R",userId:1}]);
+  assert.equal(view.run.phase,"stopped");
+  assert.equal(view.running,false);
+  assert.equal(view.canLeave,false);
+  assert.equal(view.results.length,0);
+  assert.ok(f.sockets.every(s=>!s.connected));
+  assert.equal(f.db().users.u.attempts[0].runId,runId);
+  assert.equal((await f.init()).view(user).run.phase,"stopped");
+  await assert.rejects(f.act("leave-room",{runId}),/刷新/);
+});
+
+test("paused mixed team exits only managed accounts, never the guest",async t=>{
+  const f=await fixture({hasPassword:true});
+  t.after(()=>f.service.stopAll());
+  const view=()=>f.service.view(user);
+  await f.act("open-room",{mode:"free",roomName:"自由房",password:"example"});
+  await t.waitFor(()=>assert.equal(view().party?.phase,"waiting"));
+  const runId=view().run.id;
+  assert.equal(view().canLeave,false);
+  f.sockets[0].emit("game_player_joined",{roomId:"R",player:{id:3,isReady:true}});
+  const party=view().party;
+  await f.act("begin-room",{partyId:party.id,rosterVersion:party.revision,confirm:true,teams:{3:"light"}});
+  await t.waitFor(()=>assert.equal(view().run.phase,"running"));
+  const paused=await f.act("stop",{runId});
+  assert.equal(paused.canLeave,true);
+  const sent=[];
+  for(const s of f.sockets)s.on("game_leave_room",p=>{
+    sent.push(p.userId);
+    s.emit(p.userId===1?"game_room_disbanded":"game_left_room",p);
+  });
+  const result=await f.act("leave-room",{mode:"free",runId});
+  assert.equal(result.run.phase,"stopped");
+  assert.equal(result.party,undefined);
+  assert.deepEqual(sent,[2,1]);
+  assert.equal(result.free.members.length,2);
+  assert.equal(f.db().users.u.attempts.length,1);
+});
+
+test("unconfirmed exits pause and retry only missing members, never resume the route",async t=>{
+  const f=await fixture();
+  t.after(()=>f.service.stopAll());
+  const {run:{id:runId}}=await f.act("start");
+  const sent=[];
+  let refused=true;
+  for(const s of f.sockets)s.on("game_leave_room",p=>{
+    sent.push(p.userId);
+    if(p.userId===2&&refused){
+      s.emit("game_left_room",{roomId:"wrong",userId:2});
+      s.emit("game_left_room",{roomId:"R",userId:1});
+      s.emit("game_error",{roomId:"R",message:"busy"});
+    }else s.emit("game_left_room",p);
+  });
+  const result=await f.act("leave-room",{runId});
+  assert.equal(result.run.phase,"paused");
+  assert.match(result.run.message,/退房未确认.*dark/);
+  assert.equal(result.canResume,false);
+  assert.equal(result.canLeave,true);
+  await assert.rejects(f.act("resume",{runId}),/无法/);
+  await assert.rejects(f.act("start"),/运行/);
+  refused=false;
+  const stopped=await f.act("leave-room",{runId});
+  assert.equal(stopped.run.phase,"stopped");
+  assert.deepEqual(sent,[2,1,2]);
+});
+
+test("missing socket acknowledgement is not a successful exit",async t=>{
+  const f=await fixture();
+  t.after(()=>f.service.stopAll());
+  const {run:{id:runId}}=await f.act("start");
+  f.sockets[1].on("game_leave_room",()=>{f.sockets[1].connected=false;f.sockets[1].emit("disconnect");});
+  f.sockets[0].on("game_leave_room",p=>f.sockets[0].emit("game_left_room",p));
+  const view=await f.act("leave-room",{runId});
+  assert.equal(view.run.phase,"paused");
+  assert.equal(view.canLeave,false);
+  assert.match(view.run.message,/退房未确认/);
+  assert.equal(f.db().users.u.attempts.length,1);
+});
+
+test("a settlement already received cannot be replaced by an exit",async t=>{
+  const f=await fixture();
+  t.after(()=>f.service.stopAll());
+  const {run:{id:runId}}=await f.act("start");
+  f.sockets[0].emit("raid_complete",{roomId:"R",playerResults:[]});
+  await assert.rejects(f.act("leave-room",{runId}),/无法退出/);
+  await t.waitFor(()=>assert.equal(f.service.view(user).run.phase,"complete"),{timeout:3000});
+  assert.equal(f.service.view(user).results.length,1);
+});
+
+test("silent host times out and keeps the attempt pending for review",async t=>{
+  const f=await fixture();
+  t.after(()=>f.service.stopAll());
+  const {run:{id:runId}}=await f.act("start");
+  f.sockets[1].on("game_leave_room",p=>f.sockets[1].emit("game_left_room",p));
+  const view=await f.act("leave-room",{runId});
+  assert.equal(view.run.phase,"paused");
+  assert.match(view.run.message,/退房未确认.*light/);
+  assert.equal(view.canLeave,true);
+  assert.equal(view.canResume,false);
+  assert.equal(f.db().users.u.attempts.length,1);
+});

@@ -1,8 +1,7 @@
 <script lang="ts">
-type Side='light'|'dark'
-type Player={id:string;name:string;host:boolean;managed:boolean;ready:boolean;team?:Side;captain:boolean}
+type Player={id:string;name:string;host:boolean;managed:boolean;ready:boolean;captain:boolean}
 export type Party={id:string;name:string;roomId?:string;capacity:number;revision:string;players:Player[];
- difficulty:string;useAntuen?:boolean;autoPotion:boolean;bid:boolean;phase:'joining'|'waiting'|'starting'|'running'}
+ difficulty:string;autoPotion:boolean;bid:boolean;phase:'joining'|'waiting'|'starting'|'running'}
 </script>
 <script setup lang="ts">
 import {computed,ref,watch,nextTick} from 'vue'
@@ -11,34 +10,30 @@ import {Users,ChevronDown,ChevronUp,Crown,Play} from 'lucide-vue-next'
 import {confirmAction} from './core'
 
 const props=defineProps<{
- kind:'dungeon'|'luke'|'furnace';party?:Party;busy:boolean;disabled:boolean
+ kind:'dungeon'|'furnace';party?:Party;busy:boolean;disabled:boolean
  members:{id:string;name?:string;displayName?:string;username:string;ready?:boolean}[]
- types?:Record<string,string>;difficulties?:Record<string,string>;createdRoom?:{id:string;password:string}
+ types?:Record<string,string>;difficulties?:Record<string,string>
  apply:(action:string,body:Record<string,unknown>)=>Promise<unknown>
 }>()
 const expanded=ref(false),ids=ref<string[]>([]),autoPotion=ref(false),bid=ref(false)
-const luke=props.kind==='luke',dungeon=props.kind==='dungeon'
+const dungeon=props.kind==='dungeon'
 const max=dungeon?4:3
 const roomName=ref(dungeon?'天台秘境':'天台熔炉')
 const password=ref(''),createdId=ref(''),type=ref('sequence'),difficulty=ref(dungeon?'normal':'hard')
-const teams=ref<Record<string,Side>>({})
 const selected=computed(()=>ids.value.map(id=>props.members.find(m=>m.id===id)))
 const label=(m:typeof props.members[number])=>m.displayName||m.name||m.username
 const formReady=computed(()=>ids.value.length>=1&&selected.value.every(m=>m&&m.ready!==false)
  &&roomName.value.trim()&&password.value.trim()&&password.value===password.value.trim())
-const side=(p:Player,i:number)=>teams.value[p.id]??p.team??(i%2?'dark':'light')
 const hint=computed(()=>{
  const p=props.party
  if(!p||p.phase!=='waiting')return ''
  if(p.players.length<(props.kind==='furnace'?3:2))return props.kind==='furnace'?'熔炉需满 3 人':'请等待其他玩家加入'
  if(p.players.some(m=>!m.managed&&!m.ready))return '等待官网玩家准备'
- if(luke&&p.players.length>8)return '房间最多 8 人，请先调整人数'
  return ''
 })
 const phaseNames={joining:'正在建房',waiting:'等待开战',starting:'核对队伍中',running:'自动挑战中'}
 watch(ids,()=>{bid.value=false},{deep:true})
 watch(()=>props.party?.id,(id,old)=>{
- teams.value={}
  if(old&&old!==id){expanded.value=false;password.value='';createdId.value='';bid.value=false}
 })
 watch(()=>props.party?.phase,phase=>{if(phase==='running')password.value=''})
@@ -56,7 +51,6 @@ async function create(){
  if(props.party)createdId.value=props.party.id
 }
 function roomPassword(p:Party){
- if(luke)return props.createdRoom?.id===p.id?props.createdRoom.password:''
  return createdId.value===p.id?password.value:''
 }
 async function copyRoom(p:Party){
@@ -68,10 +62,9 @@ async function copyRoom(p:Party){
  }catch{ElMessage.warning('浏览器未允许复制，请手动分享房名和密码')}
 }
 async function begin(p:Party){
- const body={partyId:p.id,rosterVersion:p.revision,confirm:true,
-  teams:Object.fromEntries(p.players.map((m,i)=>[m.id,side(m,i)]))}
+ const body={partyId:p.id,rosterVersion:p.revision,confirm:true}
  const note=dungeon?'将自动连刷，消耗体力和所需门票。'+(p.autoPotion?'托管账号可自动用药。':'')
-  :luke?(p.useAntuen===false?'通关不使用安图恩次数。':'通关将使用安图恩次数。'):p.bid?'第二个托管账号每件最多出价 1 经验。':'仅记录拍卖，不自动出价。'
+  :p.bid?'第二个托管账号每件最多出价 1 经验。':'仅记录拍卖，不自动出价。'
  try{await confirmAction('确认以当前 '+p.players.length+' 人名单开战？'+note,'开始攻打')}
  catch{return}
  await props.apply('begin-room',body)
@@ -85,7 +78,7 @@ async function begin(p:Party){
     <span>{{party.name}} · {{party.players.length}} / {{party.capacity}} 人</span>
     <span class="fr-state">{{phaseNames[party.phase]}}</span>
    </template>
-   <template v-else-if="!luke">
+   <template v-else>
     <span>托管账号建房，邀请官网玩家加入后手动开始</span>
     <el-button class="fr-end" :disabled="disabled&&!expanded" @click="toggle">
      {{expanded?'收起':'创建组队房间'}}<component :is="expanded?ChevronUp:ChevronDown"/>
@@ -124,7 +117,6 @@ async function begin(p:Party){
    </div>
    <div class="fr-note">
     <template v-if="dungeon">2–4 人同房连刷。官网玩家请自行补充体力和门票，每轮如需准备请在官网点击。</template>
-    <template v-else-if="luke">房间最多 8 人（含房主和官网队友）。通关{{party?.useAntuen===false?'不使用':'使用'}}安图恩次数。开战前可为其他成员分队。</template>
     <template v-else>困难挑战 · 3 人同队。官网玩家请在开战后开启跟随，结算时自行竞拍。</template>
    </div>
    <div v-if="party" class="fr-players">
@@ -132,12 +124,6 @@ async function begin(p:Party){
      <strong><Crown v-if="m.host||m.captain"/>{{m.name}}</strong>
      <span>{{m.host?'房主 · ':''}}{{m.managed?'天台托管':'官网玩家'}}</span>
      <span v-if="party.phase==='waiting'" :class="{'fr-ok':m.ready}">{{m.ready?'已就绪':m.managed?'开战时自动准备':'未准备'}}</span>
-     <template v-if="luke">
-      <el-select v-if="!m.captain&&party.phase==='waiting'" :model-value="side(m,i)" @change="(v:Side)=>teams[m.id]=v">
-       <el-option value="light" label="光队"/><el-option value="dark" label="暗队"/>
-      </el-select>
-      <span v-else>{{side(m,i)==='light'?'光队':'暗队'}}{{m.captain?'长':''}}</span>
-     </template>
     </div>
    </div>
    <div v-if="!party" class="fr-line">

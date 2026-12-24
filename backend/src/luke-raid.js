@@ -127,6 +127,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
       results:state.results || [],
       teamSizes: state.teamSizes ?? defaultSizes(),
       running: !!run && !["complete", "failed", "stopped"].includes(run.phase),
+      canLeave: !!active.get(run?.id)?.canLeave,
       canResume: !!active.get(run?.id)?.canSync,
       canRelease: run?.startSent === false,
       run: run ? {
@@ -471,7 +472,14 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     const run = currentRun(user.id);
     if (!run || (input.runId && input.runId !== run.id)) throw Error("房间已变化，请刷新状态");
     const session = active.get(run.id);
-    if (action === "stop" && run.phase === "running" && session) {
+    if (action === "leave-room") {
+      if (input.runId !== run.id || !["running","paused"].includes(run.phase) || !session?.canLeave)
+        throw Error("当前无法退出，请刷新并核对本次房间");
+      if (await session.leave()) {
+        release(run.id);
+        refreshEntries(user).catch(e => logger?.warn("lukeRaid",errorMessage(e)));
+      }
+    } else if (action === "stop" && run.phase === "running" && session) {
       await session.pause();
     } else if (action === "refresh" && session?.canSync) {
       await session.sync();

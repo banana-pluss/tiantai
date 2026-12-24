@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import FreeRoom,{type Party} from './FreeRoom.vue'
+import LukeRoom,{type LukeParty} from './LukeRoom.vue'
 import RaidAccounts from './RaidAccounts.vue'
 import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
-import {Sun,Moon,Settings2,Crown,Users,RefreshCw,Plus,Trash2,Play,Pause,ShieldCheck,Route,Clock3} from 'lucide-vue-next'
+import {Sun,Moon,Settings2,Crown,Users,RefreshCw,Plus,Trash2,Play,ShieldCheck,Route,Clock3} from 'lucide-vue-next'
 import {ElMessage,ElMessageBox,ElRadioButton,ElRadioGroup,ElTag} from 'element-plus'
 import {preview,request,message} from './core'
 
@@ -19,10 +19,12 @@ type Member={linked?:boolean;entry:Entry|null;quota:string;id:string;username:st
 type Node={id:string;name:string;owner:string;status:string;cleared:boolean}
 type Run={mode:Mode;useAntuen:boolean;difficulty?:Difficulty;id:string;phase:string;message:string;roomId:string;roomName:string;startedAt:number;updatedAt:number;error?:{stage:string;message:string;at:number}|null;members:{id:string;name:string;team:string;captain:boolean;status:string}[];nodes:Node[]}
 type Pool=Config & {choices?:{id:string;name:string;username:string}[];presets:Preset[];members:Member[]}
-type View=Pool & {free:Pool;party?:Party;results:Result[];refreshing:boolean;teamSizes:{light:number;dark:number};running:boolean;canResume:boolean;canRelease:boolean;run:Run|null;history:{at:number;message:string;level:string}[]}
+type View=Pool & {free:Pool;party?:LukeParty;canLeave?:boolean;results:Result[];refreshing:boolean;teamSizes:{light:number;dark:number};running:boolean;canResume:boolean;canRelease:boolean;run:Run|null;history:{at:number;message:string;level:string}[]}
 const view=ref<View>({free:{members:[],presets:[]},presets:[],results:[],refreshing:false,members:[],teamSizes:{light:4,dark:4},running:false,canResume:false,canRelease:false,run:null,history:[]})
 const tab=ref<Mode>('free'),free=computed(()=>tab.value==='free')
 const data=computed(()=>free.value?{...view.value,...view.value.free}:view.value)
+const showRoom=computed(()=>view.value.running&&view.value.run?.mode===tab.value)
+const leaving=ref(false)
 const modeName=computed(()=>free.value?'自由组队':'固定队伍')
 const drafts=ref<Record<Mode,Config & {presetId?:string}>>({free:{},fixed:{}})
 const draft=computed(()=>drafts.value[tab.value])
@@ -83,7 +85,7 @@ function switchTab(mode:Mode){
 }
 const phaseText=computed(()=>{
  const p=data.value.run?.phase
- return !p?'尚未开始':({waiting:'等待组队',connecting:'连接账号',creating:'创建房间',joining:'邀请队员',assigning:'分配队伍',readying:'等待队员准备',starting:'启动攻坚',running:'自动推进中',paused:'已暂停，等待核对',complete:'攻坚已完成',failed:'攻坚未完成',stopped:'已停止'} as Record<string,string>)[p]||p
+ return !p?'尚未开始':({waiting:'等待组队',connecting:'连接账号',creating:'创建房间',joining:'邀请队员',assigning:'分配队伍',readying:'等待队员准备',starting:'启动攻坚',running:'自动推进中',leaving:'正在退出房间',paused:'已暂停，等待核对',complete:'攻坚已完成',failed:'攻坚未完成',stopped:'已停止'} as Record<string,string>)[p]||p
 })
 function dateText(at:number){return at?new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(at):''}
 async function load(sync=false){
@@ -102,7 +104,7 @@ async function load(sync=false){
 async function act(action:string,input:Record<string,unknown>={}){
  if(working.value||preview.value)return
  epoch++
- working.value=true;error.value=''
+ working.value=true;leaving.value=action==='leave-room';error.value=''
  try{
   const keepDraft=dirty.value&&(free.value||!['team-sizes','load-team'].includes(action))
   const next=await request<View>('luke-raid',{action,mode:tab.value,runId:data.value.run?.id,...input})
@@ -120,10 +122,13 @@ async function act(action:string,input:Record<string,unknown>={}){
   if(action==='delete-team')presetId.value=''
   if(action==='start'||action==='open-room')resultId.value=''
   const tips:Record<string,string>={'open-room':'正在建房','begin-room':'正在核对分队','cancel-room':'正在取消组队',start:'攻坚流程已启动',stop:'路线已暂停',resume:'已同步并继续',refresh:'房间状态已同步','auto-assign':'已按可用账号重新分组'}
-  ElMessage.success(tips[action]||'设置已保存')
+  if(action==='leave-room'){
+   if(next.run?.phase==='stopped')ElMessage.success('已退出房间')
+   else ElMessage.warning(next.run?.message||'请核对官网退房状态')
+  }else ElMessage.success(tips[action]||'设置已保存')
   return true
  }
- catch(e){error.value=message(e);ElMessage.error(error.value)}finally{working.value=false;await load()}
+ catch(e){error.value=message(e);ElMessage.error(error.value)}finally{working.value=false;leaving.value=false;await load()}
 }
 function openAdd(){form.value={username:'',password:'',displayName:''};dialog.value=true}
 async function add(){
@@ -225,8 +230,10 @@ onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
   另一页有进行中的攻坚，请先处理当前房间。
   <el-button @click="switchTab(data.run!.mode)">查看当前房间</el-button>
  </div>
- <FreeRoom v-if="data.party" v-show="free" kind="luke" :party="data.party" :created-room="createdRoom" :members="view.free.members" :disabled="!editable" :busy="working||preview" :apply="act"/>
- <div v-if="!free||!data.party" class="lr-layout">
+ <LukeRoom v-if="view.running&&view.run" v-show="showRoom" :key="view.run.id" :run="view.run" :party="view.party"
+  :created-room="createdRoom" :busy="working||preview" :leaving="leaving" :can-leave="!!view.canLeave"
+  :can-resume="view.canResume" :apply="act" @pause="pause"/>
+ <div v-if="!showRoom" class="lr-layout">
   <div class="lr-presets">
    <div class="lr-run-title">
     <h3>{{free?'托管账号':'固定队员'}} <el-tag :type="roster.length>8?'danger':'primary'">{{roster.length}} / 8 人</el-tag></h3>
@@ -293,7 +300,7 @@ onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
    <el-button v-else type="primary" :loading="working" :disabled="!ready" @click="start"><Play/>创建{{difficultyName(difficulty)}}房间并攻坚</el-button>
   </div>
  </div>
- <div v-if="!free" class="lr-team-settings">
+ <div v-if="!free&&!showRoom" class="lr-team-settings">
   <label>光队人数<el-input-number v-model="sizes.light" :min="1" :max="7" :disabled="!editable"/></label>
   <label>暗队人数<el-input-number v-model="sizes.dark" :min="1" :max="7" :disabled="!editable"/></label>
   <span>自动分组 {{sizes.light+sizes.dark}} / 8 人 · 可分组 {{eligible}} 人</span>
@@ -301,11 +308,11 @@ onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
   <el-button type="primary" plain :disabled="!editable||dirty||data.refreshing||sizes.light+sizes.dark>8||eligible<sizes.light+sizes.dark" @click="act('auto-assign')">自动分组并指定队长</el-button>
   <p v-if="sizes.light+sizes.dark>8||dirty" class="lr-hint">{{sizes.light+sizes.dark>8?'房间最多 8 人，请调整分组人数。':'请先保存人数，再添加账号或自动分组。'}}</p>
  </div>
- <div class="lr-rules">
+ <div v-if="!showRoom" class="lr-rules">
   <span><Clock3/>周二、周四、周日开放 · 每日 1 次 · 每周 3 次</span>
   <span>开战前复查资格，安图恩次数不足只影响额外奖励。</span>
  </div>
- <div v-if="data.members.length" class="lr-unassigned">
+ <div v-if="data.members.length&&!showRoom" class="lr-unassigned">
   <b>{{modeName}}账号 · {{data.members.length}} 个</b>
   <div v-for="m in data.members" :key="m.id" class="lr-member">
    <div class="lr-member-name"><b>{{m.displayName}}</b><small>{{m.username}} · {{m.linked?'天台账号':'单独录入'}} · Lv.{{m.entry?.level||m.level||'?'}}</small></div>
@@ -329,12 +336,10 @@ onBeforeUnmount(()=>{disposed=true;epoch++;clearTimeout(timer)})
   <div v-if="data.run?.nodes?.length" class="lr-nodes"><span v-for="node in data.run.nodes" :key="node.id" :class="{done:node.cleared}">{{node.cleared?'✓':'•'}} {{node.name}}</span></div>
   <div v-if="data.running&&data.run?.mode===tab" class="lr-start">
    <div class="lr-actions">
-    <el-button v-if="data.run?.phase==='paused'&&data.canResume" type="primary" :loading="working" :disabled="preview" @click="act('resume')"><Play/>继续自动路线</el-button>
-    <el-button v-if="data.run?.phase==='running'" type="warning" plain :disabled="preview||working" @click="pause"><Pause/>暂停自动路线</el-button>
     <el-button v-if="data.canResume" :disabled="preview||working" @click="act('refresh')"><RefreshCw/>查询房间状态</el-button>
     <el-button v-if="data.run?.phase==='paused'" type="warning" plain :disabled="preview||working" @click="acknowledgeEnded">官网已结束，归档记录</el-button>
     <el-button v-if="data.run?.phase==='paused'&&(!data.run.roomId||data.canRelease)" type="warning" plain :disabled="preview||working" @click="acknowledgeNoRoom">已核对未开战，解除预占</el-button>
-    <el-tag v-if="data.run?.phase==='paused'&&!data.canResume" type="warning">远征连接已结束，请先核对官网记录</el-tag>
+    <el-tag v-if="data.run?.phase==='paused'&&!data.canResume&&!data.canLeave" type="warning">远征连接已结束，请先核对官网记录</el-tag>
    </div>
   </div>
   <details v-if="data.history.length"><summary>最近操作记录</summary>

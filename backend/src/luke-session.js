@@ -20,6 +20,8 @@ export function raidSession({ members, run, connect, update, finish, now, party,
   const playback = new Set();
   const roomId = () => ({ roomId: room?.id });
   let room, failure, closed = false, paused = false, started = false, startSent = false;
+  let exitRequested = false, leaving = false, disbanded = false;
+  const departed = new Set();
   let waiting, poll, scheduled, driving = false, dirty = false;
   let latest, received = 0, serverNow = 0, lastServerTime = 0;
   let pending = run.pendingActions || {};
@@ -29,6 +31,8 @@ export function raidSession({ members, run, connect, update, finish, now, party,
   const connected = () => !closed && sockets.size === members.filter(m=>!m.guest).length && [...sockets.values()].every(s => s.connected);
   const active = () => started && !ending && connected() && !paused && !failure;
   const matches = p => !p?.roomId || sameId(p.roomId,room?.id);
+  const canLeave = () => started && !closed && !ending && !leaving && !!room?.id &&
+    members.some(m => !m.guest && !departed.has(m.id) && sockets.get(m.id)?.connected);
   function guard() {
     party?.guard();
     if (failure) throw failure;
@@ -63,13 +67,71 @@ export function raidSession({ members, run, connect, update, finish, now, party,
     await update({ phase: "paused", message: error ? errorMessage(error) : "路线已暂停，继续时将先同步官网状态" }, true);
   }
   function fault(error) {
-    if (closed || ending) return;
+    if (closed || ending || exitRequested) return;
     if (failure) {
       waiting?.reject(Error(errorMessage(error)));
       return;
     }
     const reason = recordFailure(error);
     if (started) pause(reason).catch(() => close());
+  }
+  // A disconnect is not proof of leaving. Keep sockets open for the server reply.
+  async function leaveMember(m) {
+    const socket = sockets.get(m.id);
+    if (departed.has(m.id) || disbanded || !socket?.connected || closed || ending) return;
+    await new Promise(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        for (const [event,handler] of events) socket.off(event,handler);
+        resolve();
+      };
+      const left = p => {
+        if (!matches(p) || (p?.userId != null && !sameId(p.userId,m.userId))) return;
+        if (p?.success !== false) departed.add(m.id);
+        done();
+      };
+      const closedRoom = p => {
+        if (!matches(p)) return;
+        disbanded = true;
+        done();
+      };
+      const rejected = p => { if (matches(p)) done(); };
+      const events = [
+        ["game_left_room",left], ["game_room_closed",closedRoom], ["game_room_disbanded",closedRoom],
+        ["game_error",rejected], ["raid_error",rejected], ["disconnect",done]
+      ];
+      const timer = setTimeout(done,4000);
+      for (const [event,handler] of events) socket.on(event,handler);
+      try { socket.emit("game_leave_room",{...roomId(),userId:m.userId}); }
+      catch { done(); }
+    });
+  }
+  async function leave() {
+    check(canLeave(), "当前无法退出，请核对官网房间");
+    leaving = true;
+    exitRequested = true;
+    paused = true;
+    clearInterval(poll);
+    clearTimeout(scheduled);
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+    try {
+      await update({phase:"leaving",message:"已停止自动推进，正在退出房间"},true);
+      const managed = members.filter(m=>!m.guest);
+      await Promise.all(managed.filter(m=>m!==host).map(leaveMember));
+      await leaveMember(host);
+      // A definitive settlement arriving during exit takes precedence.
+      if (ending || closed) return false;
+      const missing = disbanded ? [] : managed.filter(m=>!departed.has(m.id));
+      if (missing.length) {
+        const names = missing.map(m=>m.displayName).join("、");
+        await update({phase:"paused",message:"退房未确认，请在官网核对：" + names},true);
+        return false;
+      }
+      await update({phase:"stopped",message:"托管账号已退出房间，保留本场参战记录",
+        completedAt:now(),pendingActions:{},error:null},true);
+      return true;
+    } finally { leaving = false; }
   }
   function signal() {
     if (waiting?.ready()) waiting.resolve();
@@ -115,7 +177,7 @@ export function raidSession({ members, run, connect, update, finish, now, party,
     resultTimer = setTimeout(() => settle(finalMap.outcome,finalMap.state),10000);
   }
   function onReplay(member, socket, battle) {
-    if (!startSent || closed || !battle?.runId || !matches(battle)) return;
+    if (!startSent || closed || exitRequested || !battle?.runId || !matches(battle)) return;
     if (battle.squadIds?.length && !battle.squadIds.includes(member.team)) return;
     if (!battle.completed && !battle.failed) return;
     const key = member.id + ":" + battle.runId;
@@ -171,7 +233,7 @@ export function raidSession({ members, run, connect, update, finish, now, party,
     socket.on("luke_room_battle_started", p => onReplay(member,socket,p));
     for (const event of ["raid_prepare","raid_sync_state","luke_raid_state","luke_room_resolved"]) {
       socket.on(event, payload => {
-        if (!startSent || closed || !matches(payload)) return;
+        if (!startSent || closed || exitRequested || !matches(payload)) return;
         rewards.collect(payload);
         const replays = raidSnapshot(payload)?.activeBattleReplays || payload?.activeBattleReplays;
         if (Array.isArray(replays)) for (const b of replays) onReplay(member,socket,{serverNow:payload.serverNow,...b});
@@ -267,7 +329,7 @@ export function raidSession({ members, run, connect, update, finish, now, party,
     if (!changed && !plan.commands.length && JSON.stringify(next) === JSON.stringify(pending)) return;
     await update({ nodes, pendingActions:next, message }, !!plan.commands.length);
     pending = next;
-    if (closed) return;
+    if (closed || exitRequested) return;
     if (!active() || snapshot !== latest) {
       // A newer map arrived during persistence. Discard only commands not yet sent.
       for (const {team,node} of plan.commands) delete pending[node.id + ":" + team];
@@ -410,8 +472,9 @@ export function raidSession({ members, run, connect, update, finish, now, party,
     await prepare();
   }
   return {
-    start, sync, pause, close, party,
-    get canSync() { return started && !ending && connected(); },
+    start, sync, pause, close, leave, party,
+    get canLeave() { return canLeave(); },
+    get canSync() { return started && !ending && !exitRequested && connected(); },
     get created() { return createSent; },
     get startSent() { return startSent; },
     get closed() { return closed; }
