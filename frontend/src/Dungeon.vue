@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import FreeRoom,{type Party} from './FreeRoom.vue'
+import {dungeonGroups} from './dungeonGroups'
 import {computed,onMounted,onBeforeUnmount,ref} from 'vue'
 import {Castle,Users,Play,Plus,Save,Trash2,RefreshCw,Crown,Clock3,History,Square} from 'lucide-vue-next'
 import {ElMessage} from 'element-plus'
 import {preview,request,message,confirmAction,fmt} from './core'
 
 type Entry={locked?:boolean;error?:string;remaining?:number;daily?:number|null;cost?:number;tickets?:number|null;ticketCost?:number}
-type Status={entries?:Record<string,Entry>;at:number;error?:string;energyError?:string;stamina?:number;cap?:number}
+type Status={entries?:Record<string,Entry>;at:number;isPremium?:boolean|null;error?:string;energyError?:string;stamina?:number;cap?:number}
 type Member={id:string;name:string;username:string;private?:boolean;ready:boolean;status?:Status}
 type Team={id?:string;name:string;roomName?:string;defaultRoom?:string;members:string[];type:string;difficulty:string;time:string;enabled:boolean;autoPotion?:boolean}
 type Result={round:number;type?:string;at:number;floors:number|null;died:boolean;rewards:{name:string;items:string[];reported:boolean}[]}
@@ -20,6 +21,15 @@ const form=ref({username:'',password:'',name:''})
 const locked=computed(()=>!!(preview.value||saving.value||data.value?.active||data.value?.review))
 const latest=computed(()=>data.value?.history[0])
 const member=(id:string)=>data.value?.members.find(m=>m.id===id)
+const allowOthers=ref(false)
+const plan=computed(()=>dungeonGroups(pool.value.filter(id=>member(id)?.ready),size.value,
+ id=>member(id)?.status?.isPremium===true,allowOthers.value))
+function membership(m?:Member){
+ if(!m?.ready)return '未就绪'
+ if(m.status?.isPremium===true)return '会员'
+ if(m.status?.isPremium===false)return '非会员'
+ return data.value?.refreshing?'查询中':'会员未确认'
+}
 const label=(m:Member)=>m.name+' · '+m.username+(m.private?'（秘境）':'')+(!m.ready?' · 未就绪':'')
 const summary=(r:Log)=>r.team+' · '+data.value?.types[r.type]+' / '+data.value?.difficulties[r.difficulty]
 const prompt='会消耗队员的次数和体力，深渊类还会消耗门票。开启自动用药后可消耗背包药水，不会购买。'
@@ -90,14 +100,12 @@ function add(members:string[]=[]){
  dirty.value=true
 }
 function group(){
- const list=[...pool.value]
- if(list.length<2)return ElMessage.warning('请至少选择两名队员')
- while(list.length>=2){
-  const n=list.length===size.value+1&&size.value>2?size.value-1:size.value
-  add(list.splice(0,n))
- }
- pool.value=list;tab.value=0
- if(list.length)ElMessage.info('最后一人保留在候选列表')
+ if(locked.value||data.value?.refreshing)return
+ const {groups,rest}=plan.value
+ if(!groups.length)return
+ for(const ids of groups)add(ids)
+ pool.value=rest;tab.value=0;allowOthers.value=false
+ if(rest.length)ElMessage.info('已生成 '+groups.length+' 队，剩余 '+rest.length+' 人保留在候选列表')
 }
 function captain(t:Team,key:string){
  t.members=[key,...t.members.filter(k=>k!==key)];dirty.value=true
@@ -159,9 +167,10 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
      </label>
      <label><span><Crown/>队长</span>
       <el-select :model-value="t.members[0]" :disabled="locked||!t.members.length" placeholder="先选择成员" @change="(k:string)=>captain(t,k)">
-       <el-option v-for="k in t.members" :key="k" :value="k" :label="member(k)?.name||'账号已移除'"/>
+       <el-option v-for="k in t.members" :key="k" :value="k" :label="(member(k)?.name||'账号已移除')+' · '+membership(member(k))"/>
       </el-select>
      </label>
+     <small v-if="t.members.length&&!data.refreshing&&member(t.members[0])?.status?.isPremium!==true" class="rule">队长会员资格未确认或非会员，非开放日可能无法建房。</small>
      <div class="pair">
       <label>秘境类型<el-select v-model="t.type" :disabled="locked" @change="changeType(t)">
        <el-option v-for="(v,k) in data.types" :key="k" :value="k" :label="v"/>
@@ -191,15 +200,26 @@ onBeforeUnmount(()=>{version++;clearInterval(timer)})
    </div>
   </template>
   <template v-else-if="tab===1">
-   <p class="hint">已有游戏账号沿用各自的出口。单独录入的账号仅用于本模块，使用面板用户默认出口。按勾选顺序分组，首位是队长，分组后请保存。</p>
+   <p class="hint">每队优先安排一名会员当队长，再按勾选顺序补齐队员。新队伍会追加到「我的队伍」，调整后请保存。已有账号沿用各自的出口，单独录入的账号使用面板用户默认出口。</p>
    <div class="toolbar">
     <el-button :disabled="locked" @click="pool=data.members.filter(m=>m.ready).map(m=>m.id)">全选可用账号</el-button>
-    <el-button @click="pool=[]">清空</el-button>
+    <el-button @click="pool=[];allowOthers=false">清空</el-button>
     <select v-model.number="size" aria-label="每队人数"><option v-for="n in [2,3,4]" :key="n" :value="n">每队 {{n}} 人</option></select>
-    <el-button type="primary" :disabled="locked||pool.length<2" @click="group">生成队伍（{{pool.length}}）</el-button>
+    <el-button type="primary" :disabled="locked||data.refreshing||!plan.groups.length" @click="group">生成队伍（{{pool.length}}）</el-button>
+   </div>
+   <div v-if="pool.length" class="budget">
+    <b v-if="data.refreshing">正在查询官网会员资格，查询完成后可分组</b>
+    <template v-else>
+     <b>已选会员 {{plan.eligible}} 人 · 可生成 {{plan.groups.length}} 队 · 剩余 {{plan.rest.length}} 人</b>
+     <div v-if="plan.shortage" class="toolbar">
+      <span>还缺 {{plan.shortage}} 名会员队长</span>
+      <el-checkbox v-model="allowOthers" :disabled="locked">全员开放日允许其他账号补位当队长</el-checkbox>
+     </div>
+    </template>
    </div>
    <div class="roster"><div v-for="m in data.members" :key="m.id" class="person">
     <el-checkbox :model-value="pool.includes(m.id)" :disabled="locked||!m.ready" @change="(on:unknown)=>pick(m.id,!!on)">{{label(m)}}</el-checkbox>
+    <small class="membership" :class="{premium:m.status?.isPremium}"><Crown v-if="m.status?.isPremium"/> {{membership(m)}}</small>
     <button v-if="m.private" class="link danger" :disabled="locked" @click="act('remove',{id:m.id},'确定移除秘境账号「'+m.name+'」？')">移除</button>
     <strong class="resources">{{m.ready?resource(m.status):'账号未就绪'}}</strong>
     <div v-if="m.status?.entries" class="quotas">
@@ -248,6 +268,7 @@ label{display:grid;gap:7px;color:var(--soft);margin-top:15px;font-size:13px}.pai
 .schedule,.round{border-top:1px solid var(--line);padding-top:14px;margin-top:16px}
 input,select{color:var(--ink);background:var(--el-bg-color);border:1px solid var(--line);border-radius:8px;padding:7px;font:inherit}
 .person{padding:10px 15px;justify-content:space-between}.person .el-checkbox{max-width:100%}.person :deep(.el-checkbox__label){overflow:hidden;text-overflow:ellipsis}
+.person .membership.premium{color:var(--brand);background:var(--light);padding:3px 8px;border-radius:8px;font-weight:600}
 .budget,.quotas{background:var(--light);padding:12px;border-radius:12px;font-size:13px}.budget{margin-top:14px}.budget>b,.resources{color:var(--brand)}
 .balance{margin-top:9px;border-top:1px solid var(--line);padding-top:8px;overflow-wrap:anywhere}.balance strong{margin-right:8px}
 .balance small,.rule,.quotas small{display:block;line-height:1.6}.potion{margin-top:10px}.resources,.quotas{width:100%;overflow-wrap:anywhere}.resources{font-size:14px}

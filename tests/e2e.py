@@ -101,7 +101,7 @@ const now=Date.now;
 Date.now=()=>Math.floor(now()/86400000)*86400000+now()%3600000;
 ApiClient.prototype.request=async function(method,path,o){
  const token=this.signer.token;
- if(method==="GET"&&path==="/user/profile")return {data:{user:{id:Number(token.slice(3)),username:token}}};
+ if(method==="GET"&&path==="/user/profile")return {data:{user:{id:Number(token.slice(3)),username:token,isPremium:token==="acc3"}}};
  if(method==="GET"&&path==="/qpet/furnace/shop")return {data:{level:100,isOpen:true,dailyLimit:1,dailyRemaining:1}};
  if(method==="GET"&&path==="/qpet/raid/bean-status")return {data:{level:100,lukeEntry:{isOpen:true,dailyLimit:1,dailyUsed:0,weeklyLimit:3,weeklyUsed:1}}};
  if(method==="GET"&&path==="/qpet/character")return {data:{stamina:35,max_stamina:300}};
@@ -350,9 +350,10 @@ ApiClient.prototype.request=async function(method,path,o){
      pg.get_by_text('自动分组',exact=True).click()
      pg.locator('.dungeon .resources').filter(has_text='体力 35 / 300 · 深渊票 29').first.wait_for()
      assert '可打 2 次' in pg.locator('.dungeon .quotas').first.inner_text()
-     pg.locator('.dungeon .person .el-checkbox').nth(0).click()
-     pg.locator('.dungeon .person .el-checkbox').nth(1).click()
-     pg.locator('.dungeon .person .el-checkbox').nth(2).click()
+     pg.locator('.dungeon .person').filter(has_text='acc3').locator('.premium').wait_for()
+     for account in ['acc2','acc4','acc3']:
+      pg.locator('.dungeon .person .el-checkbox').filter(has_text=account).click()
+     pg.get_by_text('已选会员 1 人 · 可生成 1 队 · 剩余 0 人',exact=True).wait_for()
      pg.get_by_text('生成队伍（3）',exact=True).click()
      pg.wait_for_selector('.dungeon .team')
      assert '3 / 4' in pg.locator('.dungeon .team').inner_text()
@@ -364,6 +365,7 @@ ApiClient.prototype.request=async function(method,path,o){
      with pg.expect_response(lambda r:'/api/dungeon' in r.url and r.request.method=='POST') as raid:
       pg.click('#saveDungeon')
      assert raid.value.ok and raid.value.json()['teams'][0]['difficulty']=='brave'
+     assert raid.value.json()['teams'][0]['members']==['game:acc3','game:acc2','game:acc4']
      assert raid.value.json()['teams'][0]['autoPotion'] and raid.value.json()['teams'][0]['type']=='sequence'
      pg.reload()
      pg.wait_for_selector('.dungeon .team')

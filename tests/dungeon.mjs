@@ -18,15 +18,15 @@ test("daily limits and ticket cost",()=>{
   assert.throws(()=>quota(dungeon(null),"gold"),/剩余/);
 });
 
-async function fixture(){
+async function fixture(profiles){
   let time=Date.parse("2026-12-23T08:59:00+08:00"),db={},left=2,runs=0,fail=false,stale=false;
   const u={id:"a",enabled:true};
   const accounts=["a","b","c","d"].map((id,i)=>({id,name:id,username:id,owner:"a",mode:"ready",enabled:true,
-    signer:{token:"test-secret"},api:{network:{},get:async path=>path==="/user/profile"?{data:{id:i+1}}:path==="/qpet/character"?{stamina:100}:dungeon(left+i)}}));
+    signer:{token:"test-secret"},api:{network:{},get:async path=>path==="/user/profile"?(profiles?profiles(id):{data:{id:i+1}}):path==="/qpet/character"?{stamina:100}:dungeon(left+i)}}));
   const config={timer:false,now:()=>time,users:{findById:()=>u},networkForOwner:()=>({}),available:user=>user===u?accounts:[],
     storage:{globalDoc:()=>({readDocument:async()=>structuredClone(db),writeDocument:async x=>{db=structuredClone(x);}})},
     login:async()=>({user:{id:10},token:"test-secret"}),read:async()=>dungeon(left),
-    makeApi:()=>({get:async()=>({stamina:100})}),
+    makeApi:()=>({get:async path=>path==="/user/profile"&&profiles?profiles("extra"):{stamina:100}}),
     delay:async()=>{},room:async({save,members})=>{
       assert.equal(members[0].name,"a");
       assert(members.every(m=>m.token==="test-secret"));
@@ -42,6 +42,27 @@ async function fixture(){
     op:(action,data)=>service.operate(u,action,{revision:service.view(u).revision,...data}),
     async restart(){await service.stopAll();service=await dungeonService(config);}};
 }
+test("grouping reads membership for managed and private accounts and clears stale positives without losing quota",async()=>{
+  let expired=false;
+  const f=await fixture(id=>{
+    if(id==="c"||expired&&id==="a")throw Error("offline");
+    return {a:{data:{user:{isPremium:true}}},b:{data:{profile:{is_premium:"0"}}},
+      d:{data:{user:{id:4}}},extra:{data:{is_premium:"1"}}}[id];
+  });
+  await f.op("add",{username:"extra",password:"test-password"});
+  const refresh=async()=>{
+    await f.op("refresh");
+    while(f.view().refreshing)await new Promise(resolve=>setImmediate(resolve));
+    return f.view().members.map(m=>m.status);
+  };
+  const statuses=await refresh();
+  assert.deepEqual(statuses.map(x=>x.isPremium),[true,false,null,null,true]);
+  assert.ok(statuses.every(x=>x.entries.gold.remaining>0&&x.stamina===100));
+  expired=true;
+  assert.equal((await refresh())[0].isPremium,null);
+  assert.equal(f.runs,0);
+  assert(!JSON.stringify(f.view()).includes("test-"));
+});
 test("schedule fires once, mixed roster, one exhausted member stops team, restart and next day",async()=>{
   const f=await fixture();
   const v=await f.op("add",{username:"extra",password:"test-password"});

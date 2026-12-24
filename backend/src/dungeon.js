@@ -20,6 +20,16 @@ const blank=()=>({members:[],teams:[],revision:"",history:[]});
 const validTime=/^(?:[01]\d|2[0-3]):[0-5]\d$/;
 const count=x=>Number.isSafeInteger(x)&&x>=0;
 function check(ok,reason){if(!ok)throw Error(reason);}
+function profileOf(payload){
+  const data=payload?.data??payload;
+  return data?.user??data?.profile??data;
+}
+function membership(profile){
+  const value=profile?.isPremium??profile?.is_premium;
+  if(value===true||value===1||value==="1"||value==="true")return true;
+  if(value===false||value===0||value==="0"||value==="false")return false;
+  return null;
+}
 const clock=(day,time)=>Date.parse(day+"T"+time+":00+08:00");
 
 export function quota(payload,type){
@@ -131,18 +141,21 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
   function remember(user,key,username,status){
     if(!users.findById(user.id)||stopping)return;
     if(!snapshots.has(user.id))snapshots.set(user.id,new Map());
-    snapshots.get(user.id).set(key,{username,status:{...status,at:now()}});
+    const cache=snapshots.get(user.id),prior=cache.get(key);
+    // Stamina-only updates must not erase the last profile check. An
+    // explicit null from a failed refresh supersedes an old membership.
+    const isPremium=!status.error&&prior?.username===username?prior?.status.isPremium:null;
+    cache.set(key,{username,status:{isPremium,...status,at:now()}});
   }
   async function query(user,key,browse=false){
-    let m,payload;
+    let m,payload,profile;
     if(key.startsWith("game:")){
       const a=available(user).find(x=>"game:"+x.id===key);
       check(a?.api&&a.mode==="ready"&&a.enabled!==false&&a.signer?.token,"游戏账号已移除、停用或登录失效");
       check(!a.owner||users.findById(a.owner)?.enabled,"账号属主已停用");
       const api=a.api,network=api.network;
       const token=a.signer.token;
-      const raw=browse?null:await api.get("/user/profile");
-      const profile=raw?.data?.user??raw?.data;
+      if(!browse)profile=profileOf(await api.get("/user/profile"));
       const userId=profile?.id??profile?.userId??profile?.uid;
       check(browse||userId,"未确认游戏用户 ID");
       payload=await api.get("/qpet/dungeon/status");
@@ -159,15 +172,21 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
       m.api=makeApi(m,apiBase,logger);
     }
     const entries=inspect(payload);
+    if(browse){
+      // Private dungeon accounts may have renewed their login in read().
+      try{profile=profileOf(await m.api.get("/user/profile"));}
+      catch{profile=null;}
+    }
+    const status=browse||profile?{entries,isPremium:membership(profile)}:{entries};
     let current;
     try{current=await energy(m.api);}
     catch(e){
-      remember(user,key,m.username,{entries,energyError:"体力查询失败"});
+      remember(user,key,m.username,{...status,energyError:"体力查询失败"});
       if(!browse)throw e;
       return;
     }
     m.valid?.();
-    remember(user,key,m.username,{entries,...current});
+    remember(user,key,m.username,{...status,...current});
     return {...m,key,entries,...current};
   }
   function refreshRoster(user){
