@@ -171,6 +171,32 @@ label:not(.el-checkbox,.scope-label,.el-radio){font-size:13px;color:#505572;disp
 .login-form .el-input__wrapper{height:45px}
 .login-form .el-button{width:100%;height:45px;font-size:15px}
 .login-error{color:#cd4256;line-height:1.6;padding:6px 0;min-height:35px}
+.wr-panel h2 small{font-weight:400;margin-left:6px}
+.wr-actions{margin-top:0;gap:8px;justify-content:flex-end}
+.wr-stats{grid-template-columns:repeat(auto-fit,minmax(92px,1fr))}
+.wr-progress{margin:16px 0 4px;background:#f7f8fd;border:1px solid var(--line);border-radius:12px;padding:13px 16px}
+.wr-progress-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font-size:13px}
+.wr-progress-head b{font-size:14px;color:var(--ink)}
+.wr-progress-head span{color:var(--soft)}
+.wr-progress-head em{color:var(--brand);font-weight:600}
+.wr-progress-head small{margin-left:auto}
+.wr-progress .hint{margin:8px 0 0}
+.wr-bar{height:8px;border-radius:99px;background:#e6e8f3;overflow:hidden;margin-top:10px}
+.wr-bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#8977e8,#6a55dc);transition:width .35s ease}
+.wr-grid{grid-template-columns:repeat(auto-fit,minmax(190px,1fr));margin:16px 0 4px;gap:14px}
+.wr-grid label{font-size:13px}
+.wr-toolbar{flex-wrap:wrap;gap:10px;margin:14px 0 12px}
+.wr-toolbar small{margin-left:auto}
+.wr-table-wrap{overflow:auto;border:1px solid var(--line);border-radius:12px;max-height:540px}
+.wr-table th{position:sticky;top:0;z-index:1}
+.wr-table td,.wr-table th{padding:10px 12px}
+.wr-table th:first-child,.wr-table td:first-child{padding-left:16px}
+.wr-table td.wr-name{font-weight:600;color:var(--ink);max-width:220px;overflow:hidden;text-overflow:ellipsis}
+.wr-table td.wr-rate{font-weight:700;font-size:14px;font-variant-numeric:tabular-nums}
+.wr-rate.is-pass,.wr-table td.is-pass-text{color:#159573}
+.wr-rate.is-fail,.wr-table td.is-fail-text{color:#d24a61}
+.wr-rate.is-stale,.wr-table td.is-stale-text{color:#b07a1e}
+.wr-table td.is-muted{color:var(--muted)}
 .spin{animation:rotate 1s linear infinite}
 @keyframes rotate{to{transform:rotate(360deg)}}
 @media(min-width:961px){

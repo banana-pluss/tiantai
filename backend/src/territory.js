@@ -47,10 +47,13 @@ class WriteBudget {
 }
 
 export class TerritoryRunner {
-  constructor({ api, store, config, logger, pacer = null }) {
+  constructor({ api, store, config, logger, pacer = null, winRate = null }) {
     this.api = api;
     this.store = store;
     this.logger = logger;
+    /** 胜率库（可选）：开启胜率过滤后，攻打前按占领者昵称查本地胜率 */
+    this.winRate = winRate;
+    this.winRateSkipped = 0;
     this.cfg = {
       enabled: true,
       maps: ALL_MAPS,
@@ -67,6 +70,9 @@ export class TerritoryRunner {
       skipAttackWhenHasTerritory: true,
       contributionFilterEnabled: true,
       contributionMin: 90,
+      winRateFilterEnabled: false,
+      winRateMinPercent: 55,
+      winRateAllowUnknown: false,
       restEnabled: true,
       // openHourStart/openHourEnd 存的是「休战开始/休战结束」小时（默认 22:00~次日 07:00）
       openHourStart: 22,
@@ -115,6 +121,9 @@ export class TerritoryRunner {
       skipAttackWhenHasTerritory: this.cfg.skipAttackWhenHasTerritory !== false,
       contributionFilterEnabled: this.cfg.contributionFilterEnabled !== false,
       contributionMin: Number(this.cfg.contributionMin ?? 90),
+      winRateFilterEnabled: this.cfg.winRateFilterEnabled === true,
+      winRateMinPercent: Number(this.cfg.winRateMinPercent ?? 55),
+      winRateAllowUnknown: this.cfg.winRateAllowUnknown === true,
       restEnabled: this.cfg.restEnabled !== false,
       openHourStart: Number(this.cfg.openHourStart ?? 22),
       openHourEnd: Number(this.cfg.openHourEnd ?? 7),
@@ -131,7 +140,8 @@ export class TerritoryRunner {
     if (Array.isArray(partial.maps)) this.cfg.maps = partial.maps.map((item) => ({ name: item.name, slug: item.slug }));
     const keys = [
       "autoRegister", "skipAttackWhenHasTerritory", "contributionFilterEnabled",
-      "contributionMin", "restEnabled", "openHourStart", "openHourEnd",
+      "contributionMin", "winRateFilterEnabled", "winRateMinPercent", "winRateAllowUnknown",
+      "restEnabled", "openHourStart", "openHourEnd",
       "writeGapMs", "readGapMs", "detailTtlMs", "maxWritesPerMinute", "supplyEnabled", "supplyMaxAttempts",
     ];
     for (const key of keys) {
@@ -231,6 +241,7 @@ export class TerritoryRunner {
       let candidates = 0;
       let checked = 0;
       let writes = 0;
+      this.winRateSkipped = 0;
 
       for (const { map, slug, detail } of detailResults) {
         if (!detail) continue;
@@ -271,7 +282,7 @@ export class TerritoryRunner {
       }
       this.#resetRateLimit();
       const remain = Number.isFinite(overview.attacksRemaining) ? overview.attacksRemaining : "?";
-      this.lastSummary = `巡检完成：查 ${checked} 区 · 报名/攻打 ${registered} · 候选 ${candidates} · 写操作 ${writes} · 剩余次数 ${remain}${this.windowClosedPauseUntil > this.nowMs() ? " · 窗口关闭停火中" : ""}`;
+      this.lastSummary = `巡检完成：查 ${checked} 区 · 报名/攻打 ${registered} · 候选 ${candidates}${this.winRateSkipped ? ` · 胜率跳过 ${this.winRateSkipped}` : ""} · 写操作 ${writes} · 剩余次数 ${remain}${this.windowClosedPauseUntil > this.nowMs() ? " · 窗口关闭停火中" : ""}`;
       if (candidates > 0 || registered > 0) this.logger.info("territory", this.lastSummary);
       else this.logger.debug("territory", this.lastSummary);
       return Math.max(1000, this.cfg.scanIntervalMs - (Date.now() - started));
@@ -508,6 +519,18 @@ export class TerritoryRunner {
       if (slot.attackedTodayByMe || slot.attacked_today_by_me) return false;
       const mine = slot.is_mine === true || slot.mine === true || slot.occupier?.isMine === true || slot.occupier?.is_mine === true;
       if (mine) return false;
+      // 胜率过滤：有占领者时按昵称查本地胜率库；空地不适用
+      if (this.cfg.winRateFilterEnabled === true && this.winRate) {
+        const owner = this.#ownerName(slot).trim();
+        if (owner) {
+          const decision = this.winRate.decide(owner);
+          if (!decision.allowed) {
+            this.winRateSkipped += 1;
+            this.logger.debug("territory", `胜率过滤跳过 ${this.#slotName(slot)}（${owner}）：${decision.state === "fresh" ? `${decision.rate}% ≤ ${this.cfg.winRateMinPercent ?? 55}%` : decision.state === "stale" ? "记录已过期且未允许未知" : "无胜率记录且未允许未知"}`);
+            return false;
+          }
+        }
+      }
       if (noAttacks) return false;
       const attacked = this.state.attackedSlots || [];
       if (attacked.includes(this.#slotName(slot)) || attacked.includes(`slot:${this.#slotId(slot)}`)) return false;

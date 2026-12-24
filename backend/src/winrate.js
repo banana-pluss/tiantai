@@ -1,0 +1,693 @@
+import { createHash } from "node:crypto";
+import { errorMessage, readJson, writeJsonAtomic } from "./utils.js";
+import { prepareWinRateEngine, winRateWorkerCount, WINRATE_TRIALS } from "./winrate-engine.js";
+
+/** 九职业（与官网 getRanking(classId) 一致） */
+export const WIN_RATE_CLASSES = {
+  blade_master: "剑魂",
+  striker: "散打",
+  nen_master: "气功师",
+  berserker: "狂战士",
+  elementalist: "元素师",
+  crusader: "圣骑士",
+  asura: "阿修罗",
+  ranger: "漫游枪手",
+  launcher: "枪炮师",
+};
+
+/** 请求节奏：gap=相邻请求起跑最小间隔，concurrency=同时进行中的请求数上限 */
+export const WIN_RATE_SPEED_PRESETS = {
+  safe: { gap: 1600, concurrency: 1, label: "稳健 1.6s/次 · 1 并发" },
+  standard: { gap: 800, concurrency: 2, label: "标准 0.8s/次 · 2 并发" },
+  fast: { gap: 450, concurrency: 3, label: "快速 0.45s/次 · 3 并发" },
+};
+
+const DEFAULT_SETTINGS = {
+  speed: "standard",
+  workers: 0,
+  autoRefreshEnabled: false,
+  autoRefreshDays: 3,
+  autoRefreshCalc: true,
+  lastFullRefreshAt: 0,
+};
+
+function clampNumber(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function normalizeSettings(input = {}) {
+  const s = { ...DEFAULT_SETTINGS, ...(input && typeof input === "object" ? input : {}) };
+  return {
+    speed: Object.hasOwn(WIN_RATE_SPEED_PRESETS, s.speed) ? s.speed : "standard",
+    workers: Math.max(0, Math.min(4, Math.floor(Number(s.workers) || 0))),
+    autoRefreshEnabled: s.autoRefreshEnabled === true,
+    autoRefreshDays: (() => {
+      const n = Math.floor(Number(s.autoRefreshDays));
+      return Number.isFinite(n) && n >= 1 && n <= 14 ? n : 3;
+    })(),
+    autoRefreshCalc: s.autoRefreshCalc !== false,
+    lastFullRefreshAt: Math.max(0, Number(s.lastFullRefreshAt) || 0),
+  };
+}
+
+function defaultAccountState() {
+  return {
+    settings: normalizeSettings({}),
+    roster: { players: [], me: 0, meName: "", updated: 0 },
+    profiles: {},
+    scores: {},
+  };
+}
+
+function normalizeAccountState(raw) {
+  const base = defaultAccountState();
+  if (!raw || typeof raw !== "object") return base;
+  const roster = raw.roster && typeof raw.roster === "object" && Array.isArray(raw.roster.players)
+    ? {
+        players: raw.roster.players,
+        me: Number(raw.roster.me) || 0,
+        meName: String(raw.roster.meName || ""),
+        updated: Number(raw.roster.updated) || 0,
+      }
+    : base.roster;
+  return {
+    settings: normalizeSettings(raw.settings),
+    roster,
+    profiles: raw.profiles && typeof raw.profiles === "object" && !Array.isArray(raw.profiles) ? raw.profiles : {},
+    scores: raw.scores && typeof raw.scores === "object" && !Array.isArray(raw.scores) ? raw.scores : {},
+  };
+}
+
+/**
+ * 胜率库文档存储：全量 MySQL 模式下写入运行库 settings（label=winrate，加密），
+ * 文件模式写入 data 目录 winrate.json；与通知配置/熔炉/光暗等模块同一套路。
+ */
+export async function createWinRateStore({ storage = null, file, logger = null }) {
+  const target = storage?.globalDoc("winrate") ?? file;
+  let doc = await readJson(target, null);
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) doc = {};
+  if (!doc.accounts || typeof doc.accounts !== "object" || Array.isArray(doc.accounts)) doc.accounts = {};
+  let writing = Promise.resolve();
+  let dirty = false;
+  function markDirty() { dirty = true; }
+  function flush() {
+    const task = writing.catch(() => {}).then(async () => {
+      if (!dirty) return;
+      dirty = false;
+      try {
+        await writeJsonAtomic(target, doc);
+      } catch (error) {
+        dirty = true;
+        throw error;
+      }
+    });
+    writing = task.catch(() => {});
+    return task;
+  }
+  return {
+    doc,
+    state(accountId) {
+      if (!doc.accounts[accountId]) doc.accounts[accountId] = defaultAccountState();
+      else if (!doc.accounts[accountId].settings) doc.accounts[accountId] = normalizeAccountState(doc.accounts[accountId]);
+      return doc.accounts[accountId];
+    },
+    markDirty,
+    flush,
+    async remove(accountId) {
+      if (!Object.hasOwn(doc.accounts, accountId)) return;
+      delete doc.accounts[accountId];
+      dirty = true;
+      await flush();
+    },
+  };
+}
+
+const duelDecode = (value) => (typeof value === "string" ? JSON.parse(value) : value);
+
+function arrayField(value, field) {
+  const data = duelDecode(value);
+  if (!Array.isArray(data)) throw Error(field + "格式异常");
+  return data;
+}
+
+export function sha256Json(value) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/** 从 prepareBattle 的快照里抽取用于模拟的单方数据（与油猴版一致） */
+export function extractSide(data, isAttack, player) {
+  const raw = isAttack ? data.attacker : data.defender;
+  if (data.isPVE !== false || data.meridianScene !== "pvp_duel" || raw?.user_id !== player.id || raw.nickname !== player.name) {
+    throw Error("角色或场景已变化，请刷新职业榜");
+  }
+  const { user_id, nickname, level, str_attr, agi_attr, spd_attr, max_hp } = raw;
+  if (![max_hp, str_attr, agi_attr, spd_attr].every(Number.isFinite) || max_hp <= 0) throw Error("角色属性不完整");
+  const weapons = arrayField(raw.weapons, "武器").map((w) => {
+    if (typeof w === "string") return { name: w, enhance: 0, beads: [] };
+    const beads = arrayField(w.beads ?? [], "魂珠");
+    if (!w.name || beads.some((b) => !b?.type || !Number.isInteger(b.level))) throw Error("武器或魂珠不完整");
+    return { ...w, beads };
+  });
+  const fighter = { user_id, nickname, level, str_attr, agi_attr, spd_attr, max_hp, weapons, skills: arrayField(raw.skills, "技能") };
+  if (raw.meridian) {
+    const m = duelDecode(raw.meridian);
+    if (m.scene !== "pvp_duel") throw Error("紫府场景异常");
+    fighter.meridian = { ...m, slots: arrayField(m.slots, "紫府") };
+  }
+  if (raw.mercenarySnapshot) {
+    const m = duelDecode(raw.mercenarySnapshot);
+    if (m.scene !== "pvp_duel") throw Error("佣兵场景异常");
+    fighter.mercenarySnapshot = { ...m };
+    if (m.assist) fighter.mercenarySnapshot.assist = { ...m.assist, books: arrayField(m.assist.books, "天书") };
+  }
+  return {
+    fighter,
+    gang: (isAttack ? data.gangContext : data.defGangContext) ?? null,
+    mentor: (isAttack ? data.mentorContext : data.defMentorContext) ?? null,
+    equipment: (isAttack ? data.atkEquipCtx : data.defEquipCtx) ?? null,
+    ...(isAttack ? { marriage: data.marriageContext ?? null, classRaw: data.classRaw ?? null, realm: data.realmCtx ?? null } : {}),
+  };
+}
+
+export function battleInput(attacker, defender) {
+  return {
+    isPVE: false,
+    meridianScene: "pvp_duel",
+    attacker: attacker.fighter,
+    defender: defender.fighter,
+    gangContext: attacker.gang,
+    defGangContext: defender.gang,
+    mentorContext: attacker.mentor,
+    defMentorContext: defender.mentor,
+    atkEquipCtx: attacker.equipment,
+    defEquipCtx: defender.equipment,
+    marriageContext: attacker.marriage ?? null,
+    classRaw: attacker.classRaw ?? null,
+    realmCtx: attacker.realm ?? null,
+  };
+}
+
+/** 极简并发池：最多 concurrency 个 worker 并行处理 items；shouldAbort 返回 true 时尽快收手 */
+async function runPool(items, concurrency, worker, shouldAbort) {
+  let next = 0;
+  const size = Math.max(1, Math.min(Number(concurrency) || 1, items.length || 1));
+  const runners = [];
+  for (let i = 0; i < size; i += 1) {
+    runners.push((async () => {
+      while (true) {
+        if (shouldAbort?.()) return;
+        const index = next;
+        next += 1;
+        if (index >= items.length) return;
+        await worker(items[index], index);
+      }
+    })());
+  }
+  await Promise.all(runners);
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * 单个游戏账号的胜率库：职业榜 / 对战快照 / 离线千场 / 全量重抓 / 定时重抓 + 攻打时的胜率判定。
+ * 数据（名单、配置快照、胜率、设置）持久化在 winrate 文档（MySQL 或 winrate.json）。
+ */
+export class WinRateService {
+  constructor({ account, store, logger }) {
+    this.account = account;
+    this.store = store;
+    this.logger = logger;
+    this.data = store.state(account.id);
+    this.job = null;
+    this.stop = false;
+    this.progress = { label: "", done: 0, total: 0, message: "", reused: 0, startedAt: 0 };
+    this.nextSlotAt = 0;
+    this.engine = null;
+    this.engineReady = false;
+    this.engineError = "";
+    this.nameIndex = null;
+    this.flushCounter = 0;
+    this.lastFlushAt = 0;
+    this.autoRetryAt = 0;
+    this.startedAt = Date.now();
+  }
+
+  get settings() { return this.data.settings; }
+  get roster() { return this.data.roster; }
+  get profiles() { return this.data.profiles; }
+  get scores() { return this.data.scores; }
+
+  speedPreset() {
+    return WIN_RATE_SPEED_PRESETS[this.settings.speed] || WIN_RATE_SPEED_PRESETS.standard;
+  }
+
+  invalidate() { this.nameIndex = null; }
+
+  async persist(immediate = false) {
+    this.store.markDirty();
+    this.flushCounter += 1;
+    if (!immediate && this.flushCounter < 15 && Date.now() - this.lastFlushAt < 8000) return;
+    this.flushCounter = 0;
+    this.lastFlushAt = Date.now();
+    try {
+      await this.store.flush();
+    } catch (error) {
+      this.logger?.warn("winrate", `胜率数据写入失败（稍后重试）: ${errorMessage(error)}`);
+    }
+  }
+
+  #api() {
+    if (!this.account?.api || !this.account?.signer || this.account.hasSecrets === false) {
+      throw Error("游戏账号未登录或未启动，请先在面板「续登」后再操作胜率库");
+    }
+    return this.account.api;
+  }
+
+  /** 请求起跑排队：按当前节奏的间隔分配下一次请求的起跑时刻 */
+  #acquireSlot() {
+    const now = Date.now();
+    const at = Math.max(now, this.nextSlotAt);
+    this.nextSlotAt = at + this.speedPreset().gap;
+    const wait = at - now;
+    return wait <= 0 ? Promise.resolve() : sleep(wait);
+  }
+
+  async #request(task, label = "") {
+    await this.#acquireSlot();
+    if (this.stop) throw Error("已暂停");
+    const payload = await task(this.#api());
+    if (!payload || payload.success === false) {
+      throw Error(payload?.message || payload?.error || `${label || "官网接口"}未返回有效数据，请稍后重试`);
+    }
+    return payload.data !== undefined ? payload.data : payload;
+  }
+
+  // ---- 三个基础任务 ----
+
+  async jobRanks() {
+    const me = await this.#request((api) => api.get("/qpet/character", {}, { retries: 1, label: "胜率库-角色" }), "读取角色");
+    if (!me || !Number.isSafeInteger(Number(me.user_id))) throw Error("读取账号信息失败，请稍后重试");
+    const classEntries = Object.entries(WIN_RATE_CLASSES);
+    const preset = this.speedPreset();
+    this.progress.total = classEntries.length;
+    this.progress.label = `读取九职业榜（${preset.label}）`;
+    const rowsByClass = new Array(classEntries.length);
+    await runPool(classEntries, preset.concurrency, async ([cls, name], index) => {
+      if (this.stop) return;
+      const rows = await this.#request((api) => api.get("/qpet/ranking", { classId: cls }, { retries: 1, label: `胜率库-${name}榜` }), `${name}榜`);
+      if (!Array.isArray(rows) || !rows.length) throw Error(name + "榜暂不可用，已保留原名单");
+      rowsByClass[index] = { cls, name, rows };
+      this.progress.done += 1;
+    }, () => this.stop);
+    if (this.stop) return;
+    const players = [];
+    const ids = new Set();
+    for (const item of rowsByClass) {
+      if (!item) throw Error("职业榜数据不完整，已保留原名单");
+      const { cls, name, rows } = item;
+      for (const row of rows.slice(0, 50)) {
+        const id = row.user_id;
+        const rank = Number(row.rank_num);
+        if (!Number.isSafeInteger(id) || ids.has(id) || !row.pet_name || !Number.isInteger(rank) || rank < 1 || rank > 50) {
+          throw Error(name + "榜排名或身份异常，已保留原名单");
+        }
+        ids.add(id);
+        players.push({ id, rank, name: row.pet_name, cls, level: row.level });
+      }
+    }
+    const oldPlayers = Array.isArray(this.roster.players) ? this.roster.players.slice() : [];
+    for (const p of oldPlayers) {
+      if (!players.some((q) => q.id === p.id && q.name === p.name)) {
+        delete this.profiles[String(p.id)];
+        for (const values of Object.values(this.scores)) {
+          if (values && typeof values === "object") delete values[String(p.id)];
+        }
+      }
+    }
+    this.roster.players = players;
+    this.roster.me = Number(me.user_id);
+    this.roster.meName = String(me.nickname || "");
+    this.roster.updated = Date.now();
+    this.invalidate();
+    this.progress.message = `已更新职业榜 ${players.length} 人`;
+    this.logger?.info("winrate", `${this.progress.message}（未请求任何对战）`);
+    await this.persist(true);
+  }
+
+  async jobProfiles(full = false) {
+    const roster = this.roster;
+    if (!roster.me || !(roster.players || []).length) throw Error("名单为空：请先点「刷新职业榜」");
+    const me = await this.#request((api) => api.get("/qpet/character", {}, { retries: 1, label: "胜率库-角色" }), "读取角色");
+    const own = { id: me.user_id, name: me.nickname };
+    if (Number(own.id) !== Number(roster.me)) throw Error("读取账号已变化，请重新刷新职业榜");
+    if (own.name !== roster.meName) throw Error("角色名已变化，请重新刷新职业榜");
+    if (!Number.isFinite(Number(me.stamina)) || Number(me.stamina) < 10) throw Error("当前体力不足 10 点，未消耗道具");
+    const targets = roster.players.filter((p) => p.id !== own.id && (full || !this.profiles[String(p.id)]));
+    if (!targets.length) {
+      this.progress.message = full ? "名单里没有可抓取的对手，请先刷新职业榜" : "对手配置已齐全，可直接点「计算胜率」";
+      return { ok: 0, failed: 0, total: 0 };
+    }
+    try {
+      this.engine = this.engine || await prepareWinRateEngine();
+      this.engineReady = true;
+    } catch (error) {
+      this.engineError = errorMessage(error);
+      this.logger?.warn("winrate", `官网战斗引擎准备失败（稍后计算胜率时会重试）：${this.engineError}`);
+    }
+    const preset = this.speedPreset();
+    this.progress.total = targets.length;
+    this.progress.done = 0;
+    this.progress.label = `${full ? "全量重抓配置" : "读取对战配置"}（${preset.label}）`;
+    let failed = 0;
+    let okCount = 0;
+    let lastFail = "";
+    let fatal = null;
+    await runPool(targets, preset.concurrency, async (p) => {
+      if (fatal) return;
+      try {
+        const data = await this.#request(
+          (api) => api.post("/qpet/battle/prepare", { isNpc: false, targetUserId: p.id }, { timeoutMs: 20000, label: `胜率库-快照 ${p.name}` }),
+          "读取对战快照",
+        );
+        const stamp = Date.now();
+        const a = extractSide(data, true, own);
+        const d = extractSide(data, false, p);
+        const rows = [
+          { id: a.fighter.user_id, data: a, stamp, hash: sha256Json(a) },
+          { id: d.fighter.user_id, data: d, stamp, hash: sha256Json(d) },
+        ];
+        for (const row of rows) this.profiles[String(row.id)] = row;
+        this.invalidate();
+        okCount += 1;
+        this.progress.done += 1;
+        await this.persist();
+      } catch (error) {
+        if (this.stop) return;
+        lastFail = errorMessage(error);
+        if (/账号|体力|暂停|已切换|切换|未登录/.test(lastFail)) {
+          fatal = fatal || error;
+          return;
+        }
+        failed += 1;
+        this.progress.done += 1;
+      }
+    }, () => this.stop || !!fatal);
+    if (fatal) throw fatal;
+    if (this.stop) return { ok: okCount, failed, total: targets.length, stopped: true };
+    this.progress.message = full
+      ? `全量重抓完成：成功 ${okCount}/${targets.length}${failed ? `，失败 ${failed}（${lastFail}）` : ""}；未提交战斗结算`
+      : `配置已补齐：成功 ${okCount}，失败 ${failed}${failed ? `（${lastFail}）` : ""}；未提交战斗结算`;
+    this.logger?.info("winrate", this.progress.message);
+    await this.persist(true);
+    return { ok: okCount, failed, total: targets.length };
+  }
+
+  async jobCalc() {
+    const roster = this.roster;
+    const meId = Number(roster?.me);
+    const meProfile = this.profiles[String(meId)];
+    if (!meId || !meProfile) throw Error("缺少我的配置快照：请先点「补齐配置」或「全量重抓」");
+    this.engine = this.engine || await prepareWinRateEngine();
+    this.engineReady = true;
+    const defenders = (roster.players || []).filter((p) => p.id !== meId && this.profiles[String(p.id)]);
+    if (!defenders.length) throw Error("还没有任何对手配置，请先点「补齐配置」");
+    const myHash = meProfile.hash;
+    let values = this.scores[String(meId)];
+    if (!values || typeof values !== "object") values = {};
+    this.scores[String(meId)] = values;
+    const concurrency = winRateWorkerCount(this.settings.workers);
+    this.progress.total = defenders.length;
+    this.progress.done = 0;
+    this.progress.reused = 0;
+    this.progress.label = `离线计算（${concurrency} 并发 · 每组 ${WINRATE_TRIALS} 场）`;
+    let fatal = null;
+    await runPool(defenders, concurrency, async (d) => {
+      if (fatal) return;
+      try {
+        const profile = this.profiles[String(d.id)];
+        const old = values[String(d.id)];
+        if (Array.isArray(old) && old[3] === myHash && old[4] === profile.hash) {
+          this.progress.reused += 1;
+          this.progress.done += 1;
+          return;
+        }
+        const result = await this.engine.run(battleInput(meProfile.data, profile.data));
+        if (this.stop) return;
+        values[String(d.id)] = [result.wins, result.draws, Date.now(), myHash, profile.hash];
+        this.progress.done += 1;
+        await this.persist();
+      } catch (error) {
+        if (this.stop) return;
+        fatal = fatal || error;
+      }
+    }, () => this.stop || !!fatal);
+    if (fatal) throw fatal;
+    if (this.stop) return;
+    // 清掉已不在名单/配置里的旧分数键，避免文档无限增长
+    const validIds = new Set(defenders.map((p) => String(p.id)));
+    for (const key of Object.keys(values)) {
+      if (!validIds.has(key)) delete values[key];
+    }
+    this.invalidate();
+    this.progress.message = `胜率已算完 ${this.progress.done} 组（复用 ${this.progress.reused} 组），可开启胜率过滤`;
+    this.logger?.info("winrate", this.progress.message);
+    await this.persist(true);
+  }
+
+  async jobFullRefresh() {
+    if (!this.roster.me || !(this.roster.players || []).length) {
+      this.progress.label = "名单为空，先刷新职业榜";
+      await this.jobRanks();
+    }
+    if (this.stop) return;
+    const stats = await this.jobProfiles(true);
+    if (this.stop || !stats || stats.stopped) return;
+    if (stats.total > 0 && stats.ok === 0) throw Error(`全量重抓全部失败：${this.progress.message || "请稍后重试"}`);
+    this.settings.lastFullRefreshAt = Date.now();
+    await this.persist(true);
+    if (this.settings.autoRefreshCalc !== false) {
+      this.progress.label = "重抓完成，开始重算胜率";
+      await this.jobCalc();
+    }
+  }
+
+  // ---- 任务调度 ----
+
+  startJob(kind) {
+    if (!["ranks", "profiles", "calc", "refresh"].includes(kind)) throw Error("未知的胜率库任务");
+    if (this.job) throw Error("已有胜率库任务进行中，请等待完成或先暂停");
+    this.#api();
+    this.stop = false;
+    this.job = kind;
+    this.progress = {
+      label: kind === "ranks" ? "准备刷新职业榜" : kind === "profiles" ? "准备补齐配置" : kind === "refresh" ? "准备全量重抓" : "准备计算胜率",
+      done: 0,
+      total: 0,
+      message: "",
+      reused: 0,
+      startedAt: Date.now(),
+    };
+    this.logger?.info("winrate", `开始任务：${this.progress.label}`);
+    (async () => {
+      try {
+        if (kind === "ranks") await this.jobRanks();
+        else if (kind === "profiles") await this.jobProfiles(false);
+        else if (kind === "refresh") await this.jobFullRefresh();
+        else await this.jobCalc();
+      } catch (error) {
+        if (!this.stop) {
+          this.progress.message = errorMessage(error);
+          this.logger?.error("winrate", `胜率库任务失败：${this.progress.message}`);
+        }
+      } finally {
+        if (this.stop) {
+          this.progress.message = kind === "calc"
+            ? "已暂停，进度已保存；再点「计算胜率」续算"
+            : kind === "refresh"
+              ? "已暂停；再点「立即全量重抓」或对应按钮继续"
+              : kind === "profiles"
+                ? "已暂停，进度已保存；再点「补齐配置」继续"
+                : "已暂停";
+        }
+        this.stop = false;
+        this.job = null;
+        await this.persist(true);
+      }
+    })();
+  }
+
+  stopJob() {
+    if (!this.job) return false;
+    this.stop = true;
+    return true;
+  }
+
+  updateSettings(patch = {}) {
+    const next = { ...this.settings };
+    if (patch.speed !== undefined) {
+      if (!Object.hasOwn(WIN_RATE_SPEED_PRESETS, patch.speed)) throw Error("未知的请求节奏档位");
+      next.speed = patch.speed;
+    }
+    if (patch.workers !== undefined) next.workers = clampNumber(patch.workers, 0, 4, 0);
+    if (typeof patch.autoRefreshEnabled === "boolean") next.autoRefreshEnabled = patch.autoRefreshEnabled;
+    if (patch.autoRefreshDays !== undefined) next.autoRefreshDays = clampNumber(patch.autoRefreshDays, 1, 14, 3);
+    if (typeof patch.autoRefreshCalc === "boolean") next.autoRefreshCalc = patch.autoRefreshCalc;
+    this.data.settings = normalizeSettings(next);
+    this.store.markDirty();
+    this.logger?.info(
+      "winrate",
+      `胜率库设置已保存：节奏 ${WIN_RATE_SPEED_PRESETS[this.data.settings.speed].label} · 计算并发 ${winRateWorkerCount(this.data.settings.workers)} 路 · 定时全量重抓 ${this.data.settings.autoRefreshEnabled ? `每 ${this.data.settings.autoRefreshDays} 天` : "关"} · 重抓后重算 ${this.data.settings.autoRefreshCalc ? "开" : "关"}`,
+    );
+    return this.store.flush().then(() => this.view());
+  }
+
+  /** 定时全量重抓检查（由主进程每分钟调用） */
+  autoTick() {
+    const s = this.settings;
+    if (s.autoRefreshEnabled !== true) return;
+    if (this.job) return;
+    if (!this.account?.api) return;
+    if (Date.now() < this.autoRetryAt) return;
+    const last = Number(s.lastFullRefreshAt) || 0;
+    if (Date.now() - last < s.autoRefreshDays * 86400000) return;
+    this.autoRetryAt = Date.now() + 30 * 60 * 1000;
+    this.logger?.info("winrate", `已到定时全量重抓时间（每 ${s.autoRefreshDays} 天，上次 ${last ? new Date(last).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "从未执行"}），自动开始`);
+    try {
+      this.startJob("refresh");
+    } catch (error) {
+      this.logger?.warn("winrate", `定时全量重抓未能开始：${errorMessage(error)}`);
+    }
+  }
+
+  // ---- 攻打过滤 ----
+
+  #territoryConfig() {
+    return this.account?.runtime?.territory || {};
+  }
+
+  /** 名称 → 胜率记录（含是否过期），懒构建；数据变动后 invalidate() */
+  #buildNameIndex() {
+    const meId = Number(this.roster?.me);
+    const values = (meId && this.scores[String(meId)]) || {};
+    const rosterName = new Map((this.roster?.players || []).map((p) => [String(p.id), p?.name || ""]));
+    const byName = new Map();
+    for (const [defRaw, arr] of Object.entries(values)) {
+      if (!Array.isArray(arr)) continue;
+      const wins = Number(arr[0]);
+      if (!Number.isFinite(wins)) continue;
+      const prof = this.profiles[String(defRaw)];
+      const name = String(prof?.data?.fighter?.nickname || rosterName.get(String(defRaw)) || "").trim();
+      if (!name) continue;
+      const myHash = this.profiles[String(meId)]?.hash;
+      const stale = !prof || arr[3] !== myHash || arr[4] !== prof.hash;
+      byName.set(name, { rate: Math.round((wins / WINRATE_TRIALS) * 1000) / 10, stale });
+    }
+    return byName;
+  }
+
+  /**
+   * 攻打判定：开关关闭 → 放行；空占领者 → 放行；
+   * 有记录且未过期 → 胜率严格大于阈值才放行；无记录/过期 → 看「无胜率记录时也打」。
+   */
+  decide(occupierName) {
+    const cfg = this.#territoryConfig();
+    if (cfg.winRateFilterEnabled !== true) return { allowed: true, state: "off" };
+    const name = String(occupierName || "").trim();
+    if (!name) return { allowed: true, state: "empty" };
+    const threshold = clampNumber(cfg.winRateMinPercent, 0, 100, 55);
+    const allowUnknown = cfg.winRateAllowUnknown === true;
+    this.nameIndex = this.nameIndex || this.#buildNameIndex();
+    const row = this.nameIndex.get(name);
+    if (row && !row.stale && Number.isFinite(row.rate)) {
+      return { allowed: row.rate > threshold, state: "fresh", rate: row.rate };
+    }
+    return { allowed: allowUnknown, state: row?.stale ? "stale" : "unknown", rate: row?.rate ?? null };
+  }
+
+  // ---- 面板视图 ----
+
+  view() {
+    const meId = Number(this.roster?.me);
+    const values = (meId && this.scores[String(meId)]) || {};
+    const meProfile = this.profiles[String(meId)];
+    const myHash = meProfile?.hash;
+    const rosterIds = new Set();
+    const rows = [];
+    for (const p of this.roster?.players || []) {
+      if (p.id === meId) continue;
+      rosterIds.add(p.id);
+      const prof = this.profiles[String(p.id)];
+      const arr = values[String(p.id)];
+      let rate = null;
+      let stale = false;
+      if (Array.isArray(arr) && prof) {
+        rate = Math.round((Number(arr[0]) / WINRATE_TRIALS) * 1000) / 10;
+        stale = arr[3] !== myHash || arr[4] !== prof.hash;
+      }
+      rows.push({
+        id: p.id,
+        name: String(prof?.data?.fighter?.nickname || p.name || ""),
+        cls: p.cls || "",
+        clsName: WIN_RATE_CLASSES[p.cls] || "",
+        rank: p.rank ?? null,
+        level: prof?.data?.fighter?.level ?? p.level ?? "",
+        rate,
+        stale,
+        hasProfile: !!prof,
+      });
+    }
+    for (const [idKey, arr] of Object.entries(values)) {
+      const nid = Number(idKey);
+      if (nid === meId || rosterIds.has(nid) || !Array.isArray(arr)) continue;
+      const prof = this.profiles[String(nid)];
+      if (!prof) continue;
+      rows.push({
+        id: nid,
+        name: String(prof?.data?.fighter?.nickname || "#" + nid),
+        cls: "",
+        clsName: "",
+        rank: null,
+        level: prof?.data?.fighter?.level ?? "",
+        rate: Math.round((Number(arr[0]) / WINRATE_TRIALS) * 1000) / 10,
+        stale: arr[3] !== myHash || arr[4] !== prof.hash,
+        hasProfile: true,
+      });
+    }
+    const cfg = this.#territoryConfig();
+    const threshold = clampNumber(cfg.winRateMinPercent, 0, 100, 55);
+    const enabled = cfg.winRateFilterEnabled === true;
+    const allowUnknown = cfg.winRateAllowUnknown === true;
+    const computed = rows.filter((r) => r.rate !== null && !r.stale).length;
+    const staleCount = rows.filter((r) => r.stale).length;
+    const missing = rows.filter((r) => !r.hasProfile).length;
+    for (const row of rows) {
+      let willAttack = false;
+      if (row.rate !== null && !row.stale) willAttack = row.rate > threshold;
+      else willAttack = allowUnknown;
+      row.willAttack = enabled ? willAttack : null;
+    }
+    return {
+      job: this.job,
+      stopping: this.stop,
+      progress: { ...this.progress },
+      settings: { ...this.settings },
+      speed: this.speedPreset(),
+      workerCount: winRateWorkerCount(this.settings.workers),
+      filter: { enabled, minPercent: threshold, allowUnknown },
+      engineReady: this.engineReady,
+      engineError: this.engineError,
+      roster: { me: meId, meName: this.roster.meName || "", updated: this.roster.updated || 0, count: (this.roster.players || []).length },
+      counts: {
+        roster: (this.roster.players || []).length,
+        profiles: Object.keys(this.profiles).length,
+        computed,
+        stale: staleCount,
+        missing,
+        total: rows.length,
+      },
+      rows,
+    };
+  }
+}

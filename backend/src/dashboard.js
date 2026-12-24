@@ -246,7 +246,7 @@ export class Dashboard {
     this.send(response, status, JSON.stringify(value), "application/json; charset=utf-8", headers);
   }
 
-  accountPayload(acct) {
+  accountPayload(acct, withWinrate = true) {
     const base = typeof acct.getStatus === "function" ? acct.getStatus() : { mode: acct.mode, modeText: acct.modeText, jobs: [] };
     const state = acct.store?.state || {};
     const memory = process.memoryUsage();
@@ -292,6 +292,7 @@ export class Dashboard {
       territoryControl: acct.territoryControl?.get ? acct.territoryControl.get() : null,
       farmControl: acct.farmControl?.get ? acct.farmControl.get() : null,
       notificationControl: acct.notificationControl?.get ? acct.notificationControl.get() : null,
+      winrate: withWinrate && acct.winRate?.view ? acct.winRate.view() : null,
     };
   }
 
@@ -312,7 +313,7 @@ export class Dashboard {
       accounts: owned.map((acct) => {
         const sign = this.accountManager?.activity?.view(acct);
         const boss = this.accountManager?.gangBoss?.view(acct);
-        const payload = this.accountPayload(acct);
+        const payload = this.accountPayload(acct, false);
         const territory = payload.territoryControl;
         const tj = (payload.jobs || []).find((job) => job.name === "territory");
         return {
@@ -679,6 +680,40 @@ export class Dashboard {
           return;
         }
         await this.handleAdmin(request, response, url, user, token);
+        return;
+      }
+      if (url.pathname === "/api/winrate/action" || url.pathname === "/api/winrate/settings") {
+        if (method !== "POST") {
+          this.json(response, 405, { error: "method not allowed" });
+          return;
+        }
+        if (this.preview) {
+          this.json(response, 403, { error: "只读预览" });
+          return;
+        }
+        const body = await readJsonBody(request);
+        const accountId = url.searchParams.get("account") || (body && typeof body.account === "string" ? body.account : "");
+        const acct = this.findAccountFor(user, accountId);
+        if (!acct) {
+          this.json(response, 404, { ok: false, error: `账号不存在: ${accountId}` });
+          return;
+        }
+        const svc = acct.winRate;
+        if (!svc) {
+          this.json(response, 404, { ok: false, error: "胜率库服务不可用" });
+          return;
+        }
+        let view;
+        if (url.pathname === "/api/winrate/action") {
+          const action = String(body?.action || "");
+          if (action === "start") svc.startJob(String(body?.job || ""));
+          else if (action === "stop") svc.stopJob();
+          else throw Error("无效的胜率库操作");
+          view = svc.view();
+        } else {
+          view = await svc.updateSettings(body || {});
+        }
+        this.json(response, 200, { ok: true, account: acct.id, winrate: view });
         return;
       }
       if (url.pathname === "/api/gang-boss") {

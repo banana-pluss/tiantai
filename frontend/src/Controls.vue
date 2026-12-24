@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
-import {Leaf,Swords,ScrollText,MapPinned,Settings2,Wallet,Pause,Play,Save} from 'lucide-vue-next'
-import {page,fmt,preview,query,request,run,busy,refresh,go,type Detail,type Numbers,type Farm,type Territory} from './core'
+import {Leaf,Swords,ScrollText,MapPinned,Settings2,Wallet,Pause,Play,Save,Activity} from 'lucide-vue-next'
+import {page,fmt,preview,query,request,run,busy,refresh,go,confirmAction,type Detail,type Numbers,type Farm,type Territory,type Winrate,type WinrateRow} from './core'
 const props=defineProps<{data:Detail}>()
 const copy=<T,>(x:T):T=>JSON.parse(JSON.stringify(x))
 const f=ref(copy(props.data.farmControl)),t=ref(copy(props.data.territoryControl))
@@ -15,8 +15,8 @@ const crops=computed(()=>{
 })
 const power=computed(()=>props.data.farmControl.enabled)
 const fields=[['doubleBeforeHarvest','收菜前启用双倍'],['accelerateAfterPlant','种菜后加速生长'],['christmasPlanEnabled','圣诞限定定制种植']] as const
-const switches=[['autoRegister','报名与攻打'],['skipAttackWhenHasTerritory','已有地盘时暂停报名'],['contributionFilterEnabled','贡献值筛选'],['restEnabled','休战期暂停请求'],['supplyEnabled','补充体力']] as const
-const nums=[['contributionMin','最低贡献值',0,10000],['supplyMaxAttempts','补体力次数上限',1,60],['readGapMs','读取间隔（毫秒）',300,10000],['detailTtlMs','详情缓存（毫秒）',5000,60000],['maxWritesPerMinute','每分钟写入次数上限',1,60]] as const
+const switches=[['autoRegister','报名与攻打'],['skipAttackWhenHasTerritory','已有地盘时暂停报名'],['contributionFilterEnabled','贡献值筛选'],['winRateFilterEnabled','按胜率过滤攻打目标'],['winRateAllowUnknown','无胜率记录时也打'],['restEnabled','休战期暂停请求'],['supplyEnabled','补充体力']] as const
+const nums=[['contributionMin','最低贡献值',0,10000],['winRateMinPercent','胜率要求（%）',0,100],['supplyMaxAttempts','补体力次数上限',1,60],['readGapMs','读取间隔（毫秒）',300,10000],['detailTtlMs','详情缓存（毫秒）',5000,60000],['maxWritesPerMinute','每分钟写入次数上限',1,60]] as const
 const slugs=computed(()=>t.value.maps.filter(m=>m.selected).map(m=>m.slug))
 const job=computed(()=>props.data.jobs.find(j=>j.name===page.value))
 const evening=computed({get:()=>[Math.floor(f.value.eveningStartMinutes/60),f.value.eveningStartMinutes%60].map(n=>String(n).padStart(2,'0')).join(':'),set:v=>{if(v){const [h,m]=v.split(':').map(Number);f.value.eveningStartMinutes=h!*60+m!;fDirty.value=true}}})
@@ -43,6 +43,83 @@ function territory(){
   await refresh()
  },'抢地盘设置已保存')
 }
+
+// ── 胜率库（服务端：职业榜/配置快照/离线千场/全量重抓/定时抓取）──
+const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
+const wr=computed<Winrate>(()=>props.data.winrate||EMPTY_WR)
+const wrSearch=ref(''),wrCls=ref('all'),wrState=ref('all'),wrSort=ref('rate_desc')
+const wrClasses=computed(()=>{
+ const map=new Map<string,string>()
+ for(const r of wr.value.rows)if(r.cls)map.set(r.cls,r.clsName||r.cls)
+ return [...map.entries()]
+})
+const wrRows=computed<WinrateRow[]>(()=>{
+ const kw=wrSearch.value.trim().toLowerCase(),cls=wrCls.value,state=wrState.value
+ const list=wr.value.rows.filter(r=>{
+  if(kw&&!r.name.toLowerCase().includes(kw)&&!String(r.id).includes(kw))return false
+  if(cls!=='all'&&r.cls!==cls)return false
+  if(state==='computed'&&!(r.rate!==null&&!r.stale))return false
+  if(state==='stale'&&!r.stale)return false
+  if(state==='nostate'&&!(r.hasProfile&&r.rate===null))return false
+  if(state==='missing'&&r.hasProfile)return false
+  return true
+ })
+ const val=(r:WinrateRow)=>r.rate===null?-1:r.rate
+ return list.slice().sort((a,b)=>{
+  if(wrSort.value==='rate_asc')return (a.rate===null?101:a.rate)-(b.rate===null?101:b.rate)
+  if(wrSort.value==='rank')return (a.rank??9999)-(b.rank??9999)
+  return val(b)-val(a)
+ })
+})
+function wrStateText(r:WinrateRow){
+ if(!r.hasProfile)return '未配置'
+ if(r.rate===null)return '未计算'
+ if(r.stale)return '已过期'
+ if(wr.value.filter.enabled)return r.willAttack?'会打':'不打'
+ return '已计算'
+}
+function wrAction(job:string){
+ run('winrate',async()=>{
+  await request<{winrate:Winrate}>('winrate/action'+q,{action:'start',job})
+  await refresh()
+ })
+}
+async function wrFullRefresh(){
+ const n=wr.value.counts.roster
+ const calc=wr.value.settings.autoRefreshCalc?'完成后自动重算胜率':'不会自动重算（需再点「计算胜率」）'
+ await confirmAction(`将重新抓取全部对手配置快照${n?`（约 ${n} 人）`:'（名单为空会先刷新职业榜）'}，并刷新我方快照。\n每人 1 次 prepareBattle 请求，不结算、不耗体力；当前节奏 ${wr.value.speed.label}。\n${calc}。`,'立即全量重抓')
+ wrAction('refresh')
+}
+function wrStop(){
+ run('winrate',async()=>{
+  await request<{winrate:Winrate}>('winrate/action'+q,{action:'stop'})
+  await refresh()
+ },'已请求暂停胜率库任务')
+}
+function wrSave(patch:Record<string,unknown>){
+ run('winrate',async()=>{
+  await request<{winrate:Winrate}>('winrate/settings'+q,patch)
+  await refresh()
+ },'胜率库设置已保存')
+}
+function wrSetSpeed(v:string|number|boolean){wrSave({speed:String(v)})}
+function wrSetWorkers(v:string|number|boolean){wrSave({workers:Number(v)||0})}
+function wrSetAuto(v:string|number|boolean){wrSave({autoRefreshEnabled:v===true})}
+function wrSetDays(v:string|number|boolean){wrSave({autoRefreshDays:Number(v)||3})}
+function wrSetCalc(v:string|number|boolean){wrSave({autoRefreshCalc:v===true})}
+const wrJobs:Record<string,string>={ranks:'刷新职业榜',profiles:'补齐配置',calc:'计算胜率',refresh:'全量重抓'}
+const wrPercent=computed(()=>{
+ const p=wr.value.progress
+ return p.total>0?Math.min(100,Math.round((p.done/p.total)*100)):0
+})
+const wrEta=computed(()=>{
+ const p=wr.value.progress
+ if(!wr.value.job||!p.total||!p.done||!p.startedAt)return ''
+ const elapsed=(Date.now()-p.startedAt)/1000
+ if(elapsed<1||p.done>=p.total)return ''
+ const sec=Math.round((elapsed/p.done)*(p.total-p.done))
+ return sec<60?`${sec} 秒`:`${Math.floor(sec/60)} 分 ${sec%60} 秒`
+})
 </script>
 <template>
 <section class="panel">
@@ -77,8 +154,68 @@ function territory(){
  <div class="grid">
  <label v-for="key in (['openHourStart','openHourEnd'] as const)" :key="key">{{key==='openHourStart'?'休战开始':'休战结束'}}<el-select v-model="t[key]" @change="tDirty=true"><el-option v-for="h in 24" :key="h" :value="h-1" :label="String(h-1).padStart(2,'0')+':00'"/></el-select></label>
  <label v-for="[key,name,min,max] in nums" :key="key">{{name}}<el-input-number v-model="t[key]" :min="min" :max="max" :precision="0" @change="tDirty=true"/></label>
- </div><div class="actions"><small v-if="tDirty">有未保存的修改</small><el-button type="primary" id="terrSave" :disabled="preview" :loading="busy.has('territory')" @click="territory"><Save/>保存抢地盘设置</el-button></div>
+ </div>
+ <p class="hint">胜率过滤：只打胜率严格大于「胜率要求」的占有地盘；空地不适用。胜率数据来自下方「胜率库」，记录过期（配置变动未重算）或不在榜上按「无胜率记录时也打」处理。</p>
+ <div class="actions"><small v-if="tDirty">有未保存的修改</small><el-button type="primary" id="terrSave" :disabled="preview" :loading="busy.has('territory')" @click="territory"><Save/>保存抢地盘设置</el-button></div>
 </section>
+
+<section class="panel wr-panel">
+ <div class="head"><h2><Activity/>胜率库 <small>内置乐斗模拟 · 服务端自产自算</small></h2>
+  <div class="actions wr-actions">
+   <el-button id="wrRanks" size="small" :disabled="preview||!!wr.job" :loading="busy.has('winrate')&&wr.job==='ranks'" @click="wrAction('ranks')">刷新职业榜</el-button>
+   <el-button id="wrProfiles" size="small" :disabled="preview||!!wr.job" @click="wrAction('profiles')">补齐配置</el-button>
+   <el-button id="wrCalc" size="small" :disabled="preview||!!wr.job" @click="wrAction('calc')">计算胜率</el-button>
+   <el-button id="wrFull" size="small" type="primary" plain :disabled="preview||!!wr.job" @click="wrFullRefresh">立即全量重抓</el-button>
+   <el-button id="wrStop" size="small" type="danger" plain :disabled="preview||!wr.job" @click="wrStop">暂停</el-button>
+  </div>
+ </div>
+ <div class="stats wr-stats">
+  <div><small>职业榜</small><strong>{{wr.counts.roster}}</strong></div>
+  <div><small>已有配置</small><strong>{{wr.counts.profiles}}</strong></div>
+  <div><small>已算胜率</small><strong class="good">{{wr.counts.computed}}</strong></div>
+  <div><small>已过期</small><strong :class="wr.counts.stale?'danger':''">{{wr.counts.stale}}</strong></div>
+  <div><small>未配置</small><strong>{{wr.counts.missing}}</strong></div>
+ </div>
+ <div v-if="wr.job" class="wr-progress">
+  <div class="wr-progress-head"><b>{{wrJobs[wr.job]||wr.job}}</b><span>{{wr.progress.label}} <em v-if="wr.progress.total"> {{wr.progress.done}}/{{wr.progress.total}}</em></span><small v-if="wrEta">预计剩余 {{wrEta}}</small></div>
+  <div class="wr-bar"><i :style="{width:wrPercent+'%'}"/></div>
+  <p v-if="wr.progress.message" class="hint">{{wr.progress.message}}</p>
+ </div>
+ <p v-else-if="wr.progress.message" class="hint">上次结果：{{wr.progress.message}}</p>
+ <p v-if="wr.engineError" class="hint danger">官网战斗引擎：{{wr.engineError}}</p>
+ <div class="grid wr-grid">
+  <label>请求节奏<el-select :model-value="wr.settings.speed" :disabled="preview||!!wr.job" @change="wrSetSpeed"><el-option value="safe" label="稳健 · 1.6s/次 · 1 并发"/><el-option value="standard" label="标准 · 0.8s/次 · 2 并发"/><el-option value="fast" label="快速 · 0.45s/次 · 3 并发"/></el-select></label>
+  <label>计算并发<el-select :model-value="wr.settings.workers" :disabled="preview||!!wr.job" @change="wrSetWorkers"><el-option :value="0" :label="'自动（当前 '+wr.workerCount+' 路）'"/><el-option v-for="n in 4" :key="n" :value="n" :label="n+' 路'"/></el-select></label>
+  <label>定时全量重抓<el-switch :model-value="wr.settings.autoRefreshEnabled" :disabled="preview||!!wr.job" @change="wrSetAuto"/></label>
+  <label>重抓间隔<el-select :model-value="wr.settings.autoRefreshDays" :disabled="preview||!!wr.job||!wr.settings.autoRefreshEnabled" @change="wrSetDays"><el-option v-for="d in 14" :key="d" :value="d" :label="'每 '+d+' 天'"/></el-select></label>
+  <label>重抓后自动重算胜率<el-switch :model-value="wr.settings.autoRefreshCalc" :disabled="preview||!!wr.job" @change="wrSetCalc"/></label>
+ </div>
+ <p class="hint">上次全量重抓：{{wr.settings.lastFullRefreshAt?fmt(wr.settings.lastFullRefreshAt):'从未执行'}} · {{wr.settings.autoRefreshEnabled?'定时抓取已开启：后台每分钟检查，距上次超过 '+wr.settings.autoRefreshDays+' 天自动跑一轮（不弹确认，可点「暂停」）':'定时抓取已关闭'}}。排名数据与配置快照、胜率均保存在服务器数据库；只发职业榜与 prepareBattle 快照请求，不结算、不耗体力</p>
+ <div class="inline wr-toolbar">
+  <el-input v-model="wrSearch" placeholder="搜索玩家昵称 / ID" clearable style="max-width:200px"/>
+  <el-select v-model="wrCls" style="max-width:150px"><el-option value="all" label="全部职业"/><el-option v-for="[value,label] in wrClasses" :key="value" :value="value" :label="label"/></el-select>
+  <el-select v-model="wrState" style="max-width:150px"><el-option value="all" label="全部状态"/><el-option value="computed" label="已算胜率"/><el-option value="stale" label="已过期"/><el-option value="nostate" label="未计算"/><el-option value="missing" label="未配置"/></el-select>
+  <el-select v-model="wrSort" style="max-width:170px"><el-option value="rate_desc" label="胜率从高到低"/><el-option value="rate_asc" label="胜率从低到高"/><el-option value="rank" label="职业榜排名"/></el-select>
+  <small>显示 {{wrRows.length}} / {{wr.rows.length}} 条<template v-if="wr.filter.enabled"> · 当前攻打条件：胜率 &gt; {{wr.filter.minPercent}}%{{wr.filter.allowUnknown?'（无记录也打）':'（无记录跳过）'}}</template></small>
+ </div>
+ <div class="wr-table-wrap">
+  <table class="wr-table">
+   <thead><tr><th>胜率</th><th>玩家</th><th>职业</th><th>等级</th><th>排名</th><th>状态</th></tr></thead>
+   <tbody>
+    <tr v-for="r in wrRows" :key="r.id">
+     <td class="wr-rate" :class="r.rate===null?'':r.stale?'is-stale':wr.filter.enabled&&r.willAttack===false?'is-fail':'is-pass'">{{r.rate===null?'—':r.rate.toFixed(1)+'%'}}</td>
+     <td class="wr-name">{{r.name}}</td>
+     <td>{{r.clsName||'—'}}</td>
+     <td>{{r.level||'—'}}</td>
+     <td>{{r.rank??'—'}}</td>
+     <td :class="!r.hasProfile?'is-muted':r.rate===null?'is-muted':r.stale?'is-stale-text':wr.filter.enabled?(r.willAttack?'is-pass-text':'is-fail-text'):''">{{wrStateText(r)}}</td>
+    </tr>
+   </tbody>
+  </table>
+  <div v-if="!wrRows.length" class="empty">暂无胜率数据：点上方「刷新职业榜 → 补齐配置 → 计算胜率」开始生产</div>
+ </div>
+</section>
+
 <section class="panel"><h2><ScrollText/>最近战报 <sup>{{data.territory.results.length}}</sup></h2>
  <div v-for="(r,i) in data.territory.results" :key="i" class="report"><b>{{r.mapName}} · {{r.slotName}}</b> <span :class="r.tone==='success'?'good':''">{{r.status}} {{r.final===false?'进行中':''}}</span><small>{{r.rank?'第 '+r.rank+' 名 · ':''}}{{fmt(r.at)}}</small><p v-if="r.detail">{{r.detail}}</p></div>
  <div v-if="!data.territory.results.length" class="empty">暂无战报</div>

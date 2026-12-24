@@ -61,6 +61,12 @@
 [data-theme] :is(nav button.active,nav button:hover,.icon-btn:hover,.pop button:hover,.avatar,.el-checkbox.is-bordered.is-checked){background:var(--light);color:var(--brand)}
 [data-theme] .el-pagination.is-background .el-pager li:not(.is-active){background:var(--wash)}
 [data-theme] .brand i{background:var(--brand);transform:none;box-shadow:none}
+[data-theme] .wr-progress{background:var(--wash);border-color:var(--line)}
+[data-theme] .wr-bar{background:var(--line)}
+[data-theme] .wr-bar i{background:linear-gradient(90deg,var(--brand),color-mix(in srgb,var(--brand) 70%,white))}
+[data-theme] .wr-rate.is-pass,[data-theme] .wr-table td.is-pass-text{color:#2bbd93}
+[data-theme] .wr-rate.is-fail,[data-theme] .wr-table td.is-fail-text{color:#ee6b7d}
+[data-theme] .wr-rate.is-stale,[data-theme] .wr-table td.is-stale-text{color:#e0a13e}
 [data-theme] :is(td,th){border-color:var(--line)}
 [data-theme] tr:hover td{background:var(--wash)}
 [data-theme] .link:hover{color:var(--ink)}
