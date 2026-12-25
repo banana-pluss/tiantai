@@ -32,6 +32,7 @@ export const WIN_RATE_SPEED_PRESETS = {
 const DEFAULT_SETTINGS = {
   speed: "standard",
   workers: 0,
+  quickTrials: 0,
   autoRefreshEnabled: false,
   autoRefreshDays: 3,
   autoRefreshCalc: true,
@@ -49,6 +50,11 @@ function normalizeSettings(input = {}) {
   return {
     speed: Object.hasOwn(WIN_RATE_SPEED_PRESETS, s.speed) ? s.speed : "standard",
     workers: Math.max(0, Math.min(4, Math.floor(Number(s.workers) || 0))),
+    // 两阶段粗筛场次：0 = 关闭（每组固定 1000 场）；>0 时先粗筛该场次，擦边再补满
+    quickTrials: (() => {
+      const n = Math.floor(Number(s.quickTrials));
+      return Number.isFinite(n) && n >= 50 && n <= 500 ? n : 0;
+    })(),
     autoRefreshEnabled: s.autoRefreshEnabled === true,
     autoRefreshDays: (() => {
       const n = Math.floor(Number(s.autoRefreshDays));
@@ -364,12 +370,14 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * - 按账号区分：我方快照（attacker 侧）、「我 vs 对手」胜率、请求节奏/并发/定时重抓设置。
  */
 export class WinRateService {
-  constructor({ account, store, logger, pacer = null }) {
+  constructor({ account, store, logger, pacer = null, autoAdapt = true }) {
     this.account = account;
     this.store = store;
     this.logger = logger;
     // 与抢地盘共用同一条限频预算：写请求优先，胜率快照让路
     this.pacer = pacer;
+    // 官网发版后是否允许自动发现新的战斗模块（可用 config.winrate.autoAdapt=false 关闭）
+    this.autoAdapt = autoAdapt !== false;
     this.data = store.state(account.id);
     this.job = null;
     this.stop = false;
@@ -626,21 +634,24 @@ export class WinRateService {
     this.progress.total = defenders.length;
     this.progress.done = 0;
     this.progress.reused = 0;
-    this.progress.label = `离线计算（${concurrency} 并发 · 粗筛 ${WIN_RATE_QUICK_TRIALS} 场，擦边补满 ${WINRATE_TRIALS} 场）`;
+    const quick = Number(this.settings.quickTrials) || 0;
+    this.progress.label = `离线计算（${concurrency} 并发 · ${quick ? `粗筛 ${quick} 场，擦边补满 ${WINRATE_TRIALS} 场` : `每组 ${WINRATE_TRIALS} 场`}）`;
     let fatal = null;
     await runPool(defenders, concurrency, async (d) => {
       if (fatal) return;
       try {
         const profile = this.profiles[String(d.id)];
         const old = values[String(d.id)];
-        // 复用条件：配置指纹一致，且引擎版本一致（官网换版后旧结果必须重算）
-        if (Array.isArray(old) && old[3] === myHash && old[4] === profile.hash && old[5] === engineVersion) {
+        // 复用条件：配置指纹一致、引擎版本一致（官网换版后旧结果必须重算）、
+        // 实际场次与当前粗筛设置一致（改了两阶段设置就重算一次）
+        if (Array.isArray(old) && old[3] === myHash && old[4] === profile.hash
+          && old[5] === engineVersion && (Number(old[6]) || WINRATE_TRIALS) === (quick || WINRATE_TRIALS)) {
           this.progress.reused += 1;
           this.progress.done += 1;
           return;
         }
         const result = await this.engine.run(battleInput(meProfile.data, profile.data), {
-          quick: WIN_RATE_QUICK_TRIALS,
+          quick: Number(this.settings.quickTrials) || 0,
           trials: WINRATE_TRIALS,
           threshold: decision.threshold,
           margin: decision.margin,
@@ -769,6 +780,8 @@ export class WinRateService {
       next.speed = patch.speed;
     }
     if (patch.workers !== undefined) next.workers = clampNumber(patch.workers, 0, 4, 0);
+    // 两阶段粗筛场次：0 = 关闭（每组固定 1000 场）
+    if (patch.quickTrials !== undefined) next.quickTrials = clampNumber(patch.quickTrials, 0, 500, 0);
     if (typeof patch.autoRefreshEnabled === "boolean") next.autoRefreshEnabled = patch.autoRefreshEnabled;
     if (patch.autoRefreshDays !== undefined) next.autoRefreshDays = clampNumber(patch.autoRefreshDays, 1, 14, 3);
     if (typeof patch.autoRefreshCalc === "boolean") next.autoRefreshCalc = patch.autoRefreshCalc;
@@ -776,7 +789,7 @@ export class WinRateService {
     this.store.markDirty();
     this.logger?.info(
       "winrate",
-      `胜率库设置已保存：节奏 ${WIN_RATE_SPEED_PRESETS[this.data.settings.speed].label} · 计算并发 ${winRateWorkerCount(this.data.settings.workers)} 路 · 定时全量重抓 ${this.data.settings.autoRefreshEnabled ? `每 ${this.data.settings.autoRefreshDays} 天` : "关"} · 重抓后重算 ${this.data.settings.autoRefreshCalc ? "开" : "关"}`,
+      `胜率库设置已保存：节奏 ${WIN_RATE_SPEED_PRESETS[this.data.settings.speed].label} · 计算并发 ${winRateWorkerCount(this.data.settings.workers)} 路 · 两阶段粗筛 ${this.data.settings.quickTrials ? `${this.data.settings.quickTrials} 场` : "关"} · 定时全量重抓 ${this.data.settings.autoRefreshEnabled ? `每 ${this.data.settings.autoRefreshDays} 天` : "关"} · 重抓后重算 ${this.data.settings.autoRefreshCalc ? "开" : "关"}`,
     );
     return this.store.flush().then(() => this.view());
   }
@@ -786,7 +799,7 @@ export class WinRateService {
   async #prepareEngine() {
     if (this.engineReady && this.engine) return this.engine;
     try {
-      const engine = await prepareWinRateEngine({ logger: this.logger });
+      const engine = await prepareWinRateEngine({ logger: this.logger, allowDiscover: this.autoAdapt });
       this.engine = engine;
       this.engineReady = true;
       const changed = this.engineVersion !== (engine.version || "");
@@ -940,7 +953,11 @@ export class WinRateService {
       // 引擎版本不一致 = 官网换过构建，旧结果不再可信
       const stale = !prof || arr[3] !== myHash || arr[4] !== prof.hash || (engineVersion ? arr[5] !== engineVersion : false);
       const row = { rate: Math.round((wins / Math.max(1, trials)) * 1000) / 10, stale, trials };
-      if (name) byName.set(name, row);
+      if (name) {
+        const list = byName.get(name) || [];
+        list.push(row);
+        byName.set(name, list);
+      }
       byId.set(String(defRaw), row);
     }
     return { byName, byId };
@@ -963,10 +980,18 @@ export class WinRateService {
       this.nameIndexCache = { revision, map: this.#buildNameIndex() };
     }
     const index = this.nameIndexCache.map;
-    // 优先按玩家 ID 命中（同名玩家不会串号），昵称仅作兜底
-    const row = (id ? index.byId.get(id) : null) || (name ? index.byName.get(name) : null);
+    // 优先按玩家 ID 命中（同名玩家不会串号）；昵称兜底时同名多条只认唯一未过期的一条，避免误判
+    let row = id ? index.byId.get(id) : null;
+    let matchedBy = row ? "id" : "";
+    if (!row && name) {
+      const candidates = index.byName.get(name) || [];
+      const fresh = candidates.filter((item) => !item.stale);
+      if (candidates.length === 1) { row = candidates[0]; matchedBy = "name"; }
+      else if (fresh.length === 1) { row = fresh[0]; matchedBy = "name"; }
+      else if (candidates.length > 1) { row = { stale: true, rate: null, trials: 0 }; matchedBy = "ambiguous"; }
+    }
     if (row && !row.stale && Number.isFinite(row.rate)) {
-      return { allowed: row.rate > threshold, state: "fresh", rate: row.rate, trials: row.trials, matchedBy: id && index.byId.get(id) ? "id" : "name" };
+      return { allowed: row.rate > threshold, state: "fresh", rate: row.rate, trials: row.trials, matchedBy };
     }
     return { allowed: allowUnknown, state: row?.stale ? "stale" : "unknown", rate: row?.rate ?? null, trials: row?.trials ?? 0 };
   }

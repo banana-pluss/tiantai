@@ -6,9 +6,9 @@ import { loadBattleModules } from "./battle-modules.js";
 // 官网战斗计算模块：不再写死文件名与哈希，命中已知版本则直接用，
 // 官网发版后自动发现当前构建里的战斗模块（详见 battle-modules.js）。
 let loading;
-async function loadCalculator(logger) {
+async function loadCalculator(logger, options = {}) {
   if (!loading) loading = (async () => {
-    const { entry, version, source } = await loadBattleModules({ logger });
+    const { entry, version, source } = await loadBattleModules({ logger, allowDiscover: options.allowDiscover !== false });
     logger?.info?.("winrate", `官网战斗模块：${version}（${source === "discovered" ? "自动适配" : "已知版本"}）`);
     return { entry, version, source };
   })().catch((error) => { loading = null; throw error; });
@@ -143,10 +143,10 @@ let enginePromise = null;
  * 离线千场引擎：每个对手交给一个常驻 worker_thread 跑 1000 场「我 vs 对手」。
  * 引擎模块校验固定哈希（与帮派 Boss 模块同一套官网战斗计算模块）。
  */
-export function prepareWinRateEngine({ logger = null } = {}) {
+export function prepareWinRateEngine({ logger = null, allowDiscover = true } = {}) {
   if (!enginePromise) {
     enginePromise = (async () => {
-      const { entry, version, source } = await loadCalculator(logger);
+      const { entry, version, source } = await loadCalculator(logger, { allowDiscover });
       return {
         trials: WINRATE_TRIALS,
         version,

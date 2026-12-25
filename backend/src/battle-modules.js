@@ -145,7 +145,7 @@ async function discover() {
  * 载入官网战斗模块，返回可直接 import 的 data URL 入口。
  * @returns {Promise<{entry:string, version:string, source:"known"|"discovered", files:Record<string,string>}>}
  */
-export async function loadBattleModules({ logger = null } = {}) {
+export async function loadBattleModules({ logger = null, allowDiscover = true } = {}) {
   for (const version of [...discovered, ...KNOWN_VERSIONS]) {
     try {
       const loaded = await tryKnownVersion(version);
@@ -161,6 +161,9 @@ export async function loadBattleModules({ logger = null } = {}) {
     }
   }
 
+  if (!allowDiscover) {
+    throw Error("官网战斗模块已更新，且未开启自动适配（winrate.autoAdapt）");
+  }
   logger?.info?.("battle", "已知官网战斗模块均未命中，开始自动发现当前构建的战斗模块…");
   const loaded = await discover();
   const entry = buildEntry(loaded.sources, loaded.entryFile);

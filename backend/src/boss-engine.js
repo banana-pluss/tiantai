@@ -16,16 +16,16 @@ async function download(file,hash) {
   return source;
 }
 let loading, settlement;
-async function loadCalculator(logger) {
+async function loadCalculator(logger, options = {}) {
   if (!loading) loading = (async () => {
-    const { entry, version, source } = await loadBattleModules({ logger });
+    const { entry, version, source } = await loadBattleModules({ logger, allowDiscover: options.allowDiscover !== false });
     logger?.info?.("boss", `官网战斗模块：${version}（${source === "discovered" ? "自动适配" : "已知版本"}）`);
     return entry;
   })().catch((error) => { loading = null; throw error; });
   return loading;
 }
-export async function prepareBossEngine({ logger = null } = {}) {
-  const entry = await loadCalculator(logger);
+export async function prepareBossEngine({ logger = null, allowDiscover = true } = {}) {
+  const entry = await loadCalculator(logger, { allowDiscover });
   return async input => {
     if (!input || !input.attacker || !input.defender || input.seed === undefined)
       throw Error("官网挑战数据不完整");

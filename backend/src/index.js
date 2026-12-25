@@ -390,7 +390,10 @@ async function main() {
       tokenExpiresAt: "",
     };
 
-    acct.winRate = new WinRateService({ account: acct, store: winrateStore, logger, pacer });
+    acct.winRate = new WinRateService({
+    account: acct, store: winrateStore, logger, pacer,
+    autoAdapt: config.winrate?.autoAdapt !== false,
+  });
 
     acct.notificationControl = {
       get: () => {

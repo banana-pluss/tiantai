@@ -45,7 +45,7 @@ function territory(){
 }
 
 // ── 胜率库（服务端：职业榜/配置快照/离线千场/全量重抓/定时抓取）──
-const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',engineVersion:'',engineRetryAt:0,outcomes:{samples:0,wins:0,losses:0,rate:null},alerts:[],me:{id:0,name:'',hasProfile:false,updated:0},roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
+const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,quickTrials:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',engineVersion:'',engineRetryAt:0,outcomes:{samples:0,wins:0,losses:0,rate:null},alerts:[],me:{id:0,name:'',hasProfile:false,updated:0},roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
 const wr=computed<Winrate>(()=>props.data.winrate||EMPTY_WR)
 const wrPeers=computed<WinratePeers|null>(()=>props.data.winratePeers||null)
 const wrCanRecalcAll=computed(()=>!!wrPeers.value&&!wrPeers.value.running&&((wrPeers.value.staleTotal||0)+(wr.value.counts.stale||0)>0))
@@ -132,6 +132,7 @@ function wrSetWorkers(v:string|number|boolean){wrSave({workers:Number(v)||0})}
 function wrSetAuto(v:string|number|boolean){wrSave({autoRefreshEnabled:v===true})}
 function wrSetDays(v:string|number|boolean){wrSave({autoRefreshDays:Number(v)||3})}
 function wrSetCalc(v:string|number|boolean){wrSave({autoRefreshCalc:v===true})}
+function wrSetQuick(v:string|number|boolean){wrSave({quickTrials:Number(v)||0})}
 const wrJobs:Record<string,string>={ranks:'刷新职业榜',profiles:'补齐配置',calc:'计算胜率',refresh:'全量重抓'}
 const wrPercent=computed(()=>{
  const p=wr.value.progress
@@ -236,6 +237,7 @@ const wrEta=computed(()=>{
   <label>定时全量重抓<el-switch :model-value="wr.settings.autoRefreshEnabled" :disabled="preview||!!wr.job" @change="wrSetAuto"/></label>
   <label>重抓间隔<el-select :model-value="wr.settings.autoRefreshDays" :disabled="preview||!!wr.job||!wr.settings.autoRefreshEnabled" @change="wrSetDays"><el-option v-for="d in 14" :key="d" :value="d" :label="'每 '+d+' 天'"/></el-select></label>
   <label>重抓后自动重算胜率<el-switch :model-value="wr.settings.autoRefreshCalc" :disabled="preview||!!wr.job" @change="wrSetCalc"/></label>
+  <label>两阶段粗筛<el-select :model-value="wr.settings.quickTrials" :disabled="preview||!!wr.job" @change="wrSetQuick"><el-option :value="0" label="关闭 · 每组 1000 场"/><el-option :value="200" label="200 场粗筛 · 擦边补满"/><el-option :value="300" label="300 场粗筛 · 擦边补满"/></el-select></label>
  </div>
  <p class="hint">上次全量重抓：{{wr.settings.lastFullRefreshAt?fmt(wr.settings.lastFullRefreshAt):'从未执行'}} · {{wr.settings.autoRefreshEnabled?'定时抓取已开启：后台每分钟检查，距上次超过 '+wr.settings.autoRefreshDays+' 天自动跑一轮（不弹确认，可点「暂停」）':'定时抓取已关闭'}}。职业榜与对手快照为全局共享缓存（同一服务器的多个游戏账号复用一份）；我方快照、胜率与设置按游戏账号分别存储在服务器数据库；只发职业榜与 prepareBattle 快照请求，不结算、不耗体力</p>
  <p v-if="!wr.me.hasProfile" class="hint">当前账号还没有我方对战快照：点「补齐配置」或「立即全量重抓」抓取一次即可（对手配置已共享，通常只需 1 次请求）。</p>
