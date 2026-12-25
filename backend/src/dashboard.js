@@ -290,6 +290,7 @@ export class Dashboard {
         results: Array.isArray(state.territory?.results) ? state.territory.results.slice(0, 30) : [],
       },
       territoryControl: acct.territoryControl?.get ? acct.territoryControl.get() : null,
+      duel: this.accountManager?.duel?.view ? this.accountManager.duel.view(acct.id) : null,
       farmControl: acct.farmControl?.get ? acct.farmControl.get() : null,
       notificationControl: acct.notificationControl?.get ? acct.notificationControl.get() : null,
     };
@@ -823,6 +824,30 @@ export class Dashboard {
           return;
         }
         this.json(response, 200, this.overviewPayload(user));
+        return;
+      }
+      if (url.pathname === "/api/duel/control") {
+        if (method === "POST") {
+          const body = await readJsonBody(request);
+          const accountId = url.searchParams.get("account") || (body && typeof body.account === "string" ? body.account : "");
+          const acct = this.findAccountFor(user, accountId);
+          if (!acct) {
+            this.json(response, 404, { error: `账号不存在: ${accountId}` });
+            return;
+          }
+          if (this.preview || !this.accountManager?.duel?.setControl) {
+            this.json(response, 403, { error: "只读预览，无法修改胜率设置" });
+            return;
+          }
+          await this.accountManager.duel.setControl({
+            ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+            ...(body.leadMinutes !== undefined ? { leadMinutes: body.leadMinutes } : {}),
+            ...(body.maxWorkers !== undefined ? { maxWorkers: body.maxWorkers } : {}),
+          });
+          this.json(response, 200, { ok: true, duel: this.accountManager.duel.getControl() });
+          return;
+        }
+        this.json(response, 200, { ok: true, duel: this.accountManager?.duel?.getControl?.() || { enabled: false, leadMinutes: 5 } });
         return;
       }
       if (url.pathname === "/api/territory/control" || url.pathname === "/api/farm/control") {

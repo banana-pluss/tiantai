@@ -23,6 +23,8 @@ import { dungeonService } from "./dungeon.js";
 import { raidAccounts } from "./raid-accounts.js";
 import { furnaceService } from "./furnace.js";
 import { lukeRaidService } from "./luke-raid.js";
+import { DuelService } from "./duel-preheat.js";
+import { prepareDuelEngine } from "./duel-engine.js";
 
 function parseArgs(argv) {
   const args = { config: "config.json", command: "start" };
@@ -171,10 +173,26 @@ async function main() {
     cooldownMaxMs: Number(config.rateLimit?.cooldownMaxMs ?? 60000),
   });
 
+  let duel = null;
   const accounts = [];
   for (const def of accountDefs(config, baseDir)) {
     accounts.push(await createAccount(def));
   }
+
+  const duelConfig = { enabled: false, leadMinutes: 5, maxWorkers: 2 };
+  duel = await new DuelService({
+    accounts, pacer, storage,
+    baseDir, config: duelConfig, logger: rootLogger.scoped("duel", "乐斗胜率"),
+    engine: prepareDuelEngine,
+    timer: config.previewOnly !== true,
+  }).init();
+  for (const acct of accounts) {
+    if (acct.territory) {
+      acct.territory.setDuel(duel, acct.id);
+      duel.registerTerritory(acct.id, acct.territory);
+    }
+  }
+  if (config.previewOnly !== true) duel.start();
 
   function findAccountById(id) {
     if (!id) return accounts.find((item) => item.enabled) || accounts[0] || null;
@@ -255,6 +273,7 @@ async function main() {
     }
     acct.farm = null;
     acct.territory = null;
+    duel?.registerTerritory(acct.id, null);
     acct.signer = null;
     acct.notifier = null;
     acct.mode = "waiting-bootstrap";
@@ -312,12 +331,16 @@ async function main() {
       acct.notifier = notifier;
       acct.farm = new FarmRunner({ api, store: acct.store, config: acct.runtime.farm, logger: acct.logger, notifier });
       acct.territory = new TerritoryRunner({ api, store: acct.store, config: acct.runtime.territory, logger: acct.logger, pacer });
+      if (duel) {
+        acct.territory.setDuel(duel, acct.id);
+        duel.registerTerritory(acct.id, acct.territory);
+      }
       if (acct.enabled !== false) {
         acct.scheduler = new Scheduler({ store: acct.store, logger: acct.logger, notifier });
         acct.scheduler.add("farm", acct.farm, true);
         acct.scheduler.add("territory", acct.territory, true);
         acct.mode = "ready";
-        acct.modeText = "：纯签名接口模式，不做胜率筛选";
+        acct.modeText = "：纯签名接口模式" + (duel.enabled ? "，已启用乐斗胜率排序" : "，胜率模拟未启用");
         acct.logger.info("main", `天台服务已启动${acct.modeText}`);
       } else {
         acct.mode = "disabled";
@@ -588,6 +611,7 @@ async function main() {
     },
     activity,
     gangBoss,
+    duel,
     lukeRaid,
     furnace,
     dungeon,
@@ -801,7 +825,7 @@ async function main() {
     rootLogger.info("main", `收到 ${signal}，正在停止…`);
     const draining = Promise.allSettled([
       ...accounts.map(acct => acct.scheduler?.stop()), dashboard.close(),
-      activity.stop(), gangBoss.stop(), dungeon.stopAll(), furnace.stopAll(), lukeRaid.stopAll(),
+      activity.stop(), gangBoss.stop(), dungeon.stopAll(), furnace.stopAll(), lukeRaid.stopAll(), duel.stop(),
     ]);
     // Flush immediately, then capture anything completed by in-flight jobs.
     // Leave headroom within systemd's 30 second stop timeout.

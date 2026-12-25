@@ -1,13 +1,26 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
 import {Leaf,Swords,ScrollText,MapPinned,Settings2,Wallet,Pause,Play,Save} from 'lucide-vue-next'
-import {page,fmt,preview,query,request,run,busy,refresh,go,type Detail,type Numbers,type Farm,type Territory} from './core'
+import {page,fmt,preview,query,request,run,busy,refresh,go,type Detail,type Numbers,type Farm,type Territory,type Duel} from './core'
 const props=defineProps<{data:Detail}>()
 const copy=<T,>(x:T):T=>JSON.parse(JSON.stringify(x))
 const f=ref(copy(props.data.farmControl)),t=ref(copy(props.data.territoryControl))
 const fDirty=ref(false),tDirty=ref(false)
+const duel=ref<Duel|null>(props.data.duel?copy(props.data.duel):null)
+const duelBusy=ref(false)
 watch(()=>JSON.stringify(props.data.farmControl),()=>{if(!fDirty.value)f.value=copy(props.data.farmControl)})
 watch(()=>JSON.stringify(props.data.territoryControl),()=>{if(!tDirty.value)t.value=copy(props.data.territoryControl)})
+watch(()=>JSON.stringify(props.data.duel||null),()=>{if(!duelBusy.value&&props.data.duel)duel.value=copy(props.data.duel)})
+async function toggleDuel(){
+ if(duelBusy.value||preview.value)return
+ duelBusy.value=true
+ try{
+  const r=await request<{duel:Duel}>('duel/control'+q,{enabled:!(duel.value?.enabled)})
+  duel.value={...duel.value,...r.duel};await refresh()
+ }finally{duelBusy.value=false}
+}
+function duelState(s:string){return ({ready:'已就绪',pending:'待计算',fetching:'刷新中',failed:'失败不重试'}[s]||s)}
+function duelRate(row:{rate?:number,wins?:number,trials?:number}){return Number.isFinite(row.rate)?(row.rate!*100).toFixed(1)+'%':'—'}
 const crops=computed(()=>{
  const items=[...f.value.crops]
  for(const c of [f.value.crop,f.value.eveningCrop])if(c?.id&&!items.some(i=>i.id===c.id))items.unshift(c)
@@ -78,6 +91,17 @@ function territory(){
  <label v-for="key in (['openHourStart','openHourEnd'] as const)" :key="key">{{key==='openHourStart'?'休战开始':'休战结束'}}<el-select v-model="t[key]" @change="tDirty=true"><el-option v-for="h in 24" :key="h" :value="h-1" :label="String(h-1).padStart(2,'0')+':00'"/></el-select></label>
  <label v-for="[key,name,min,max] in nums" :key="key">{{name}}<el-input-number v-model="t[key]" :min="min" :max="max" :precision="0" @change="tDirty=true"/></label>
  </div><div class="actions"><small v-if="tDirty">有未保存的修改</small><el-button type="primary" id="terrSave" :disabled="preview" :loading="busy.has('territory')" @click="territory"><Save/>保存抢地盘设置</el-button></div>
+</section>
+<section class="panel"><h2><ScrollText/>乐斗胜率 <sup>{{duel?.rows?.length||0}}</sup></h2>
+ <p class="hint">只对本来要攻打/报名的格子在开放前提前取一次配置（好友乐斗同源，1000 场本地估算）；同一对手当天缓存跨图共用，跨日重新取。胜率只用于候选排序，不改变原有门禁与结算。<span v-if="duel?.summary"> · {{duel.summary}}</span></p>
+ <div class="grid">
+  <div class="switch">启用胜率预热与排序<el-switch :model-value="!!duel?.enabled" :loading="duelBusy" :disabled="preview" @change="toggleDuel"/></div>
+ </div>
+ <div class="table-wrap"><table aria-label="乐斗胜率估算"><thead><tr><th>对手 userId</th><th>状态</th><th>胜率</th><th>胜 / 平 / 负</th><th>场次</th><th>取样时间</th></tr></thead><tbody>
+  <tr v-for="r in (duel?.rows||[])" :key="r.enemyId"><td>{{r.enemyId}}</td><td>{{duelState(r.state)}}</td><td><b v-if="r.state==='ready'">{{duelRate(r)}}</b><span v-else>—</span></td><td v-if="r.state==='ready'">{{r.wins}} / {{r.draws}} / {{r.losses}}</td><td v-else>—</td><td>{{r.trials||1000}}</td><td>{{r.snapshotAt?fmt(r.snapshotAt):'—'}}</td></tr>
+  <tr v-if="!(duel?.rows||[]).length"><td colspan="6" class="hint">{{duel?.enabled?'今日暂无已预热对手':'胜率功能已关闭或只读预览'}}</td></tr>
+ </tbody></table></div>
+ <p class="hint" v-if="duel&&duel.rows&&duel.rows.some(r=>r.state==='failed')">部分对手今日配置刷新/模拟失败，已按原顺序处理，不重试、不使用旧成绩。</p>
 </section>
 <section class="panel"><h2><ScrollText/>最近战报 <sup>{{data.territory.results.length}}</sup></h2>
  <div v-for="(r,i) in data.territory.results" :key="i" class="report"><b>{{r.mapName}} · {{r.slotName}}</b> <span :class="r.tone==='success'?'good':''">{{r.status}} {{r.final===false?'进行中':''}}</span><small>{{r.rank?'第 '+r.rank+' 名 · ':''}}{{fmt(r.at)}}</small><p v-if="r.detail">{{r.detail}}</p></div>

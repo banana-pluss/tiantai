@@ -1,5 +1,6 @@
 import { Pacer } from "./pacer.js";
 import { refilling } from "./dungeon-stamina.js";
+import { orderByWinRate, collectCandidates, contributionOk } from "./duel-preheat.js";
 import {
   chinaDateKey,
   chinaHour,
@@ -103,6 +104,70 @@ export class TerritoryRunner {
     this.staminaUseAt = 0;
     this.quietLoggedDate = "";
     this.lastQuietLogAt = 0;
+    this.duel = null;
+    this.duelAccountId = "";
+    this.lastOverview = null;
+  }
+
+  /** Attach the optional win-rate service (orders ready candidates only; disabled = no-op). */
+  setDuel(duel, accountId = "") {
+    this.duel = duel || null;
+    this.duelAccountId = String(accountId || "");
+  }
+
+  /** Shape exposed for the preheat service: same gates as #pickCandidates, no side effects. */
+  duelTargets({ accountId = this.duelAccountId, now = this.nowMs() } = {}) {
+    if (!this.cfg.enabled || this.cfg.autoRegister === false) return [];
+    if (this.#zeroAttackQuiet()) return [];
+    if (!this.lastOverview) return [];
+    const mine = Array.isArray(this.lastOverview.mineList) ? this.lastOverview.mineList : [];
+    const remaining = Number(this.lastOverview.attacksRemaining);
+    if (mine.length > 0 && this.cfg.skipAttackWhenHasTerritory !== false) return [];
+    if (Number.isFinite(remaining) && remaining <= 0) return [];
+    const userSlug = this.cfg.userId ?? this.lastOverview?.userId ?? null;
+    // If our own userId is unknown, treat the current occupied slot(s) as ours by map/slot/key.
+    const ownKeys = new Set((Array.isArray(this.lastOverview?.mineList) ? this.lastOverview.mineList : []).map((m) => `${m.mapId ?? m.map_id}|${m.slotId ?? m.slot_id}`));
+    const result = [];
+    for (const [slug, detail] of this.lastDetail) {
+      const slots = Array.isArray(detail.slots) ? detail.slots : [];
+      const mapId = detail.id ?? slug;
+      const eligible = slots.filter((slot) => {
+        if (!slot || !slot.occupier) return false;
+        const id = Number(slot.occupier.userId ?? slot.occupier.user_id);
+        if (!Number.isSafeInteger(id) || id <= 0) return false;
+        // Own candidate: identified by game userId (when known), or by our own occupied map/slot, or mine flag.
+        if (userSlug && id === Number(userSlug)) return false;
+        if (ownKeys.has(`${mapId}|${slot.id ?? slot.slotId}`)) return false;
+        if (slot.attackedTodayByMe === true) return false;
+        if (slot.is_mine === true || slot.mine === true || slot.occupier.isMine === true || slot.occupier.is_mine === true) return false;
+        if (!contributionOk(slot, this.cfg)) return false;
+        return true;
+      });
+      const mapDetail = { ...detail, id: mapId, slots: eligible };
+      const list = collectCandidates({ detail: mapDetail, territory: this.cfg, userId: userSlug, now, cfg: this.cfg, attacked: this.state.attackedSlots || [], lottery: detail.lottery !== false });
+      for (const item of list) {
+        if (this.#slotBlocked({ id: item.slotId, name: item.name })) continue;
+        result.push({ accountId, ...item, lottery: detail.lottery !== false });
+        if (result.length >= 200) return result;
+      }
+    }
+    return result;
+  }
+
+  /** Reorder already-approved candidates by today's ready win rate; unknown ones keep their slot. */
+  #orderByDuel(picked) {
+    const duel = this.duel;
+    if (!duel || !duel.enabled || !this.duelAccountId) return picked;
+    const enemyOf = (slot) => {
+      const occupant = slot?.occupier;
+      return occupant && typeof occupant === "object" ? (occupant.userId ?? occupant.user_id) : null;
+    };
+    if (typeof duel.order === "function") return duel.order(this.duelAccountId, picked, enemyOf);
+    if (typeof duel.rate !== "function") return picked;
+    return orderByWinRate(picked, (slot) => {
+      const id = enemyOf(slot);
+      return id != null ? duel.rate(this.duelAccountId, String(id)) : null;
+    });
   }
 
   get state() { return this.store.get("territory"); }
@@ -193,7 +258,7 @@ export class TerritoryRunner {
         this.lastSummary = "总览读取失败，下拍重试";
         return Math.max(1000, this.cfg.scanIntervalMs - (Date.now() - started));
       }
-      const today = chinaDateKey(this.nowMs());
+      this.lastOverview = { mineList: overview.mine || [], attacksRemaining: overview.attacksRemaining, userId: overview.userId ?? null, at: Date.now() };      const today = chinaDateKey(this.nowMs());
       if (Number.isFinite(overview.attacksRemaining) &&
           (this.state.attacksRemaining !== overview.attacksRemaining || this.state.attacksRemainingDate !== today)) {
         this.store.update((state) => {
@@ -241,7 +306,8 @@ export class TerritoryRunner {
         candidates += picked.length;
         this.logger.debug("territory", `${map} 候选 ${picked.length}/${slots.length}`);
         if (!this.cfg.autoRegister) continue;
-        for (const slot of picked) {
+        // Win-rate ordering only reorders candidates that already passed every gate above.
+        for (const slot of this.#orderByDuel(picked)) {
           if (writes >= this.cfg.maxWritesPerTick) break;
           if (this.windowClosedPauseUntil > this.nowMs()) {
             this.logger.debug("territory", `报名窗口关闭冷却中，跳过本拍剩余报名（剩 ${Math.round((this.windowClosedPauseUntil - this.nowMs()) / 1000)}s）`);
