@@ -87,6 +87,20 @@ function auto(){
  for(let i=0;i+1<rows.length;i+=2)teams.value.push({name:'第 '+(i/2+1)+' 队',members:[rows[i].id,rows[i+1].id]})
  dirty.value=true
 }
+function saveTeams(){
+ const ids=new Set(data.value.members.map(m=>m.id))
+ if((!captain.value&&teams.value.length>0)||(captain.value&&!ids.delete(captain.value))){
+  ElMessage.warning('请选择名单中的固定队长')
+  return
+ }
+ for(const [i,team] of teams.value.entries()){
+  if(team.members.length!==2||!team.members.every(id=>ids.delete(id))){
+   ElMessage.warning('第 '+(i+1)+' 队需要两名不同队员，不能重复选人或兼任固定队长')
+   return
+  }
+ }
+ void call('save',{captain:captain.value||'',teams:teams.value})
+}
 function move(i:number,to:number){
  const [row]=teams.value.splice(i,1)
  teams.value.splice(to,0,row)
@@ -110,8 +124,8 @@ function start(index?:number){
  <FreeRoom kind="furnace" :party="data.party" :members="data.members" :disabled="locked||dirty" :busy="busy" :apply="call"/>
  <div class="metrics">
   <div><small>可挑战 / 已录入</small><strong>{{eligible}} / {{data.members.length}}</strong></div>
-  <div><small>固定队长</small><strong>{{name(data.captain)}}</strong></div>
-  <div><small>已保存队伍</small><strong>{{data.teams.length}} 组</strong></div>
+  <div><small>固定队长{{dirty?'（待保存）':''}}</small><strong>{{name(captain)}}</strong></div>
+  <div><small>{{dirty?'队伍（待保存）':'已保存队伍'}}</small><strong>{{teams.length}} 组</strong></div>
   <div><small>任务状态</small><strong>{{data.review?'待核对':data.active?'运行中':'空闲'}}</strong></div>
  </div>
  <el-alert v-if="err" type="error" :title="err" :closable="false"/>
@@ -153,7 +167,7 @@ function start(index?:number){
    <el-button :disabled="locked||i===0" @click="move(i,i-1)">上移</el-button>
    <el-button :disabled="locked" type="danger" plain title="删除分组" @click="teams.splice(i,1);dirty=true"><Trash2/></el-button>
   </div>
-  <div class="bar"><el-button type="primary" :disabled="locked||!dirty" @click="call('save')">保存队伍</el-button>
+  <div class="bar"><el-button type="primary" :disabled="locked||!dirty" @click="saveTeams">保存队伍</el-button>
    <el-button :disabled="!dirty" @click="reset">恢复已保存分组</el-button>
    <span v-if="dirty">正在编辑，保存后可启动</span></div>
  </div>
@@ -226,8 +240,8 @@ small,p{display:block;color:var(--muted,#75819a);line-height:1.65;margin:3px 0}
 .metrics>div,.live{background:var(--surface-2,#f7f8fc)}
 strong{font-size:20px}
 .live{border-left:4px solid #ed9244}
-nav{border-bottom:1px solid var(--line,#e6e8f1)}
-nav button{font:inherit;cursor:pointer;background:none;border:none;color:inherit;padding:10px 12px;border-bottom:3px solid transparent}
+nav{border-bottom:1px solid var(--line,#e6e8f1);padding-bottom:0}
+nav button{width:auto;margin:0;border-radius:0;font:inherit;cursor:pointer;background:none;border:none;color:inherit;padding:10px 12px;border-bottom:3px solid transparent}
 nav .chosen{color:var(--primary,#6957db);border-color:currentColor;font-weight:650}
 .bar .el-input,.bar .el-select{width:min(100%,208px)}
 .bar .el-button{margin:0}
