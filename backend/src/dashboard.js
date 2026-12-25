@@ -1,9 +1,11 @@
 import { gameAccountLimit } from "./users.js";
 import http from "node:http";
+import os from "node:os";
 import { gzipSync } from "node:zlib";
 import { errorMessage, readJson } from "./utils.js";
 import { SESSION_COOKIE, SessionStore, parseCookies } from "./sessions.js";
 import { describeNetwork, probeEgress, requestUrl } from "./net-client.js";
+import { setWinRateWorkerCap } from "./winrate-engine.js";
 
 
 
@@ -37,7 +39,128 @@ export class Dashboard {
     this.latencyCache = { at: 0, map: new Map() };
     this.latencyPromise = null;
     this.loginFailures = new Map();
+    this.winrateRecalc = null;
     this.server = null;
+  }
+
+  /** 当前面板用户可见的其他游戏账号的胜率库摘要（不含当前选中的账号） */
+  winratePeersView(user, excludeId) {
+    const peers = this.userAccounts(user).filter((acct) => acct.id !== excludeId && acct.winRate?.summary);
+    const accounts = peers.map((acct) => {
+      const s = acct.winRate.summary();
+      return {
+        id: acct.id,
+        name: acct.name,
+        meName: s.me.name,
+        hasProfile: s.me.hasProfile,
+        stale: s.counts.stale,
+        computed: s.counts.computed,
+        missing: s.counts.missing,
+        total: s.counts.total,
+        job: s.job,
+        progress: s.progress,
+        autoRefreshEnabled: s.settings.autoRefreshEnabled,
+      };
+    });
+    return {
+      running: this.winrateRecalc?.running === true,
+      staleTotal: accounts.reduce((sum, item) => sum + item.stale, 0),
+      accounts,
+    };
+  }
+
+  /** 胜率库诊断报告：远程排查用（服务器上不方便登录时，复制这段即可定位问题） */
+  winrateDiagnose(user) {
+    const accounts = this.userAccounts(user);
+    const stamp = (value) => new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+    const lines = [];
+    lines.push("天台 · 胜率库诊断报告");
+    lines.push(`生成时间：${stamp(Date.now())}`);
+    lines.push(`面板用户：${user?.username || "-"}（${user?.role || "-"}）`);
+    lines.push(`服务：pid ${process.pid} · 已运行 ${Math.round(process.uptime() / 60)} 分钟`);
+    let staleTotal = 0;
+    for (const acct of accounts) {
+      const svc = acct.winRate;
+      if (!svc?.summary) {
+        lines.push(`- ${acct.name}（${acct.id}）：未启用胜率库`);
+        continue;
+      }
+      const s = svc.summary();
+      const v = svc.view();
+      staleTotal += s.counts.stale;
+      lines.push(`- ${acct.name}（${acct.id}）`);
+      lines.push(`    名单 ${s.counts.roster} · 对手配置 ${s.counts.profiles} · 已算 ${s.counts.computed} · 过期 ${s.counts.stale} · 未配置 ${s.counts.missing}`);
+      lines.push(`    官网战斗模块：${v.engineVersion || "未加载"}${v.engineError ? ` · 错误：${v.engineError}` : "（正常）"}`);
+      if (v.engineRetryAt) lines.push(`    引擎将在 ${stamp(v.engineRetryAt)} 自动重试适配`);
+      lines.push(`    上次全量重抓：${s.settings.lastFullRefreshAt ? stamp(s.settings.lastFullRefreshAt) : "从未"}`);
+      if (s.job) lines.push(`    当前任务：${s.job}`);
+    }
+    lines.push(`过期胜率合计：${staleTotal} 条`);
+    lines.push("排查建议：");
+    lines.push("1) 「官网战斗模块」为空或报错 = 官网刚发版，10 分钟内会自动重新适配；也可手动点一次「计算胜率」触发适配。");
+    lines.push("2) 「过期」来自我方或对手配置变化（属性、装备、锻体等），点「重算所有账号过期胜率」一次补齐。");
+    lines.push("3) 表格完全为空时按顺序点「刷新职业榜」→「补齐配置」→「计算胜率」。");
+    return { text: lines.join("\n") };
+  }
+
+  /** 后台依次重算当前面板用户可见账号的过期胜率（只做本地离线模拟，不发官网快照请求） */
+  recalcStaleWinrates(user) {
+    if (this.winrateRecalc?.running) throw Error("已有过期胜率重算正在进行中，请等待完成");
+    const candidates = this.userAccounts(user).filter((acct) => acct.winRate?.summary);
+    const targets = candidates.filter((acct) => {
+      if (acct.winRate.job) return false;
+      const s = acct.winRate.summary();
+      return s.me.hasProfile && s.counts.stale > 0;
+    });
+    if (!targets.length) {
+      return { started: [], skipped: candidates.length, running: false, message: "没有需要重算的过期胜率" };
+    }
+    const state = { running: true, startedAt: Date.now(), total: targets.length, done: 0, skipped: 0, errors: [], current: [], userId: user?.id || "" };
+    this.winrateRecalc = state;
+    // 多账号并行重算：账号并发按 CPU 核数收敛，同时收紧每个账号的 worker 数，避免抢地盘任务被挤占
+    const cores = os.availableParallelism?.() || os.cpus().length || 4;
+    const accountLimit = Math.max(1, Math.min(2, Math.floor(cores / 2)));
+    const workerCap = Math.max(1, Math.floor(Math.max(1, cores - 1) / accountLimit));
+    (async () => {
+      setWinRateWorkerCap(workerCap);
+      let cursor = 0;
+      const runners = Array.from({ length: Math.min(accountLimit, targets.length) }, async () => {
+        while (cursor < targets.length) {
+          const acct = targets[cursor++];
+          const svc = acct.winRate;
+          state.current.push(acct.name || acct.id);
+          try {
+            if (svc.job) {
+              state.skipped += 1;
+            } else {
+              await svc.startJob("calc");
+            }
+          } catch (error) {
+            state.skipped += 1;
+            state.errors.push(`${acct.name || acct.id}: ${errorMessage(error)}`);
+          }
+          state.done += 1;
+          state.current = state.current.filter((name) => name !== (acct.name || acct.id));
+        }
+      });
+      await Promise.all(runners);
+    })().catch((error) => {
+      state.errors.push(errorMessage(error));
+    }).finally(() => {
+      state.running = false;
+      state.current = [];
+      setWinRateWorkerCap(0);
+      this.logger?.info?.(
+        "winrate",
+        `过期胜率批量重算结束：完成 ${state.done - state.skipped}/${state.total} 个账号${state.errors.length ? `，跳过或失败 ${state.errors.length} 个（${state.errors.slice(0, 3).join("；")}）` : ""}`,
+      );
+    });
+    return {
+      started: targets.map((acct) => acct.id),
+      skipped: candidates.length - targets.length,
+      running: true,
+      message: `已开始重算 ${targets.length} 个账号的过期胜率（并发 ${Math.min(accountLimit, targets.length)}）`,
+    };
   }
 
   ownerView(user, acct) {
@@ -246,7 +369,7 @@ export class Dashboard {
     this.send(response, status, JSON.stringify(value), "application/json; charset=utf-8", headers);
   }
 
-  accountPayload(acct) {
+  accountPayload(acct, withWinrate = true) {
     const base = typeof acct.getStatus === "function" ? acct.getStatus() : { mode: acct.mode, modeText: acct.modeText, jobs: [] };
     const state = acct.store?.state || {};
     const memory = process.memoryUsage();
@@ -292,6 +415,7 @@ export class Dashboard {
       territoryControl: acct.territoryControl?.get ? acct.territoryControl.get() : null,
       farmControl: acct.farmControl?.get ? acct.farmControl.get() : null,
       notificationControl: acct.notificationControl?.get ? acct.notificationControl.get() : null,
+      winrate: withWinrate && acct.winRate?.view ? acct.winRate.view() : null,
     };
   }
 
@@ -312,7 +436,7 @@ export class Dashboard {
       accounts: owned.map((acct) => {
         const sign = this.accountManager?.activity?.view(acct);
         const boss = this.accountManager?.gangBoss?.view(acct);
-        const payload = this.accountPayload(acct);
+        const payload = this.accountPayload(acct, false);
         const territory = payload.territoryControl;
         const tj = (payload.jobs || []).find((job) => job.name === "territory");
         return {
@@ -681,6 +805,62 @@ export class Dashboard {
         await this.handleAdmin(request, response, url, user, token);
         return;
       }
+      if (url.pathname === "/api/winrate/recalc-all") {
+        if (method !== "POST") {
+          this.json(response, 405, { error: "method not allowed" });
+          return;
+        }
+        if (this.preview) {
+          this.json(response, 403, { error: "只读预览" });
+          return;
+        }
+        await readJsonBody(request).catch(() => ({}));
+        const result = this.recalcStaleWinrates(user);
+        this.json(response, 200, { ok: true, ...result });
+        return;
+      }
+      if (url.pathname === "/api/winrate/diagnose") {
+        if (method !== "GET" && method !== "HEAD") {
+          this.json(response, 405, { error: "method not allowed" });
+          return;
+        }
+        this.json(response, 200, { ok: true, ...this.winrateDiagnose(user) });
+        return;
+      }
+      if (url.pathname === "/api/winrate/action" || url.pathname === "/api/winrate/settings") {
+        if (method !== "POST") {
+          this.json(response, 405, { error: "method not allowed" });
+          return;
+        }
+        if (this.preview) {
+          this.json(response, 403, { error: "只读预览" });
+          return;
+        }
+        const body = await readJsonBody(request);
+        const accountId = url.searchParams.get("account") || (body && typeof body.account === "string" ? body.account : "");
+        const acct = this.findAccountFor(user, accountId);
+        if (!acct) {
+          this.json(response, 404, { ok: false, error: `账号不存在: ${accountId}` });
+          return;
+        }
+        const svc = acct.winRate;
+        if (!svc) {
+          this.json(response, 404, { ok: false, error: "胜率库服务不可用" });
+          return;
+        }
+        let view;
+        if (url.pathname === "/api/winrate/action") {
+          const action = String(body?.action || "");
+          if (action === "start") svc.startJob(String(body?.job || ""));
+          else if (action === "stop") svc.stopJob();
+          else throw Error("无效的胜率库操作");
+          view = svc.view();
+        } else {
+          view = await svc.updateSettings(body || {});
+        }
+        this.json(response, 200, { ok: true, account: acct.id, winrate: view });
+        return;
+      }
       if (url.pathname === "/api/gang-boss") {
         const service = this.accountManager.gangBoss;
         if (method === "GET") {
@@ -815,6 +995,7 @@ export class Dashboard {
             return;
           }
           const view = this.accountPayload(acct);
+          view.winratePeers = this.winratePeersView(user, acct.id);
           if (managesAllAccounts(user)) {
             const owner = acct.owner ? this.users.findById(acct.owner) : user;
             Object.assign(view, this.ownerView(user, acct), { ownerNetwork: owner ? this.networkView(owner.network) : null });

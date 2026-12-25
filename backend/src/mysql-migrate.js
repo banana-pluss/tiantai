@@ -16,6 +16,7 @@ function paths(dir,cfg) {
     user:local(dir,cfg.usersFile||"users.json"),
     themes:local(dir,"themes.json"),
     lukeRaid:local(dir,"luke-raid.json"), furnace:local(dir,"furnace.json"), dungeon:local(dir,"dungeon.json"),
+    winrate:local(dir,cfg.winrateFile||"winrate.json"),
     profiles:local(dir,cfg.notificationProfilesFile||"notify-profiles.json"),
     egress:local(dir,cfg.egressOptionsFile||"egress-options.json"),
     log:local(dir,cfg.logFile||"logs/qpet.log")
@@ -61,7 +62,7 @@ async function collect(dir,cfg) {
   take(path.join(dir,"config.json"));
   // The active panel users are already in MySQL. An old users.json can contain deleted users.
   take(p.user);
-  const data={root,profiles:json(p.profiles),egress:json(p.egress),themes:json(p.themes),lukeRaid:json(p.lukeRaid),furnace:json(p.furnace),dungeon:json(p.dungeon),accounts:[],
+  const data={root,profiles:json(p.profiles),egress:json(p.egress),themes:json(p.themes),lukeRaid:json(p.lukeRaid),furnace:json(p.furnace),dungeon:json(p.dungeon),winrate:json(p.winrate),accounts:[],
     log:take(p.log)?.toString()||"",previous:take(p.log+".1")?.toString()||"",extras:[]};
   const dirs=new Set();
   for(const def of accounts) {
@@ -84,7 +85,7 @@ async function extract(store) {
   const {mysql,...others}=users;
   root.users=others;
   const data={root,accounts:[],log:await store.history(),previous:await store.history(1)};
-  for(const name of ["profiles","egress","extras","themes","lukeRaid","furnace","dungeon"]) data[name]=await store.globalDoc(name).readDocument(null);
+  for(const name of ["profiles","egress","extras","themes","lukeRaid","furnace","dungeon","winrate"]) data[name]=await store.globalDoc(name).readDocument(null);
   for(const def of accounts) {
     const item={def};
     for(const kind of kinds) item[kind]=await store.document(def.id,kind).readDocument(null);
@@ -114,7 +115,7 @@ async function exportFiles(output,data,users,mysql,archived) {
   const cfg={...data.root,users:{...data.root.users,mysql:connection},accounts:data.accounts.map(a=>a.def)};
   const p=paths(output,cfg);
   await put(output,p.user,encode({version:1,users}));
-  for(const type of ["profiles","egress","themes","lukeRaid","furnace","dungeon"]) if(data[type]) await put(output,p[type],encode(data[type]));
+  for(const type of ["profiles","egress","themes","lukeRaid","furnace","dungeon","winrate"]) if(data[type]) await put(output,p[type],encode(data[type]));
   if(data.log) await put(output,p.log,data.log);
   if(data.previous) await put(output,p.log+".1",data.previous);
   async function account(d,a) {

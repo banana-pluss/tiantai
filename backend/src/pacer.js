@@ -13,6 +13,23 @@ export class Pacer {
     this.writeStamps = [];
     this.hits = 0;
     this.cooldownUntil = 0;
+    // 写请求意向数：有账号正在准备写请求时，后台读任务（胜率快照等）应当让路
+    this.writeIntent = 0;
+  }
+
+  /** 登记一次写请求意向（写优先：期间后台读请求让路） */
+  noteWriteIntent() {
+    this.writeIntent += 1;
+  }
+
+  /** 释放写请求意向 */
+  releaseWriteIntent() {
+    this.writeIntent = Math.max(0, this.writeIntent - 1);
+  }
+
+  /** 后台读请求是否需要让路：有写请求在途，或官网正处于限频冷却 */
+  readBlocked() {
+    return this.writeIntent > 0 || this.cooldownUntil > Date.now();
   }
 
   /** 先占用读闸门（按调用方自己的间隔），再执行 task */

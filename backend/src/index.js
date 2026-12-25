@@ -12,6 +12,7 @@ import { Scheduler } from "./scheduler.js";
 import { Signer } from "./signer.js";
 import { Store } from "./store.js";
 import { ALL_MAPS, TerritoryRunner } from "./territory.js";
+import { WinRateService, createWinRateStore } from "./winrate.js";
 import { errorMessage, readJson, writeJsonAtomic } from "./utils.js";
 import { loginAndBind, passwordLogin, registerSigningKey } from "./account-login.js";
 import { UserStore, gameAccountLimit } from "./users.js";
@@ -90,6 +91,9 @@ function territoryFromConfig(runtime) {
     skipAttackWhenHasTerritory: cfg.skipAttackWhenHasTerritory !== false,
     contributionFilterEnabled: cfg.contributionFilterEnabled !== false,
     contributionMin: Number(cfg.contributionMin ?? 90),
+    winRateFilterEnabled: cfg.winRateFilterEnabled === true,
+    winRateMinPercent: Number(cfg.winRateMinPercent ?? 55),
+    winRateAllowUnknown: cfg.winRateAllowUnknown === true,
     restEnabled: cfg.restEnabled !== false,
     openHourStart: Number(cfg.openHourStart ?? 22),
     openHourEnd: Number(cfg.openHourEnd ?? 7),
@@ -161,6 +165,12 @@ async function main() {
   );
   await notifyProfiles.init();
   const resolve = (value, fallback) => path.resolve(baseDir, value || fallback);
+  // 胜率库数据（名单/配置快照/胜率/设置）：全量 MySQL 模式写运行库 settings，文件模式写 winrate.json
+  const winrateStore = await createWinRateStore({
+    storage,
+    file: path.resolve(baseDir, config.winrateFile || "winrate.json"),
+    logger: rootLogger,
+  });
   const globalApiBase = String(config.apiBase || "https://api.duanwuqiufenmao.top/api");
 
   const legacyTerritory = config.territory || {};
@@ -311,7 +321,7 @@ async function main() {
       const notifier = new Notifier({ ...notifyArgs, logger: acct.logger, accountLabel: acct.name });
       acct.notifier = notifier;
       acct.farm = new FarmRunner({ api, store: acct.store, config: acct.runtime.farm, logger: acct.logger, notifier });
-      acct.territory = new TerritoryRunner({ api, store: acct.store, config: acct.runtime.territory, logger: acct.logger, pacer });
+      acct.territory = new TerritoryRunner({ api, store: acct.store, config: acct.runtime.territory, logger: acct.logger, pacer, winRate: acct.winRate });
       if (acct.enabled !== false) {
         acct.scheduler = new Scheduler({ store: acct.store, logger: acct.logger, notifier });
         acct.scheduler.add("farm", acct.farm, true);
@@ -379,6 +389,11 @@ async function main() {
       username: "",
       tokenExpiresAt: "",
     };
+
+    acct.winRate = new WinRateService({
+    account: acct, store: winrateStore, logger, pacer,
+    autoAdapt: config.winrate?.autoAdapt !== false,
+  });
 
     acct.notificationControl = {
       get: () => {
@@ -473,10 +488,13 @@ async function main() {
         if (typeof input.autoRegister === "boolean") next.autoRegister = input.autoRegister;
         if (typeof input.skipAttackWhenHasTerritory === "boolean") next.skipAttackWhenHasTerritory = input.skipAttackWhenHasTerritory;
         if (typeof input.contributionFilterEnabled === "boolean") next.contributionFilterEnabled = input.contributionFilterEnabled;
+        if (typeof input.winRateFilterEnabled === "boolean") next.winRateFilterEnabled = input.winRateFilterEnabled;
+        if (typeof input.winRateAllowUnknown === "boolean") next.winRateAllowUnknown = input.winRateAllowUnknown;
         if (typeof input.restEnabled === "boolean") next.restEnabled = input.restEnabled;
         if (typeof input.supplyEnabled === "boolean") next.supplyEnabled = input.supplyEnabled;
         const numericKeys = [
           ["contributionMin", 0, 10000, 90],
+          ["winRateMinPercent", 0, 100, 55],
           ["openHourStart", 0, 23, 22],
           ["openHourEnd", 0, 23, 7],
           ["writeGapMs", 0, 60000, 2000],
@@ -494,7 +512,7 @@ async function main() {
         acct.territory?.applyControl(next);
         logger.info(
           "main",
-          `抢地盘设置已保存：${maps.length ? maps.map((item) => item.name).join("、") : "未选任何区域（地盘巡检不执行）"} · 报名与攻打 ${next.autoRegister !== false ? "开" : "关"} · 已有地盘暂停 ${next.skipAttackWhenHasTerritory !== false ? "开" : "关"} · 贡献筛选 ${next.contributionFilterEnabled !== false ? `${next.contributionMin ?? 90}+` : "关"} · 休战期 ${next.restEnabled !== false ? `${next.openHourStart ?? 22}-${next.openHourEnd ?? 7}时` : "关"} · 读间隔 ${next.readGapMs ?? 2000}ms · 详情缓存 ${next.detailTtlMs ?? 15000}ms`,
+          `抢地盘设置已保存：${maps.length ? maps.map((item) => item.name).join("、") : "未选任何区域（地盘巡检不执行）"} · 报名与攻打 ${next.autoRegister !== false ? "开" : "关"} · 已有地盘暂停 ${next.skipAttackWhenHasTerritory !== false ? "开" : "关"} · 贡献筛选 ${next.contributionFilterEnabled !== false ? `${next.contributionMin ?? 90}+` : "关"} · 胜率过滤 ${next.winRateFilterEnabled === true ? `>${next.winRateMinPercent ?? 55}%${next.winRateAllowUnknown === true ? "（无记录也打）" : "（无记录跳过）"}` : "关"} · 休战期 ${next.restEnabled !== false ? `${next.openHourStart ?? 22}-${next.openHourEnd ?? 7}时` : "关"} · 读间隔 ${next.readGapMs ?? 2000}ms · 详情缓存 ${next.detailTtlMs ?? 15000}ms`,
         );
         return acct.territoryControl.get();
       },
@@ -760,6 +778,7 @@ async function main() {
       if (acct.legacy) throw new Error("旧单账号布局不支持从面板移除");
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       await acct.store.flush();
+      await winrateStore.remove(acct.id).catch((error) => rootLogger.warn("winrate", `清理账号胜率数据失败: ${errorMessage(error)}`));
       if (storage) await storage.remove(acct.id,stamp);
       acct.scheduler?.stop();
       acct.store.dispose();
@@ -795,17 +814,32 @@ async function main() {
 
   for (const acct of accounts) startAccount(acct);
 
+  // 胜率库：定时全量重抓检查（每分钟一次；首个检查延迟 15 秒，等账号登录与官网模块准备）
+  const winrateTick = () => {
+    for (const acct of accounts) {
+      try { acct.winRate?.autoTick(); }
+      catch (error) { rootLogger.warn("winrate", `定时检查失败: ${errorMessage(error)}`); }
+    }
+  };
+  const winrateTimer = setInterval(winrateTick, 60000);
+  winrateTimer.unref?.();
+  const winrateFirstTick = setTimeout(winrateTick, 15000);
+  winrateFirstTick.unref?.();
+
   const shutdown = async (signal) => {
     if (stopping) return;
     stopping = true;
     rootLogger.info("main", `收到 ${signal}，正在停止…`);
+    clearInterval(winrateTimer);
+    clearTimeout(winrateFirstTick);
     const draining = Promise.allSettled([
       ...accounts.map(acct => acct.scheduler?.stop()), dashboard.close(),
       activity.stop(), gangBoss.stop(), dungeon.stopAll(), furnace.stopAll(), lukeRaid.stopAll(),
+      ...accounts.map(acct => acct.winRate?.stopJob?.()),
     ]);
     // Flush immediately, then capture anything completed by in-flight jobs.
     // Leave headroom within systemd's 30 second stop timeout.
-    const flushAll = () => Promise.allSettled(accounts.map(acct => acct.store.flush()));
+    const flushAll = () => Promise.allSettled([...accounts.map(acct => acct.store.flush()), winrateStore.flush()]);
     const deadline = new Promise(resolve => setTimeout(resolve, 18_000, null));
     const jobs = await Promise.race([Promise.all([draining, flushAll()]).then(([jobs]) => jobs), deadline]);
     if (!jobs || jobs.some(job => job.status === "rejected")) {

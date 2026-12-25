@@ -1,16 +1,11 @@
 import { createHash } from "node:crypto";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { requestUrl } from "./net-client.js";
+import { loadBattleModules } from "./battle-modules.js";
 
-// Use the game's published battle calculator unchanged. No game code or credentials are bundled.
+// 战斗计算模块与胜率库共用同一套加载器（已知版本快速命中 + 官网发版后自动发现）。
+// 秘境结算模块是官网另一个固定文件，这里保留哈希校验，失败时只影响秘境功能。
 const base = "https://www.duanwuqiufenmao.top/_nuxt/";
-const modules = {
-  "Cb9yMzIU.js": "29d74724209499a2217ac2a2f25e99c7fbaebecfd32f8a36c1717df920962e95",
-  "fAavF7mE.js": "d82bc6d2956cbb7da092b421aed82cc5d683661d42da213085199056f9a3f8ad",
-  "B4w23FlF.js": "a5558c50c0fefabdd6a2ac327f7731983f03593a4d7b1f1c67ed7d57f842dd25",
-  "B9lhbCpH.js": "aa2ca6cac4c003a126c936cbd0b7371c05ab195049cad644692892344cc7f5ac",
-  "DRn1bzan.js": "5d3bedfea5d25ba38e90513baad24935c44b38566cb0495b18de6cefee9754f8"
-};
 const dataUrl = text => "data:text/javascript;base64," + Buffer.from(text).toString("base64");
 async function download(file,hash) {
   const response = await requestUrl(new URL(base+file), {method:"GET",timeoutMs:15000});
@@ -21,21 +16,16 @@ async function download(file,hash) {
   return source;
 }
 let loading, settlement;
-async function loadCalculator() {
+async function loadCalculator(logger, options = {}) {
   if (!loading) loading = (async () => {
-    const downloaded = new Map(await Promise.all(Object.entries(modules).map(async ([file,hash]) => {
-      return [file, await download(file,hash)];
-    })));
-    const entry = downloaded.get("DRn1bzan.js").replace(/from"\.\/([^"]+)"/g, (_,file) => {
-      if (!downloaded.has(file) || file==="DRn1bzan.js") throw Error("未知战斗模块");
-      return 'from"'+dataUrl(downloaded.get(file))+'"';
-    });
-    return dataUrl(entry);
-  })().catch(error => { loading=null; throw error; });
+    const { entry, version, source } = await loadBattleModules({ logger, allowDiscover: options.allowDiscover !== false });
+    logger?.info?.("boss", `官网战斗模块：${version}（${source === "discovered" ? "自动适配" : "已知版本"}）`);
+    return entry;
+  })().catch((error) => { loading = null; throw error; });
   return loading;
 }
-export async function prepareBossEngine() {
-  const entry = await loadCalculator();
+export async function prepareBossEngine({ logger = null, allowDiscover = true } = {}) {
+  const entry = await loadCalculator(logger, { allowDiscover });
   return async input => {
     if (!input || !input.attacker || !input.defender || input.seed === undefined)
       throw Error("官网挑战数据不完整");
@@ -54,10 +44,10 @@ export async function prepareBossEngine() {
     });
   };
 }
-export async function prepareDungeonEngine() {
+export async function prepareDungeonEngine({ logger = null } = {}) {
   settlement ??= download("CjvPUARG.js","a479464eacf1f5ab57ce3ce4aa7d51406df2191be0836972071a4e4e86cda7e2")
     .then(src=>import(dataUrl(src))).catch(e=>{settlement=null;throw e;});
-  const [entry,official]=await Promise.all([loadCalculator(),settlement]);
+  const [entry,official]=await Promise.all([loadCalculator(logger),settlement]);
   return async input=>{
     if (!input?.battleToken || !input.clientBattle || input.seed==null || !Array.isArray(input.teamFighters))
       throw Error("秘境战斗数据不完整");
