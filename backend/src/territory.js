@@ -1,6 +1,6 @@
 import { Pacer } from "./pacer.js";
 import { refilling } from "./dungeon-stamina.js";
-import { orderByWinRate, collectCandidates, contributionOk } from "./duel-preheat.js";
+import { orderByWinRate, collectCandidates, contributionOk, filterByWinRate } from "./duel-preheat.js";
 import {
   chinaDateKey,
   chinaHour,
@@ -68,6 +68,8 @@ export class TerritoryRunner {
       skipAttackWhenHasTerritory: true,
       contributionFilterEnabled: true,
       contributionMin: 90,
+      duelFilterEnabled: false,
+      duelMinRate: 50,
       restEnabled: true,
       // openHourStart/openHourEnd 存的是「休战开始/休战结束」小时（默认 22:00~次日 07:00）
       openHourStart: 22,
@@ -127,6 +129,7 @@ export class TerritoryRunner {
     const userSlug = this.cfg.userId ?? this.lastOverview?.userId ?? null;
     // If our own userId is unknown, treat the current occupied slot(s) as ours by map/slot/key.
     const ownKeys = new Set((Array.isArray(this.lastOverview?.mineList) ? this.lastOverview.mineList : []).map((m) => `${m.mapId ?? m.map_id}|${m.slotId ?? m.slot_id}`));
+    const filterOn = this.cfg.duelFilterEnabled === true && this.duel && this.duel.enabled;
     const result = [];
     for (const [slug, detail] of this.lastDetail) {
       const slots = Array.isArray(detail.slots) ? detail.slots : [];
@@ -147,11 +150,47 @@ export class TerritoryRunner {
       const list = collectCandidates({ detail: mapDetail, territory: this.cfg, userId: userSlug, now, cfg: this.cfg, attacked: this.state.attackedSlots || [], lottery: detail.lottery !== false });
       for (const item of list) {
         if (this.#slotBlocked({ id: item.slotId, name: item.name })) continue;
+        // If a win-rate filter is active the candidate only makes sense when its rate exists
+        // or can be computed; failed/too-low already-ready rates are skipped. Unknown rates are
+        // still collected so they can be filtered once simulated.
+        if (filterOn) {
+          const row = this.duel.view ? this.duel.view(accountId).rows?.find((r) => r.enemyId === String(item.enemyId)) : null;
+          if (row && row.state === "ready" && Number.isFinite(row.rate) && row.rate * 100 < Math.max(0, Math.min(100, Number(this.cfg.duelMinRate ?? 50)))) continue;
+          if (row && row.state === "failed") continue;
+        }
         result.push({ accountId, ...item, lottery: detail.lottery !== false });
         if (result.length >= 200) return result;
       }
     }
     return result;
+  }
+
+  /** Rate lookup for a candidate slot's current occupant; null when not known yet. */
+  #rateOfSlot(accountId, slot) {
+    const duel = this.duel;
+    const occupant = slot?.occupier;
+    const id = occupant && typeof occupant === "object" ? (occupant.userId ?? occupant.user_id) : null;
+    if (id == null) return null;
+    return duel && duel.enabled && typeof duel.rate === "function" ? duel.rate(accountId, String(id)) : null;
+  }
+
+  /**
+   * Optional win-rate filter (same pattern as the contribution filter): when the switch is on
+   * AND the duel service is enabled, keep only candidates whose today's ready rate percentage
+   * is >= duelMinRate. Candidates without a ready rate are filtered out. If the duel service
+   * is off, the filter has no effect (candidates are never wiped without rates).
+   */
+  #filterByDuel(picked) {
+    const duel = this.duel;
+    if (this.cfg.duelFilterEnabled !== true || !duel || !duel.enabled || !this.duelAccountId) return picked;
+    const enemyOf = (slot) => {
+      const occupant = slot?.occupier;
+      return occupant && typeof occupant === "object" ? (occupant.userId ?? occupant.user_id) : null;
+    };
+    return filterByWinRate(picked, this.cfg, (slot) => {
+      const id = enemyOf(slot);
+      return id != null ? duel.rate(this.duelAccountId, String(id)) : null;
+    });
   }
 
   /** Reorder already-approved candidates by today's ready win rate; unknown ones keep their slot. */
@@ -180,6 +219,8 @@ export class TerritoryRunner {
       skipAttackWhenHasTerritory: this.cfg.skipAttackWhenHasTerritory !== false,
       contributionFilterEnabled: this.cfg.contributionFilterEnabled !== false,
       contributionMin: Number(this.cfg.contributionMin ?? 90),
+      duelFilterEnabled: this.cfg.duelFilterEnabled === true,
+      duelMinRate: Number(this.cfg.duelMinRate ?? 50),
       restEnabled: this.cfg.restEnabled !== false,
       openHourStart: Number(this.cfg.openHourStart ?? 22),
       openHourEnd: Number(this.cfg.openHourEnd ?? 7),
@@ -196,7 +237,7 @@ export class TerritoryRunner {
     if (Array.isArray(partial.maps)) this.cfg.maps = partial.maps.map((item) => ({ name: item.name, slug: item.slug }));
     const keys = [
       "autoRegister", "skipAttackWhenHasTerritory", "contributionFilterEnabled",
-      "contributionMin", "restEnabled", "openHourStart", "openHourEnd",
+      "contributionMin", "duelFilterEnabled", "duelMinRate", "restEnabled", "openHourStart", "openHourEnd",
       "writeGapMs", "readGapMs", "detailTtlMs", "maxWritesPerMinute", "supplyEnabled", "supplyMaxAttempts",
     ];
     for (const key of keys) {
@@ -306,8 +347,12 @@ export class TerritoryRunner {
         candidates += picked.length;
         this.logger.debug("territory", `${map} 候选 ${picked.length}/${slots.length}`);
         if (!this.cfg.autoRegister) continue;
-        // Win-rate ordering only reorders candidates that already passed every gate above.
-        for (const slot of this.#orderByDuel(picked)) {
+        // Optional win-rate filter, then ordering; both apply only to candidates that already
+        // passed every gate above and only when the duel service is enabled.
+        const usable = this.#filterByDuel(picked);
+        if (usable.length !== picked.length)
+          this.logger.debug("territory", `${map} 胜率筛选 ${usable.length}/${picked.length}（最低 ${Number(this.cfg.duelMinRate ?? 50)}%）`);
+        for (const slot of this.#orderByDuel(usable)) {
           if (writes >= this.cfg.maxWritesPerTick) break;
           if (this.windowClosedPauseUntil > this.nowMs()) {
             this.logger.debug("territory", `报名窗口关闭冷却中，跳过本拍剩余报名（剩 ${Math.round((this.windowClosedPauseUntil - this.nowMs()) / 1000)}s）`);

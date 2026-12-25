@@ -28,8 +28,8 @@ const crops=computed(()=>{
 })
 const power=computed(()=>props.data.farmControl.enabled)
 const fields=[['doubleBeforeHarvest','收菜前启用双倍'],['accelerateAfterPlant','种菜后加速生长'],['christmasPlanEnabled','圣诞限定定制种植']] as const
-const switches=[['autoRegister','报名与攻打'],['skipAttackWhenHasTerritory','已有地盘时暂停报名'],['contributionFilterEnabled','贡献值筛选'],['restEnabled','休战期暂停请求'],['supplyEnabled','补充体力']] as const
-const nums=[['contributionMin','最低贡献值',0,10000],['supplyMaxAttempts','补体力次数上限',1,60],['readGapMs','读取间隔（毫秒）',300,10000],['detailTtlMs','详情缓存（毫秒）',5000,60000],['maxWritesPerMinute','每分钟写入次数上限',1,60]] as const
+const switches=[['autoRegister','报名与攻打'],['skipAttackWhenHasTerritory','已有地盘时暂停报名'],['contributionFilterEnabled','贡献值筛选'],['duelFilterEnabled','胜率筛选'],['restEnabled','休战期暂停请求'],['supplyEnabled','补充体力']] as const
+const nums=[['contributionMin','最低贡献值',0,10000],['duelMinRate','最低胜率（%）',0,100],['supplyMaxAttempts','补体力次数上限',1,60],['readGapMs','读取间隔（毫秒）',300,10000],['detailTtlMs','详情缓存（毫秒）',5000,60000],['maxWritesPerMinute','每分钟写入次数上限',1,60]] as const
 const slugs=computed(()=>t.value.maps.filter(m=>m.selected).map(m=>m.slug))
 const job=computed(()=>props.data.jobs.find(j=>j.name===page.value))
 const evening=computed({get:()=>[Math.floor(f.value.eveningStartMinutes/60),f.value.eveningStartMinutes%60].map(n=>String(n).padStart(2,'0')).join(':'),set:v=>{if(v){const [h,m]=v.split(':').map(Number);f.value.eveningStartMinutes=h!*60+m!;fDirty.value=true}}})
@@ -85,7 +85,7 @@ function territory(){
 <template v-else>
 <section class="panel"><div class="head"><h2><MapPinned/>巡检区域</h2><small>已选 {{slugs.length}} / {{t.maps.length}}</small></div>
  <div class="map-list"><el-checkbox v-for="m in t.maps" :key="m.slug" border v-model="m.selected" @change="tDirty=true">{{m.name}}</el-checkbox></div>
- <p class="hint">{{!slugs.length?'未选区域时暂停巡检、报名与攻打。':t.autoRegister?'开启后，系统会在选中区域报名并发起攻打。':'仅巡检，不报名、不攻打。'}}</p>
+ <p class="hint">{{!slugs.length?'未选区域时暂停巡检、报名与攻打。':t.autoRegister?'开启后，系统会在选中区域报名并发起攻打。':'仅巡检，不报名、不攻打。'}} <template v-if="t.duelFilterEnabled">胜率筛选已开启：只保留今日已算出胜率且不低于 {{t.duelMinRate}}% 的候选（需同时开启上方“乐斗胜率”；未算出胜率的候选会被跳过）。</template> <template v-else>胜率筛选关闭：不按胜率淘汰候选。</template></p>
  <div class="grid"><div v-for="[key,name] in switches" :key="key" class="switch">{{name}}<el-switch v-model="t[key]" @change="tDirty=true"/></div></div>
  <div class="grid">
  <label v-for="key in (['openHourStart','openHourEnd'] as const)" :key="key">{{key==='openHourStart'?'休战开始':'休战结束'}}<el-select v-model="t[key]" @change="tDirty=true"><el-option v-for="h in 24" :key="h" :value="h-1" :label="String(h-1).padStart(2,'0')+':00'"/></el-select></label>
@@ -93,7 +93,7 @@ function territory(){
  </div><div class="actions"><small v-if="tDirty">有未保存的修改</small><el-button type="primary" id="terrSave" :disabled="preview" :loading="busy.has('territory')" @click="territory"><Save/>保存抢地盘设置</el-button></div>
 </section>
 <section class="panel"><h2><ScrollText/>乐斗胜率 <sup>{{duel?.rows?.length||0}}</sup></h2>
- <p class="hint">只对本来要攻打/报名的格子在开放前提前取一次配置（好友乐斗同源，1000 场本地估算）；同一对手当天缓存跨图共用，跨日重新取。胜率只用于候选排序，不改变原有门禁与结算。<span v-if="duel?.summary"> · {{duel.summary}}</span></p>
+ <p class="hint">只对本来要攻打/报名的格子在开放前提前取一次配置（好友乐斗同源，1000 场本地估算）；同一对手当天缓存跨图共用，跨日重新取。开启胜率预热与排序；若抢地盘设置里同时打开「胜率筛选」，则只保留今日已算出且不低于最低胜率的候选（未算出胜率的候选会被跳过），排序后按顺序处理。<span v-if="duel?.summary"> · {{duel.summary}}</span></p>
  <div class="grid">
   <div class="switch">启用胜率预热与排序<el-switch :model-value="!!duel?.enabled" :loading="duelBusy" :disabled="preview" @change="toggleDuel"/></div>
  </div>

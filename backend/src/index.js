@@ -92,6 +92,8 @@ function territoryFromConfig(runtime) {
     skipAttackWhenHasTerritory: cfg.skipAttackWhenHasTerritory !== false,
     contributionFilterEnabled: cfg.contributionFilterEnabled !== false,
     contributionMin: Number(cfg.contributionMin ?? 90),
+    duelFilterEnabled: cfg.duelFilterEnabled === true,
+    duelMinRate: Number(cfg.duelMinRate ?? 50),
     restEnabled: cfg.restEnabled !== false,
     openHourStart: Number(cfg.openHourStart ?? 22),
     openHourEnd: Number(cfg.openHourEnd ?? 7),
@@ -496,10 +498,12 @@ async function main() {
         if (typeof input.autoRegister === "boolean") next.autoRegister = input.autoRegister;
         if (typeof input.skipAttackWhenHasTerritory === "boolean") next.skipAttackWhenHasTerritory = input.skipAttackWhenHasTerritory;
         if (typeof input.contributionFilterEnabled === "boolean") next.contributionFilterEnabled = input.contributionFilterEnabled;
+        if (typeof input.duelFilterEnabled === "boolean") next.duelFilterEnabled = input.duelFilterEnabled;
         if (typeof input.restEnabled === "boolean") next.restEnabled = input.restEnabled;
         if (typeof input.supplyEnabled === "boolean") next.supplyEnabled = input.supplyEnabled;
         const numericKeys = [
           ["contributionMin", 0, 10000, 90],
+          ["duelMinRate", 0, 100, 50],
           ["openHourStart", 0, 23, 22],
           ["openHourEnd", 0, 23, 7],
           ["writeGapMs", 0, 60000, 2000],
@@ -515,9 +519,10 @@ async function main() {
         acct.runtime.territory = next;
         await writeJsonAtomic(acct.docPath, acct.doc, 0o640);
         acct.territory?.applyControl(next);
+        const normalizedDuelRate = Math.min(100, Math.max(0, Number(next.duelMinRate ?? 50)));
         logger.info(
           "main",
-          `抢地盘设置已保存：${maps.length ? maps.map((item) => item.name).join("、") : "未选任何区域（地盘巡检不执行）"} · 报名与攻打 ${next.autoRegister !== false ? "开" : "关"} · 已有地盘暂停 ${next.skipAttackWhenHasTerritory !== false ? "开" : "关"} · 贡献筛选 ${next.contributionFilterEnabled !== false ? `${next.contributionMin ?? 90}+` : "关"} · 休战期 ${next.restEnabled !== false ? `${next.openHourStart ?? 22}-${next.openHourEnd ?? 7}时` : "关"} · 读间隔 ${next.readGapMs ?? 2000}ms · 详情缓存 ${next.detailTtlMs ?? 15000}ms`,
+          `抢地盘设置已保存：${maps.length ? maps.map((item) => item.name).join("、") : "未选任何区域（地盘巡检不执行）"} · 报名与攻打 ${next.autoRegister !== false ? "开" : "关"} · 已有地盘暂停 ${next.skipAttackWhenHasTerritory !== false ? "开" : "关"} · 贡献筛选 ${next.contributionFilterEnabled !== false ? `${next.contributionMin ?? 90}+` : "关"} · 胜率筛选 ${next.duelFilterEnabled === true ? `${normalizedDuelRate}%+` : "关"} · 休战期 ${next.restEnabled !== false ? `${next.openHourStart ?? 22}-${next.openHourEnd ?? 7}时` : "关"} · 读间隔 ${next.readGapMs ?? 2000}ms · 详情缓存 ${next.detailTtlMs ?? 15000}ms`,
         );
         return acct.territoryControl.get();
       },

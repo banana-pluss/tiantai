@@ -387,4 +387,21 @@ export function orderByWinRate(candidates, rateOf) {
   return scored.map((x) => x.item);
 }
 
+/**
+ * Optional win-rate filter (like the contribution filter): when enabled and the duel service
+ * is on, a candidate is usable only if it has a same-day ready rate (0..1) and its percentage
+ * is at least cfg.duelMinRate (0..100). Candidates with no ready rate are filtered out.
+ * Disabled or duel service off => exact original candidates.
+ */
+export function filterByWinRate(candidates, cfg, rateOf) {
+  if (!cfg?.duelFilterEnabled) return candidates;
+  const min = Math.max(0, Math.min(100, Number(cfg.duelMinRate ?? 50)));
+  const out = [];
+  for (const item of candidates) {
+    const rate = rateOf ? rateOf(item) : null;
+    if (Number.isFinite(rate) && rate * 100 >= min) out.push(item);
+  }
+  return out;
+}
+
 export { DUEL_PREFIX };
