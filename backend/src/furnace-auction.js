@@ -17,10 +17,10 @@ export function rewardsFor(members, data) {
 
 // One instance per game room. Listen on the designated bidder only. A full
 // auction snapshot can repeat current and closed lots after every sync.
-export function auctionBook({members, now, save, send, autoBid=true}) {
+export function auctionBook({members, now, save, send, autoBid=true, bidderIndex=0}) {
   const lots = new Map();
   let current = "", finished = false, queue = Promise.resolve();
-  const bidder = autoBid ? members[1] : null;
+  const bidder = autoBid ? members[bidderIndex] : null;
   function get(lot) {
     const key = id(lot?.lotId);
     if (!key) return;

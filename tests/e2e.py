@@ -448,20 +448,20 @@ ApiClient.prototype.request=async function(method,path,o){
        panel.locator('.bar .el-select').first.click()
        pg.locator('.el-select-dropdown__item:visible').filter(has_text='acc2').click()
        panel.get_by_role('button',name='按录入顺序分组').click()
-       panel.get_by_text('固定队长（待保存）',exact=True).wait_for()
+       panel.get_by_text('固定打手（待保存）',exact=True).wait_for()
        assert '模拟账号2' in panel.locator('.metrics').inner_text()
-       panel.locator('[title="交换竞拍人"]').click()
+       panel.locator('[title="交换队长和队员"]').click()
        with pg.expect_response(lambda r:'/api/furnace' in r.url and r.request.method=='POST' and r.request.post_data_json['action']=='save') as saved:
         panel.get_by_role('button',name='保存队伍').click()
        assert saved.value.ok
        ids={m['username']:m['id'] for m in roster_view['members'] if m['linked']}
-       assert saved.value.json()['captain']==ids['acc2']
+       assert saved.value.json()['fighter']==ids['acc2']
        assert saved.value.json()['teams'][0]['members']==[ids['acc4'],ids['acc3']]
        pg.reload()
        panel.locator('.metrics').get_by_text('模拟账号2',exact=True).wait_for()
        panel.get_by_role('button',name='自动攻坚').click()
-       panel.get_by_text('队长 模拟账号2 · 竞拍 模拟账号4 · 队员 模拟账号3',exact=True).wait_for()
-       print('PASS furnace captain and bidder order persisted after reload',flush=True)
+       panel.get_by_text('队长（竞拍） 模拟账号4 · 队员 模拟账号3 · 打手 模拟账号2',exact=True).wait_for()
+       print('PASS furnace fighter and bidding captain order persisted after reload',flush=True)
      print('PASS logged-in multi-select in furnace and light/dark, isolated roster',flush=True)
      pg.get_by_role('tab',name='固定队伍').click()
      assert pg.locator('.lr-reward input').is_checked()

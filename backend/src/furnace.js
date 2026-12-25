@@ -24,7 +24,9 @@ export function qualification(raw,level) {
     level<100 || data?.levelLocked ? "未达到 100 级" : "";
   return {remaining,limit,level,reason};
 }
-const blank=()=>({members:[],captain:"",teams:[],revision:"",history:[]});
+const blank=()=>({members:[],fighter:"",teams:[],revision:"",history:[]});
+// Legacy teams already store the bidder first. The shared account is now the fighter.
+const fighterOf=s=>s.fighter??s.captain??"";
 
 export async function furnaceService({users,storage,dataFile,apiBase,networkForOwner,logger,linked,
     login=passwordLogin,read=readGameStatus,room=runFurnace,now=Date.now,socketFactory=io}) {
@@ -66,7 +68,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       party:active.get(user.id)?.party?.view(),
       choices:linked?.choices(user.id,s.members)??[],
       members:s.members.map(m=>({id:m.id,name:m.name,username:m.username,linked:!!m.accountId,entry:entries.get(m.id)})),
-      teams:s.teams,captain:s.captain,revision:s.revision,history:s.history,
+      teams:s.teams,fighter:fighterOf(s),revision:s.revision,history:s.history,
       active:active.has(user.id),jobId:active.get(user.id)?.id,refreshing:refreshing.has(user.id),
       mysql:!!doc,review:s.history[0]?.state==="review"
     };
@@ -114,10 +116,11 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     for (const team of teams) {
       if (signal.aborted || stopping) return;
       const state=get(id);
-      const members=(party?.ids??[state.captain,...team.members]).map(key=>structuredClone(state.members.find(m=>m.id===key)));
+      // Saved teams run in captain, regular member, shared fighter order.
+      const members=(party?.ids??[...team.members,fighterOf(state)]).map(key=>structuredClone(state.members.find(m=>m.id===key)));
       const keys=members.map(m=>String(m.userId));
       const run={id:uuid(),at:now(),team:team.name,roomName:party?.name,names:members.map(m=>m.name),
-        ids:members.map(m=>m.id),state:"running",stage:"查询托管账号资格",lots:[],rewards:[]};
+        ids:members.map(m=>m.id),bidderIndex:party?1:0,state:"running",stage:"查询托管账号资格",lots:[],rewards:[]};
       const save=patch=>update(id,s=>{
         const row=s.history[0];
         check(row?.id===run.id && row.state==="running","当前队伍已变化");
@@ -133,7 +136,8 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         await sync(id,members);
         if (signal.aborted) throw Error("已停止");
         const statuses=members.map(m=>entries.get(m.id));
-        const stop=statuses.findIndex((e,i)=>!e || now()-e.at>90000 || (e.reason && (i===0 || e.remaining!==0)));
+        const required=party?0:2;
+        const stop=statuses.findIndex((e,i)=>!e || now()-e.at>90000 || (e.reason && (i===required || e.remaining!==0)));
         if (stop>=0) throw Error(members[stop].name+" · "+(statuses[stop]?.reason||"资格查询过期"));
         const skip=statuses.findIndex(e=>e.remaining===0);
         if (skip>=0) {
@@ -207,26 +211,33 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         await edit(d=>d.members.push(m));
         refresh(id);
       } else if (action==="remove") {
-        check(!s.teams.some(t=>t.members.includes(input.id)) && s.captain!==input.id,"请先从队伍中移除并保存");
+        check(!s.teams.some(t=>t.members.includes(input.id)) && fighterOf(s)!==input.id,"请先从队伍中移除并保存");
         await edit(d=>{d.members=d.members.filter(m=>m.id!==input.id);});
         if(s.members.some(m=>m.id===input.id)) entries.delete(input.id);
       } else if (action==="save") {
-        const {captain,teams}=input;
+        const {fighter,teams}=input;
         const ids=new Set(s.members.map(m=>m.id));
-        check(Array.isArray(teams)&&(!captain?!teams.length:ids.delete(captain)),"请选择有效的固定队长");
+        check(typeof fighter==="string"&&Array.isArray(teams)&&(!fighter?!teams.length:ids.delete(fighter)),"请选择有效的固定打手");
         const rows=teams.map((t,index)=>{
           check(t.members?.length===2 && Array.isArray(t.members) && t.members.every(key=>ids.delete(key)),
-            "每组需两名不同队员，队员不能重复或兼任固定队长");
+            "每组需一名队长和一名队员，不能重复或兼任固定打手");
           return {name:String(t.name||"").trim().slice(0,25)||"第 "+(index+1)+" 队",members:t.members};
         });
-        await edit(d=>{d.captain=captain||"";d.teams=rows;});
+        await edit(d=>{d.fighter=fighter;delete d.captain;d.teams=rows;});
       } else if (action==="start"||action==="open-room") {
         const party=action==="open-room"?freeRoom(input,"furnace"):null;
         if(party){
           check(party.ids.every(key=>s.members.some(m=>m.id===key)),"请选择熔炉名单中的账号");
-        }else check(input.bid===true,"请确认每件拍品最多出价 1 经验");
+        }else {
+          check(input.fighter&&input.fighter===fighterOf(s),"请刷新页面，确认固定打手和每队竞拍队长");
+          check(input.bid===true,"请确认每件拍品最多出价 1 经验");
+        }
         const teams=party?[{name:"自由组队",members:party.ids}]:input.index===undefined?s.teams:[s.teams[input.index]];
         check(teams.length && teams.every(t=>Array.isArray(t?.members)),"请选择已保存队伍");
+        if(!party)for(const t of teams){
+          const ids=[...t.members,fighterOf(s)];
+          check(ids.length===3&&new Set(ids).size===3&&ids.every(key=>s.members.some(m=>m.id===key)),"队伍成员无效，请重新保存分组");
+        }
         const job={controller:new AbortController(),id:uuid(),party};
         active.set(id,job);
         job.task=batch(id,teams,job.controller,party)

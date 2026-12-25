@@ -10,17 +10,17 @@ type Member={id:string;name:string;username:string;linked?:boolean;entry?:{reaso
 type Team={name:string;members:string[]}
 type Item={name:string;count:number|null}
 type Lot={lotId:string;item:string;quantity:number|null;at:number;bidder:string;requestedAt?:number;reserved?:boolean;winner?:string;price?:number;won?:boolean;status:string;dividends?:{name:string;amount:number}[]}
-type Run={ids?:string[];id:string;roomId?:string;at:number;team:string;names:string[];stage:string;state:string;lots:Lot[];rewards:{name:string;confirmed:boolean;rewarded?:boolean;items:Item[];medals:Item[]}[]}
-type View={party?:Party;choices?:{id:string;name:string;username:string}[];members:Member[];captain:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean}
-const data=ref<View>({members:[],teams:[],captain:'',revision:'',active:false,review:false,history:[],refreshing:false,mysql:false})
+type Run={bidderIndex?:number;fighterDetached?:boolean;ids?:string[];id:string;roomId?:string;at:number;team:string;names:string[];stage:string;state:string;lots:Lot[];rewards:{name:string;confirmed:boolean;rewarded?:boolean;items:Item[];medals:Item[]}[]}
+type View={party?:Party;choices?:{id:string;name:string;username:string}[];members:Member[];fighter:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean}
+const data=ref<View>({members:[],teams:[],fighter:'',revision:'',active:false,review:false,history:[],refreshing:false,mysql:false})
 const tabs=['账号管理','队伍管理','自动攻坚','竞拍记录','收益统计']
 const tab=ref(0),busy=ref(false),err=ref(''),dialog=ref(false)
 const form=ref({username:'',password:'',name:''})
-const teams=ref<Team[]>([]),captain=ref(''),revision=ref(''),dirty=ref(false)
+const teams=ref<Team[]>([]),fighter=ref(''),revision=ref(''),dirty=ref(false)
 const latest=computed(()=>data.value.history[0])
 const locked=computed(()=>preview.value||busy.value||data.value.active||data.value.review)
 const eligible=computed(()=>data.value.members.filter(m=>m.entry&&!m.entry.reason).length)
-const members=computed(()=>data.value.members.filter(m=>m.id!==captain.value))
+const members=computed(()=>data.value.members.filter(m=>m.id!==fighter.value))
 const name=(id:string)=>data.value.members.find(m=>m.id===id)?.name||'未选择'
 const format=(at:number)=>new Date(at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})
 const filter=ref(''),day=ref('')
@@ -40,7 +40,7 @@ const totals=computed(()=>{
    for(const item of [...p.items,...p.medals])if(item.count!=null)x.items.set(item.name,(x.items.get(item.name)||0)+item.count)
   })
   for(const lot of r.lots){
-   if(lot.won&&lot.price!=null)player(1).paid+=lot.price
+   if(lot.won&&lot.price!=null)player(r.bidderIndex??1).paid+=lot.price
    for(const d of lot.dividends||[]){
     const i=r.names.indexOf(d.name)
     if(i>=0){const x=player(i);x.income+=d.amount;x.returned=true}
@@ -50,7 +50,7 @@ const totals=computed(()=>{
  return Array.from(stats.values())
 })
 function reset(){
- captain.value=data.value.captain
+ fighter.value=data.value.fighter
  teams.value=data.value.teams.map(t=>({name:t.name,members:[...t.members]}))
  revision.value=data.value.revision
  dirty.value=false
@@ -67,7 +67,7 @@ async function call(action='',input:Record<string,unknown>={}){
   if(!dirty.value||action==='save')reset()
   if(action==='add'){form.value={username:'',password:'',name:''};dialog.value=false}
   if(action==='start')tab.value=2
-  if(action==='save')ElMessage.success('已保存固定队长和分组顺序')
+  if(action==='save')ElMessage.success('已保存固定打手和分组顺序')
   if(action==='link')ElMessage.success('已加入熔炉名单，正在查询资格')
   err.value=''
   return true
@@ -82,24 +82,24 @@ onMounted(async()=>{await call();if(!data.value.active&&!preview.value)await cal
 onBeforeUnmount(()=>{disposed=true;serial++;clearTimeout(timer)})
 function auto(){
  const rows=members.value.filter(m=>m.entry&&!m.entry.reason)
- if(rows.length<2){ElMessage.warning('至少需要两名有次数的队员');return}
+ if(rows.length<2){ElMessage.warning('除打手外，至少需要两名有次数的角色');return}
  teams.value=[]
  for(let i=0;i+1<rows.length;i+=2)teams.value.push({name:'第 '+(i/2+1)+' 队',members:[rows[i].id,rows[i+1].id]})
  dirty.value=true
 }
 function saveTeams(){
  const ids=new Set(data.value.members.map(m=>m.id))
- if((!captain.value&&teams.value.length>0)||(captain.value&&!ids.delete(captain.value))){
-  ElMessage.warning('请选择名单中的固定队长')
+ if((!fighter.value&&teams.value.length>0)||(fighter.value&&!ids.delete(fighter.value))){
+  ElMessage.warning('请选择名单中的固定打手')
   return
  }
  for(const [i,team] of teams.value.entries()){
   if(team.members.length!==2||!team.members.every(id=>ids.delete(id))){
-   ElMessage.warning('第 '+(i+1)+' 队需要两名不同队员，不能重复选人或兼任固定队长')
+   ElMessage.warning('第 '+(i+1)+' 队需要不同的队长和队员，不能重复选人或兼任固定打手')
    return
   }
  }
- void call('save',{captain:captain.value||'',teams:teams.value})
+ void call('save',{fighter:fighter.value||'',teams:teams.value})
 }
 function move(i:number,to:number){
  const [row]=teams.value.splice(i,1)
@@ -112,7 +112,7 @@ async function confirm(action:string,body:string,input:Record<string,unknown>={}
 }
 function start(index?:number){
  const scope=index===undefined?'按顺序执行全部队伍':('执行「'+teams.value[index].name+'」')
- void confirm('start',scope+'。创建困难挑战密码房，通关会消耗官网次数。每组第一位队员为每件无人出价的拍品出价 1 经验，不追价。队长次数用完后停止。',{bid:true,index,revision:revision.value})
+ void confirm('start',scope+'。创建困难挑战密码房，通关会消耗官网次数。固定打手「'+name(data.value.fighter)+'」入图跟随后断开。各队队长对每件无人出价的拍品只出价 1 经验，不追价。打手次数用完后停止。',{bid:true,fighter:data.value.fighter,index,revision:revision.value})
 }
 </script>
 <template>
@@ -124,7 +124,7 @@ function start(index?:number){
  <FreeRoom kind="furnace" :party="data.party" :members="data.members" :disabled="locked||dirty" :busy="busy" :apply="call"/>
  <div class="metrics">
   <div><small>可挑战 / 已录入</small><strong>{{eligible}} / {{data.members.length}}</strong></div>
-  <div><small>固定队长{{dirty?'（待保存）':''}}</small><strong>{{name(captain)}}</strong></div>
+  <div><small>固定打手{{dirty?'（待保存）':''}}</small><strong>{{name(fighter)}}</strong></div>
   <div><small>{{dirty?'队伍（待保存）':'已保存队伍'}}</small><strong>{{teams.length}} 组</strong></div>
   <div><small>任务状态</small><strong>{{data.review?'待核对':data.active?'运行中':'空闲'}}</strong></div>
  </div>
@@ -147,23 +147,23 @@ function start(index?:number){
    <td>{{m.entry?format(m.entry.at):'—'}}</td>
    <td><el-button text type="danger" :disabled="locked||dirty" @click="confirm('remove','移除熔炉账号「'+m.name+'」？历史记录将保留。',{id:m.id})">移除</el-button></td>
   </tr></tbody></table></div>
-  <p v-if="!data.members.length">请录入队长和至少两名队员，再前往队伍管理。</p>
+  <p v-if="!data.members.length">请录入固定打手、队长和普通队员，再前往队伍管理。</p>
  </div>
  <div v-if="tab===1" class="stack">
-  <div class="bar"><b>固定队长</b>
-   <el-select v-model="captain" placeholder="选择队长" clearable :disabled="locked" @change="dirty=true">
+  <div class="bar"><b>固定打手</b>
+   <el-select v-model="fighter" placeholder="选择固定打手" clearable :disabled="locked" @change="dirty=true">
     <el-option v-for="m in data.members" :key="m.id" :label="m.name+' · '+m.username" :value="m.id"/>
    </el-select>
-   <el-button :disabled="locked||!captain||data.refreshing" @click="auto">按录入顺序分组</el-button>
-   <el-button :disabled="locked||!captain" @click="teams.push({name:'第 '+(teams.length+1)+' 队',members:['','']});dirty=true">添加一队</el-button>
+   <el-button :disabled="locked||!fighter||data.refreshing" @click="auto">按录入顺序分组</el-button>
+   <el-button :disabled="locked||!fighter" @click="teams.push({name:'第 '+(teams.length+1)+' 队',members:['','']});dirty=true">添加一队</el-button>
   </div>
-  <p>自动分组只选当前有资格的队员，剩余单人留作备用。每队第一位队员竞拍，第二位不出价。</p>
+  <p>每队第一人是队长，负责建房和竞拍，第二人跟随且不出价。自动分组只选有资格的角色，单出的角色留作备用。</p>
   <div v-for="(t,i) in teams" :key="i" class="bar line">
    <el-input v-model="t.name" maxlength="25" :disabled="locked" placeholder="队名" @input="dirty=true"/>
-   <el-select v-for="k in [0,1]" :key="k" v-model="t.members[k]" :placeholder="k?'普通队员':'竞拍队员'" :disabled="locked" @change="dirty=true">
-    <el-option v-for="m in members" :key="m.id" :value="m.id" :label="(k?'队员 · ':'竞拍 · ')+m.name+' · '+m.username"/>
+   <el-select v-for="k in [0,1]" :key="k" v-model="t.members[k]" :placeholder="k?'普通队员':'队长（竞拍）'" :disabled="locked" @change="dirty=true">
+    <el-option v-for="m in members" :key="m.id" :value="m.id" :label="(k?'队员 · ':'队长（竞拍） · ')+m.name+' · '+m.username"/>
    </el-select>
-   <el-button title="交换竞拍人" :disabled="locked" @click="t.members.reverse();dirty=true"><ArrowLeftRight/></el-button>
+   <el-button title="交换队长和队员" :disabled="locked" @click="t.members.reverse();dirty=true"><ArrowLeftRight/></el-button>
    <el-button :disabled="locked||i===0" @click="move(i,i-1)">上移</el-button>
    <el-button :disabled="locked" type="danger" plain title="删除分组" @click="teams.splice(i,1);dirty=true"><Trash2/></el-button>
   </div>
@@ -175,15 +175,15 @@ function start(index?:number){
   <header><h3><ShieldCheck/>左门 → 右门 → 阿戈隆 → 翻牌与竞拍</h3>
    <el-button type="primary" :disabled="locked||dirty||data.refreshing||!data.teams.length" @click="start()"><Play/>按顺序启动</el-button>
   </header>
-  <p>每场复查三人资格。队长无次数时停止整批，队员无次数时跳过该组。队长正常结算，不出价。</p>
+  <p>三人入图，固定打手确认跟随后断开。队长和队员留到结算，只有队长出价。每场重新查询资格，打手无次数时停止整批，队长或队员无次数时跳过该组。</p>
   <p v-if="!data.teams.length||dirty">请先在队伍管理保存分组。</p>
   <div class="line" v-for="(t,i) in data.teams" :key="i">
-   <header><div><b>{{t.name}}</b><p>队长 {{name(data.captain)}} · 竞拍 {{name(t.members[0])}} · 队员 {{name(t.members[1])}}</p></div>
+   <header><div><b>{{t.name}}</b><p>队长（竞拍） {{name(t.members[0])}} · 队员 {{name(t.members[1])}} · 打手 {{name(data.fighter)}}</p></div>
    <el-button :disabled="locked||dirty||data.refreshing" @click="start(i)">单队启动</el-button></header>
   </div>
   <h3>运行记录</h3>
   <div v-for="r in data.history" :key="r.id" class="line"><b>{{r.team}} · {{r.stage}}</b>
-   <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · {{r.names.join(' / ')}} {{r.state==='archived'?' · 已归档':''}}</p>
+   <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · <template v-if="r.bidderIndex===0">队长 {{r.names[0]}} · 队员 {{r.names[1]}} · 打手 {{r.names[2]}}{{r.fighterDetached?'（已断开）':''}}</template><template v-else>{{r.names.join(' / ')}}</template> {{r.state==='archived'?' · 已归档':''}}</p>
   </div>
  </div>
  <div v-if="tab>=3" class="stack">
