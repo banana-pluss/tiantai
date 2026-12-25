@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
-import { errorMessage, readJson, writeJsonAtomic } from "./utils.js";
+import { errorMessage, isRateLimitError, readJson, writeJsonAtomic } from "./utils.js";
 import { prepareWinRateEngine, winRateWorkerCount, WINRATE_TRIALS } from "./winrate-engine.js";
+
+// 两阶段模拟：先粗筛 quick 场，离决策阈值足够远就定档，擦边才跑满 full 场
+const WIN_RATE_QUICK_TRIALS = 200;
+const WIN_RATE_QUICK_MARGIN = 10;
+// 实测与模拟偏差告警：样本数与偏差阈值
+const WIN_RATE_DRIFT_SAMPLES = 20;
+const WIN_RATE_DRIFT_LIMIT = 8;
 
 /** 九职业（与官网 getRanking(classId) 一致） */
 export const WIN_RATE_CLASSES = {
@@ -68,6 +75,8 @@ function defaultAccountState() {
     meName: "",
     meProfile: null,
     scores: {},
+    outcomes: {},
+    alerts: [],
   };
 }
 
@@ -92,12 +101,16 @@ function normalizeProfile(raw) {
 function normalizeAccountState(raw) {
   const base = defaultAccountState();
   if (!isPlainObject(raw)) return base;
+  const outcomes = isPlainObject(raw.outcomes) ? raw.outcomes : {};
+  const alerts = Array.isArray(raw.alerts) ? raw.alerts.slice(0, 20) : [];
   return {
     settings: normalizeSettings(raw.settings),
     me: Number(raw.me) || 0,
     meName: String(raw.meName || ""),
     meProfile: normalizeProfile(raw.meProfile),
     scores: isPlainObject(raw.scores) ? raw.scores : {},
+    outcomes,
+    alerts,
   };
 }
 
@@ -351,10 +364,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * - 按账号区分：我方快照（attacker 侧）、「我 vs 对手」胜率、请求节奏/并发/定时重抓设置。
  */
 export class WinRateService {
-  constructor({ account, store, logger }) {
+  constructor({ account, store, logger, pacer = null }) {
     this.account = account;
     this.store = store;
     this.logger = logger;
+    // 与抢地盘共用同一条限频预算：写请求优先，胜率快照让路
+    this.pacer = pacer;
     this.data = store.state(account.id);
     this.job = null;
     this.stop = false;
@@ -416,11 +431,35 @@ export class WinRateService {
   async #request(task, label = "") {
     await this.#acquireSlot();
     if (this.stop) throw Error("已暂停");
-    const payload = await task(this.#api());
+    await this.#waitBudget();
+    let payload;
+    try {
+      payload = await task(this.#api());
+    } catch (error) {
+      if (isRateLimitError(error)) {
+        // 官网按 IP 限频：所有账号一起退避，避免继续叠加请求
+        this.pacer?.noteRateLimit?.();
+        this.logger?.warn("winrate", `官网限频，胜率库请求退避：${errorMessage(error)}`);
+      }
+      throw error;
+    }
     if (!payload || payload.success === false) {
-      throw Error(payload?.message || payload?.error || `${label || "官网接口"}未返回有效数据，请稍后重试`);
+      const message = payload?.message || payload?.error || `${label || "官网接口"}未返回有效数据，请稍后重试`;
+      if (/限频|过于频繁|too many|rate limit/i.test(String(message))) this.pacer?.noteRateLimit?.();
+      throw Error(message);
     }
     return payload.data !== undefined ? payload.data : payload;
+  }
+
+  /** 写请求优先：抢地盘/帮派正在写、或官网限频冷却中时，胜率快照请求先让路 */
+  async #waitBudget() {
+    const pacer = this.pacer;
+    if (!pacer?.readBlocked) return;
+    for (let i = 0; i < 900; i += 1) {
+      if (!pacer.readBlocked()) return;
+      await sleep(Math.min(2000, Math.max(300, pacer.leftMs?.() || 500)));
+      if (this.stop) throw Error("已暂停");
+    }
   }
 
   // ---- 三个基础任务 ----
@@ -581,25 +620,34 @@ export class WinRateService {
     if (!defenders.length) throw Error("还没有任何对手配置，请先点「补齐配置」");
     const myHash = meProfile.hash;
     const values = this.data.scores;
+    const engineVersion = this.engineVersion || "";
+    const decision = this.#decisionThreshold();
     const concurrency = winRateWorkerCount(this.settings.workers);
     this.progress.total = defenders.length;
     this.progress.done = 0;
     this.progress.reused = 0;
-    this.progress.label = `离线计算（${concurrency} 并发 · 每组 ${WINRATE_TRIALS} 场）`;
+    this.progress.label = `离线计算（${concurrency} 并发 · 粗筛 ${WIN_RATE_QUICK_TRIALS} 场，擦边补满 ${WINRATE_TRIALS} 场）`;
     let fatal = null;
     await runPool(defenders, concurrency, async (d) => {
       if (fatal) return;
       try {
         const profile = this.profiles[String(d.id)];
         const old = values[String(d.id)];
-        if (Array.isArray(old) && old[3] === myHash && old[4] === profile.hash) {
+        // 复用条件：配置指纹一致，且引擎版本一致（官网换版后旧结果必须重算）
+        if (Array.isArray(old) && old[3] === myHash && old[4] === profile.hash && old[5] === engineVersion) {
           this.progress.reused += 1;
           this.progress.done += 1;
           return;
         }
-        const result = await this.engine.run(battleInput(meProfile.data, profile.data));
+        const result = await this.engine.run(battleInput(meProfile.data, profile.data), {
+          quick: WIN_RATE_QUICK_TRIALS,
+          trials: WINRATE_TRIALS,
+          threshold: decision.threshold,
+          margin: decision.margin,
+        });
         if (this.stop) return;
-        values[String(d.id)] = [result.wins, result.draws, Date.now(), myHash, profile.hash];
+        const played = Number(result.trials) || WINRATE_TRIALS;
+        values[String(d.id)] = [result.wins, result.draws, Date.now(), myHash, profile.hash, engineVersion, played];
         this.progress.done += 1;
         await this.persist();
       } catch (error) {
@@ -736,13 +784,16 @@ export class WinRateService {
   /** 定时全量重抓检查（由主进程每分钟调用） */
   /** 准备战斗引擎：官网发版后会自动重新适配；失败时记录错误并安排 10 分钟后重试 */
   async #prepareEngine() {
+    if (this.engineReady && this.engine) return this.engine;
     try {
       const engine = await prepareWinRateEngine({ logger: this.logger });
       this.engine = engine;
       this.engineReady = true;
+      const changed = this.engineVersion !== (engine.version || "");
       this.engineVersion = engine.version || "";
       this.engineError = "";
       this.engineRetryAt = 0;
+      if (changed) this.invalidate();
       return engine;
     } catch (error) {
       this.engineReady = false;
@@ -790,50 +841,134 @@ export class WinRateService {
     }
   }
 
+  // ---- 实测回灌与偏差告警 ----
+
+  /** 记录一条真实攻打结果（我方视角）：用于校准离线模拟 */
+  recordOutcome({ id = "", name = "", won = null } = {}) {
+    if (won === null || won === undefined) return;
+    const key = String(id || name || "").trim();
+    if (!key) return;
+    if (!isPlainObject(this.data.outcomes)) this.data.outcomes = {};
+    const row = isPlainObject(this.data.outcomes[key]) ? this.data.outcomes[key] : { wins: 0, losses: 0, at: 0, name: "" };
+    if (won) row.wins = (Number(row.wins) || 0) + 1;
+    else row.losses = (Number(row.losses) || 0) + 1;
+    row.at = Date.now();
+    if (name) row.name = String(name);
+    this.data.outcomes[key] = row;
+    this.#checkOutcomeDrift(key, row);
+    this.invalidate();
+    void this.persist();
+  }
+
+  /** 实测与模拟偏差过大（通常意味着官网改版或模拟失真）→ 标记重算并告警 */
+  #checkOutcomeDrift(key, row) {
+    const total = (Number(row.wins) || 0) + (Number(row.losses) || 0);
+    if (total < WIN_RATE_DRIFT_SAMPLES) return;
+    const arr = this.data.scores?.[key];
+    if (!Array.isArray(arr)) return;
+    const trials = Number(arr[6]) || WINRATE_TRIALS;
+    const simulated = (Number(arr[0]) / Math.max(1, trials)) * 100;
+    const observed = ((Number(row.wins) || 0) / total) * 100;
+    const diff = Math.abs(simulated - observed);
+    if (diff < WIN_RATE_DRIFT_LIMIT) return;
+    delete this.data.scores[key];
+    if (!Array.isArray(this.data.alerts)) this.data.alerts = [];
+    this.data.alerts.unshift({
+      id: key,
+      name: String(row.name || key),
+      simulated: Math.round(simulated * 10) / 10,
+      observed: Math.round(observed * 10) / 10,
+      samples: total,
+      at: Date.now(),
+      text: `实测 ${observed.toFixed(1)}% 与模拟 ${simulated.toFixed(1)}% 偏差 ${diff.toFixed(1)} 个点，已标记重算`,
+    });
+    if (this.data.alerts.length > 20) this.data.alerts.length = 20;
+    this.logger?.warn("winrate", `胜率偏差告警：${row.name || key} 实测 ${observed.toFixed(1)}% vs 模拟 ${simulated.toFixed(1)}%，已标记重算`);
+  }
+
+  /** 单个对手的实测统计 */
+  #observedRow(id) {
+    const row = this.data.outcomes?.[id];
+    if (!row) return null;
+    const wins = Number(row.wins) || 0;
+    const losses = Number(row.losses) || 0;
+    const total = wins + losses;
+    return { wins, losses, samples: total, rate: total ? Math.round((wins / total) * 1000) / 10 : null };
+  }
+
+  /** 实测样本汇总 */
+  #outcomeStats() {
+    const outcomes = this.data.outcomes || {};
+    let samples = 0;
+    let wins = 0;
+    for (const row of Object.values(outcomes)) {
+      const w = Number(row?.wins) || 0;
+      const l = Number(row?.losses) || 0;
+      wins += w;
+      samples += w + l;
+    }
+    return { samples, wins, losses: samples - wins, rate: samples ? Math.round((wins / samples) * 1000) / 10 : null };
+  }
+
   // ---- 攻打过滤 ----
 
   #territoryConfig() {
     return this.account?.runtime?.territory || {};
   }
 
+  /** 两阶段模拟的决策阈值：与抢地盘的胜率门槛一致，缺省 55% */
+  #decisionThreshold() {
+    const cfg = this.#territoryConfig();
+    const threshold = clampNumber(cfg.winRateMinPercent, 0, 100, 55);
+    return { threshold, margin: WIN_RATE_QUICK_MARGIN };
+  }
+
   /** 名称 → 胜率记录（含是否过期），按胜率库文档修订号缓存；共享或本账号数据变动后自动重建 */
   #buildNameIndex() {
     const myHash = this.data.meProfile?.hash;
+    const engineVersion = this.engineVersion || "";
     const rosterName = new Map((this.roster?.players || []).map((p) => [String(p.id), p?.name || ""]));
     const byName = new Map();
+    const byId = new Map();
     for (const [defRaw, arr] of Object.entries(this.data.scores || {})) {
       if (!Array.isArray(arr)) continue;
       const wins = Number(arr[0]);
       if (!Number.isFinite(wins)) continue;
       const prof = this.profiles[String(defRaw)];
       const name = String(prof?.data?.fighter?.nickname || rosterName.get(String(defRaw)) || "").trim();
-      if (!name) continue;
-      const stale = !prof || arr[3] !== myHash || arr[4] !== prof.hash;
-      byName.set(name, { rate: Math.round((wins / WINRATE_TRIALS) * 1000) / 10, stale });
+      const trials = Number(arr[6]) || WINRATE_TRIALS;
+      // 引擎版本不一致 = 官网换过构建，旧结果不再可信
+      const stale = !prof || arr[3] !== myHash || arr[4] !== prof.hash || (engineVersion ? arr[5] !== engineVersion : false);
+      const row = { rate: Math.round((wins / Math.max(1, trials)) * 1000) / 10, stale, trials };
+      if (name) byName.set(name, row);
+      byId.set(String(defRaw), row);
     }
-    return byName;
+    return { byName, byId };
   }
 
   /**
    * 攻打判定：开关关闭 → 放行；空占领者 → 放行；
    * 有记录且未过期 → 胜率严格大于阈值才放行；无记录/过期 → 看「无胜率记录时也打」。
    */
-  decide(occupierName) {
+  decide(occupierName, occupierId = "") {
     const cfg = this.#territoryConfig();
     if (cfg.winRateFilterEnabled !== true) return { allowed: true, state: "off" };
     const name = String(occupierName || "").trim();
-    if (!name) return { allowed: true, state: "empty" };
+    const id = String(occupierId || "").trim();
+    if (!name && !id) return { allowed: true, state: "empty" };
     const threshold = clampNumber(cfg.winRateMinPercent, 0, 100, 55);
     const allowUnknown = cfg.winRateAllowUnknown === true;
     const revision = this.store.revision;
     if (!this.nameIndexCache || this.nameIndexCache.revision !== revision) {
       this.nameIndexCache = { revision, map: this.#buildNameIndex() };
     }
-    const row = this.nameIndexCache.map.get(name);
+    const index = this.nameIndexCache.map;
+    // 优先按玩家 ID 命中（同名玩家不会串号），昵称仅作兜底
+    const row = (id ? index.byId.get(id) : null) || (name ? index.byName.get(name) : null);
     if (row && !row.stale && Number.isFinite(row.rate)) {
-      return { allowed: row.rate > threshold, state: "fresh", rate: row.rate };
+      return { allowed: row.rate > threshold, state: "fresh", rate: row.rate, trials: row.trials, matchedBy: id && index.byId.get(id) ? "id" : "name" };
     }
-    return { allowed: allowUnknown, state: row?.stale ? "stale" : "unknown", rate: row?.rate ?? null };
+    return { allowed: allowUnknown, state: row?.stale ? "stale" : "unknown", rate: row?.rate ?? null, trials: row?.trials ?? 0 };
   }
 
   // ---- 面板视图 ----
@@ -861,13 +996,25 @@ export class WinRateService {
       profiles += 1;
       const arr = scores[String(p.id)];
       if (Array.isArray(arr)) {
-        if (arr[3] === myHash && arr[4] === prof.hash) computed += 1;
+        const sameEngine = !this.engineVersion || arr[5] === this.engineVersion;
+        if (arr[3] === myHash && arr[4] === prof.hash && sameEngine) computed += 1;
         else stale += 1;
       }
+    }
+    const outcomes = this.data.outcomes || {};
+    let samples = 0;
+    let observedWins = 0;
+    for (const row of Object.values(outcomes)) {
+      const w = Number(row?.wins) || 0;
+      const l = Number(row?.losses) || 0;
+      samples += w + l;
+      observedWins += w;
     }
     return {
       me: { id: meId, name: String(this.data.meName || ""), hasProfile: !!meProfile },
       counts: { roster: players.length, profiles, computed, stale, missing, total },
+      outcomes: { samples, wins: observedWins, losses: samples - observedWins },
+      alerts: (this.data.alerts || []).slice(0, 5),
       job: this.job,
       progress: { label: this.progress.label, done: this.progress.done, total: this.progress.total },
       settings: {
@@ -891,10 +1038,13 @@ export class WinRateService {
       const arr = scores[String(p.id)];
       let rate = null;
       let stale = false;
+      let trials = WINRATE_TRIALS;
       if (Array.isArray(arr) && prof) {
-        rate = Math.round((Number(arr[0]) / WINRATE_TRIALS) * 1000) / 10;
-        stale = arr[3] !== myHash || arr[4] !== prof.hash;
+        trials = Number(arr[6]) || WINRATE_TRIALS;
+        rate = Math.round((Number(arr[0]) / Math.max(1, trials)) * 1000) / 10;
+        stale = arr[3] !== myHash || arr[4] !== prof.hash || (this.engineVersion ? arr[5] !== this.engineVersion : false);
       }
+      const observed = this.#observedRow(String(p.id));
       rows.push({
         id: p.id,
         name: String(prof?.data?.fighter?.nickname || p.name || ""),
@@ -904,6 +1054,8 @@ export class WinRateService {
         level: prof?.data?.fighter?.level ?? p.level ?? "",
         rate,
         stale,
+        trials,
+        observed,
         hasProfile: !!prof,
       });
     }
@@ -933,6 +1085,8 @@ export class WinRateService {
       engineError: this.engineError,
       engineVersion: this.engineVersion,
       engineRetryAt: this.engineError ? this.engineRetryAt : 0,
+      outcomes: this.#outcomeStats(),
+      alerts: (this.data.alerts || []).slice(0, 5),
       me: { id: meId, name: String(this.data.meName || ""), hasProfile: !!meProfile, updated: Number(meProfile?.stamp) || 0 },
       roster: { me: meId, meName: this.data.meName || "", updated: Number(this.roster?.updated) || 0, count: players.length },
       counts: {

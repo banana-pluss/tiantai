@@ -1,9 +1,11 @@
 import { gameAccountLimit } from "./users.js";
 import http from "node:http";
+import os from "node:os";
 import { gzipSync } from "node:zlib";
 import { errorMessage, readJson } from "./utils.js";
 import { SESSION_COOKIE, SessionStore, parseCookies } from "./sessions.js";
 import { describeNetwork, probeEgress, requestUrl } from "./net-client.js";
+import { setWinRateWorkerCap } from "./winrate-engine.js";
 
 
 
@@ -113,27 +115,41 @@ export class Dashboard {
     if (!targets.length) {
       return { started: [], skipped: candidates.length, running: false, message: "没有需要重算的过期胜率" };
     }
-    const state = { running: true, startedAt: Date.now(), total: targets.length, done: 0, skipped: 0, errors: [], userId: user?.id || "" };
+    const state = { running: true, startedAt: Date.now(), total: targets.length, done: 0, skipped: 0, errors: [], current: [], userId: user?.id || "" };
     this.winrateRecalc = state;
+    // 多账号并行重算：账号并发按 CPU 核数收敛，同时收紧每个账号的 worker 数，避免抢地盘任务被挤占
+    const cores = os.availableParallelism?.() || os.cpus().length || 4;
+    const accountLimit = Math.max(1, Math.min(2, Math.floor(cores / 2)));
+    const workerCap = Math.max(1, Math.floor(Math.max(1, cores - 1) / accountLimit));
     (async () => {
-      for (const acct of targets) {
-        const svc = acct.winRate;
-        try {
-          if (svc.job) {
+      setWinRateWorkerCap(workerCap);
+      let cursor = 0;
+      const runners = Array.from({ length: Math.min(accountLimit, targets.length) }, async () => {
+        while (cursor < targets.length) {
+          const acct = targets[cursor++];
+          const svc = acct.winRate;
+          state.current.push(acct.name || acct.id);
+          try {
+            if (svc.job) {
+              state.skipped += 1;
+            } else {
+              await svc.startJob("calc");
+            }
+          } catch (error) {
             state.skipped += 1;
-          } else {
-            await svc.startJob("calc");
+            state.errors.push(`${acct.name || acct.id}: ${errorMessage(error)}`);
           }
-        } catch (error) {
-          state.skipped += 1;
-          state.errors.push(`${acct.name || acct.id}: ${errorMessage(error)}`);
+          state.done += 1;
+          state.current = state.current.filter((name) => name !== (acct.name || acct.id));
         }
-        state.done += 1;
-      }
+      });
+      await Promise.all(runners);
     })().catch((error) => {
       state.errors.push(errorMessage(error));
     }).finally(() => {
       state.running = false;
+      state.current = [];
+      setWinRateWorkerCap(0);
       this.logger?.info?.(
         "winrate",
         `过期胜率批量重算结束：完成 ${state.done - state.skipped}/${state.total} 个账号${state.errors.length ? `，跳过或失败 ${state.errors.length} 个（${state.errors.slice(0, 3).join("；")}）` : ""}`,
@@ -143,7 +159,7 @@ export class Dashboard {
       started: targets.map((acct) => acct.id),
       skipped: candidates.length - targets.length,
       running: true,
-      message: `已开始依次重算 ${targets.length} 个账号的过期胜率`,
+      message: `已开始重算 ${targets.length} 个账号的过期胜率（并发 ${Math.min(accountLimit, targets.length)}）`,
     };
   }
 

@@ -45,7 +45,7 @@ function territory(){
 }
 
 // ── 胜率库（服务端：职业榜/配置快照/离线千场/全量重抓/定时抓取）──
-const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',engineVersion:'',engineRetryAt:0,me:{id:0,name:'',hasProfile:false,updated:0},roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
+const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',engineVersion:'',engineRetryAt:0,outcomes:{samples:0,wins:0,losses:0,rate:null},alerts:[],me:{id:0,name:'',hasProfile:false,updated:0},roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
 const wr=computed<Winrate>(()=>props.data.winrate||EMPTY_WR)
 const wrPeers=computed<WinratePeers|null>(()=>props.data.winratePeers||null)
 const wrCanRecalcAll=computed(()=>!!wrPeers.value&&!wrPeers.value.running&&((wrPeers.value.staleTotal||0)+(wr.value.counts.stale||0)>0))
@@ -228,6 +228,8 @@ const wrEta=computed(()=>{
  <p v-else-if="wr.progress.message" class="hint">上次结果：{{wr.progress.message}}</p>
  <p v-if="wr.engineError" class="hint danger">官网战斗引擎：{{wr.engineError}}<template v-if="wrRetryText"> · 将于 {{wrRetryText}} 自动重新适配</template></p>
  <p v-if="wr.engineReady && wr.engineVersion" class="hint">官网战斗模块：{{wr.engineVersion}}（官网发版后会自动适配）</p>
+ <p v-if="wr.outcomes&&wr.outcomes.samples" class="hint">实测战绩 {{wr.outcomes.samples}} 战 · 胜率 {{wr.outcomes.rate?.toFixed(1)}}%（用于校准离线模拟）</p>
+ <p v-for="a in (wr.alerts||[])" :key="a.at+'-'+a.id" class="hint danger">{{a.text}}</p>
  <div class="grid wr-grid">
   <label>请求节奏<el-select :model-value="wr.settings.speed" :disabled="preview||!!wr.job" @change="wrSetSpeed"><el-option value="safe" label="稳健 · 1.6s/次 · 1 并发"/><el-option value="standard" label="标准 · 0.8s/次 · 2 并发"/><el-option value="fast" label="快速 · 0.45s/次 · 3 并发"/></el-select></label>
   <label>计算并发<el-select :model-value="wr.settings.workers" :disabled="preview||!!wr.job" @change="wrSetWorkers"><el-option :value="0" :label="'自动（当前 '+wr.workerCount+' 路）'"/><el-option v-for="n in 4" :key="n" :value="n" :label="n+' 路'"/></el-select></label>
@@ -246,15 +248,16 @@ const wrEta=computed(()=>{
  </div>
  <div class="wr-table-wrap">
   <table class="wr-table">
-   <thead><tr><th>胜率</th><th>玩家</th><th>职业</th><th>等级</th><th>排名</th><th>状态</th></tr></thead>
+   <thead><tr><th>胜率</th><th>实测</th><th>玩家</th><th>职业</th><th>等级</th><th>排名</th><th>状态</th></tr></thead>
    <tbody>
     <tr v-for="r in wrRows" :key="r.id">
      <td class="wr-rate" :class="r.rate===null?'':r.stale?'is-stale':wr.filter.enabled&&r.willAttack===false?'is-fail':'is-pass'">{{r.rate===null?'—':r.rate.toFixed(1)+'%'}}</td>
+     <td class="wr-observed" :class="r.observed&&r.observed.samples>=20&&r.rate!==null&&Math.abs(r.rate-(r.observed?.rate??0))>=8?'is-stale-text':'is-muted'">{{r.observed&&r.observed.samples?(r.observed.rate?.toFixed(1)+'% / '+r.observed.samples+'战'):'—'}}</td>
      <td class="wr-name">{{r.name}}</td>
      <td>{{r.clsName||'—'}}</td>
      <td>{{r.level||'—'}}</td>
      <td>{{r.rank??'—'}}</td>
-     <td :class="!r.hasProfile?'is-muted':r.rate===null?'is-muted':r.stale?'is-stale-text':wr.filter.enabled?(r.willAttack?'is-pass-text':'is-fail-text'):''">{{wrStateText(r)}}</td>
+     <td :class="!r.hasProfile?'is-muted':r.rate===null?'is-muted':r.stale?'is-stale-text':wr.filter.enabled?(r.willAttack?'is-pass-text':'is-fail-text'):''">{{wrStateText(r)}}{{r.trials&&r.trials<1000?' · '+r.trials+'场':''}}</td>
     </tr>
    </tbody>
   </table>

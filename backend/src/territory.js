@@ -490,6 +490,22 @@ export class TerritoryRunner {
     return String(slot?.ownerName || slot?.owner_name || "");
   }
 
+  /** 占领者玩家 ID（官网字段名不一，逐个兜底）；用于按 ID 精确匹配胜率，避免同名串号 */
+  #ownerId(slot) {
+    const occupier = slot?.occupier;
+    if (occupier && typeof occupier === "object") {
+      const id = occupier.id ?? occupier.user_id ?? occupier.userId ?? occupier.player_id ?? occupier.playerId ?? occupier.uid;
+      if (id !== undefined && id !== null && String(id).trim()) return String(id).trim();
+    }
+    const direct = slot?.ownerId ?? slot?.owner_id ?? slot?.occupierId ?? slot?.occupier_id;
+    return direct === undefined || direct === null ? "" : String(direct).trim();
+  }
+
+  /** 对手（占领者）身份：ID + 昵称 */
+  #opponentInfo(slot) {
+    return { id: this.#ownerId(slot), name: this.#ownerName(slot) };
+  }
+
   #slotBlocked(slot) {
     const key = String(this.#slotId(slot) || this.#slotName(slot));
     const until = Number(this.state.slotBackoffUntil[key] || 0);
@@ -522,8 +538,9 @@ export class TerritoryRunner {
       // 胜率过滤：有占领者时按昵称查本地胜率库；空地不适用
       if (this.cfg.winRateFilterEnabled === true && this.winRate) {
         const owner = this.#ownerName(slot).trim();
-        if (owner) {
-          const decision = this.winRate.decide(owner);
+        const ownerId = this.#ownerId(slot);
+        if (owner || ownerId) {
+          const decision = this.winRate.decide(owner, ownerId);
           if (!decision.allowed) {
             this.winRateSkipped += 1;
             this.logger.debug("territory", `胜率过滤跳过 ${this.#slotName(slot)}（${owner}）：${decision.state === "fresh" ? `${decision.rate}% ≤ ${this.cfg.winRateMinPercent ?? 55}%` : decision.state === "stale" ? "记录已过期且未允许未知" : "无胜率记录且未允许未知"}`);
@@ -590,6 +607,8 @@ export class TerritoryRunner {
     }
     this.writeBudget.take();
     this.pacer.takeWrite();
+    // 写优先：登记写意向，让胜率快照等后台读请求先让路
+    this.pacer.noteWriteIntent?.();
     const wait = Math.max(0, this.lastWriteAt + Math.max(0, Number(this.cfg.writeGapMs ?? 2000)) - Date.now());
     if (wait > 0) await sleep(wait);
     this.lastWriteAt = Date.now();
@@ -605,6 +624,8 @@ export class TerritoryRunner {
         this.writeBudget.refund(1);
       }
       return { ok: false, reason: msg, error };
+    } finally {
+      this.pacer.releaseWriteIntent?.();
     }
   }
 
@@ -915,6 +936,7 @@ export class TerritoryRunner {
     const sBody = settled.data || {};
     const sInner = sBody.data || sBody;
     const classification = this.#classifyBattle(sInner);
+    const opponent = this.#opponentInfo(slot);
     this.store.update((state) => {
       state.territory.stats.attacks += 1;
       state.territory.stats.settles += 1;
@@ -924,6 +946,10 @@ export class TerritoryRunner {
       }
     });
     this.logger.info("territory", `${this.#slotName(slot)} 攻打完成（${classification.text}）`);
+    // 真实胜负回灌胜率库：用于校准离线模拟（样本够了会自动比对偏差）
+    if (classification.vsOpponent) {
+      this.winRate?.recordOutcome?.({ id: opponent.id, name: opponent.name, won: classification.occupied === true });
+    }
     this.#recordResult({
       mapName,
       slotName: this.#slotName(slot),
@@ -931,6 +957,8 @@ export class TerritoryRunner {
       detail: classification.detail || "",
       tone: classification.tone,
       final: true,
+      opponent,
+      won: classification.vsOpponent ? classification.occupied === true : null,
     });
     await this.store.flush();
     return { ok: true };
@@ -941,9 +969,9 @@ export class TerritoryRunner {
     const inner = data?.data ?? data;
     const result = String(inner?.result || "").toLowerCase();
     const message = String(inner?.message || "");
-    if (result === "win") return { consumed: true, occupied: true, text: "占领成功", tone: "success", detail: message };
-    if (result === "lose") return { consumed: true, occupied: false, text: "挑战失败", tone: "warning", detail: message };
-    if (result === "occupy") return { consumed: false, occupied: true, text: "占领空地", tone: "success", detail: message };
+    if (result === "win") return { consumed: true, occupied: true, vsOpponent: true, text: "占领成功", tone: "success", detail: message };
+    if (result === "lose") return { consumed: true, occupied: false, vsOpponent: true, text: "挑战失败", tone: "warning", detail: message };
+    if (result === "occupy") return { consumed: false, occupied: true, vsOpponent: false, text: "占领空地", tone: "success", detail: message };
     return { consumed: false, occupied: false, text: message || `结果 ${result || "空"}`, tone: "neutral", detail: "" };
   }
 
@@ -966,7 +994,7 @@ export class TerritoryRunner {
   }
 
   /** 记录最近战报（按 区域+格子 覆盖，保留 3 天、最多 200 条），供面板地盘页展示 */
-  #recordResult({ mapName = "", slotName = "", status = "", detail = "", tone = "neutral", final = false, rank = null, roundId = "" } = {}) {
+  #recordResult({ mapName = "", slotName = "", status = "", detail = "", tone = "neutral", final = false, rank = null, roundId = "", opponent = null, won = null } = {}) {
     const map = String(mapName || "");
     const slot = String(slotName || "");
     const at = Date.now();
@@ -988,6 +1016,8 @@ export class TerritoryRunner {
         final: Boolean(final),
         rank: Number.isInteger(rank) ? rank : (Number.isInteger(prev?.rank) ? prev.rank : null),
         roundId: String(roundId || prev?.roundId || ""),
+        opponent: opponent && (opponent.id || opponent.name) ? { id: String(opponent.id || ""), name: String(opponent.name || "") } : (prev?.opponent || null),
+        won: won === null || won === undefined ? (prev?.won ?? null) : Boolean(won),
         steps,
       };
       const next = list.filter((item) => item.key !== key);

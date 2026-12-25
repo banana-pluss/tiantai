@@ -17,12 +17,23 @@ async function loadCalculator(logger) {
 
 export const WINRATE_TRIALS = 1000;
 
-/** 计算并发线程数：0=自动（CPU-1，1~4） */
+// 全局并发上限：多账号同时重算时共享（0 = 不限制）
+let globalWorkerCap = 0;
+
+/** 设置全局胜率计算并发上限（批量重算期间按 CPU 核数动态收紧） */
+export function setWinRateWorkerCap(value) {
+  globalWorkerCap = Math.max(0, Math.floor(Number(value) || 0));
+}
+
+/** 计算并发线程数：0=自动（CPU-1，1~4），并受全局上限约束 */
 export function winRateWorkerCount(wanted = 0) {
   const n = Math.floor(Number(wanted) || 0);
-  if (n > 0) return Math.max(1, Math.min(4, n));
-  const cores = os.availableParallelism?.() || os.cpus().length || 4;
-  return Math.max(1, Math.min(4, cores - 1));
+  const base = n > 0 ? Math.max(1, Math.min(4, n)) : (() => {
+    const cores = os.availableParallelism?.() || os.cpus().length || 4;
+    return Math.max(1, Math.min(4, cores - 1));
+  })();
+  if (globalWorkerCap > 0) return Math.max(1, Math.min(base, globalWorkerCap));
+  return base;
 }
 
 const RUN_TIMEOUT_MS = 300000;
@@ -114,7 +125,7 @@ function runOnWorker(worker, payload, onBroken) {
       if (!message || message.id !== payload.id) return;
       if (message.error) finish(reject, Error(String(message.error)));
       else if (!Number.isFinite(message.wins)) finish(reject, Error("战斗计算失败"));
-      else finish(resolve, { wins: message.wins, draws: message.draws || 0 });
+      else finish(resolve, { wins: message.wins, draws: message.draws || 0, trials: message.trials || 0 });
     }
     const onError = () => { onBroken(); finish(reject, Error("战斗计算失败")); };
     const onExit = (code) => { onBroken(); finish(reject, Error(code ? "战斗计算退出" : "战斗计算线程意外结束")); };
@@ -140,19 +151,32 @@ export function prepareWinRateEngine({ logger = null } = {}) {
         trials: WINRATE_TRIALS,
         version,
         source,
-        async run(input, trials = WINRATE_TRIALS) {
+        /**
+         * 跑一组对战。options 支持两种形态：
+         *   run(input, 1000) —— 固定场次；
+         *   run(input, { trials, quick, threshold, margin }) —— 两阶段：quick 场粗筛，
+         *   距离决策阈值超过 margin 就提前定档，擦边才补满 trials 场。
+         */
+        async run(input, options = {}) {
           if (!input || !input.attacker || !input.defender) throw Error("对战输入不完整");
-          if (!Number.isInteger(trials) || trials <= 0) throw Error("模拟场次无效");
+          const opts = typeof options === "number" ? { trials: options } : (options || {});
+          const trials = Number.isInteger(opts.trials) && opts.trials > 0 ? opts.trials : WINRATE_TRIALS;
+          const quick = Number.isInteger(opts.quick) && opts.quick > 0 ? Math.min(opts.quick, trials) : 0;
           const worker = await acquireWorker(entry);
           const id = (taskSeq += 1);
           let broken = false;
           try {
             const result = await runOnWorker(
               worker,
-              { id, input, trials, seed: randomBytes(4).readUInt32BE(0) },
+              {
+                id, input, trials, quick,
+                seed: randomBytes(4).readUInt32BE(0),
+                threshold: Number.isFinite(Number(opts.threshold)) ? Number(opts.threshold) : null,
+                margin: Number.isFinite(Number(opts.margin)) ? Number(opts.margin) : 0,
+              },
               () => { broken = true; },
             );
-            return result;
+            return { wins: result.wins, draws: result.draws, trials: result.trials || trials };
           } finally {
             if (!broken) releaseWorker(worker);
           }
@@ -172,15 +196,34 @@ if (!isMainThread) {
       if (!task || typeof task !== "object") return;
       try {
         const { input, seed, trials } = task;
+        // 两阶段：先跑 quick 场粗筛；离决策阈值足够远就直接定档，擦边才续跑到满场次
+        const quick = Math.max(0, Math.min(Number(task.quick) || 0, trials));
+        const threshold = Number.isFinite(Number(task.threshold)) ? Number(task.threshold) : null;
+        const margin = Number.isFinite(Number(task.margin)) ? Number(task.margin) : 0;
         let wins = 0;
         let draws = 0;
-        for (let i = 0; i < trials; i += 1) {
-          const result = execute({ ...input, seed: (seed + Math.imul(0x9e3779b1, i)) >>> 0 });
-          if (typeof result?.atkWon !== "boolean") throw Error("官网引擎返回结果异常");
-          if (["平局", "draw"].includes(result.resultType)) draws += 1;
-          else if (result.atkWon) wins += 1;
+        let played = 0;
+        const play = (count) => {
+          for (let i = 0; i < count; i += 1) {
+            const result = execute({ ...input, seed: (seed + Math.imul(0x9e3779b1, played)) >>> 0 });
+            played += 1;
+            if (typeof result?.atkWon !== "boolean") throw Error("官网引擎返回结果异常");
+            if (["平局", "draw"].includes(result.resultType)) draws += 1;
+            else if (result.atkWon) wins += 1;
+          }
+        };
+        if (quick > 0 && quick < trials) {
+          play(quick);
+          const estimate = (wins / Math.max(1, played)) * 100;
+          if (threshold !== null && Math.abs(estimate - threshold) > margin) {
+            parentPort.postMessage({ id: task.id, wins, draws, trials: played });
+            return;
+          }
+          play(trials - played);
+        } else {
+          play(trials);
         }
-        parentPort.postMessage({ id: task.id, wins, draws });
+        parentPort.postMessage({ id: task.id, wins, draws, trials: played });
       } catch (error) {
         parentPort.postMessage({ id: task.id, error: String(error?.message || error) });
       }
