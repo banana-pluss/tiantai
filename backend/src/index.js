@@ -342,7 +342,7 @@ async function main() {
         acct.scheduler.add("farm", acct.farm, true);
         acct.scheduler.add("territory", acct.territory, true);
         acct.mode = "ready";
-        acct.modeText = "：纯签名接口模式" + (duel.enabled ? "，已启用乐斗胜率排序" : "，胜率模拟未启用");
+        acct.modeText = "：纯签名接口模式" + (duel?.enabled ? "，已启用乐斗胜率排序" : "，胜率模拟未启用");
         acct.logger.info("main", `天台服务已启动${acct.modeText}`);
       } else {
         acct.mode = "disabled";
