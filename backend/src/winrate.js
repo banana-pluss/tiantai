@@ -363,6 +363,7 @@ export class WinRateService {
     this.engine = null;
     this.engineReady = false;
     this.engineError = "";
+    this.engineVersion = "";
     this.nameIndexCache = null;
     this.flushCounter = 0;
     this.lastFlushAt = 0;
@@ -516,8 +517,9 @@ export class WinRateService {
     }
     if (!Number.isFinite(Number(me.stamina)) || Number(me.stamina) < 10) throw Error("当前体力不足 10 点，未消耗道具");
     try {
-      this.engine = this.engine || await prepareWinRateEngine();
+      this.engine = this.engine || await prepareWinRateEngine({ logger: this.logger });
       this.engineReady = true;
+      this.engineVersion = this.engine.version || "";
     } catch (error) {
       this.engineError = errorMessage(error);
       this.logger?.warn("winrate", `官网战斗引擎准备失败（稍后计算胜率时会重试）：${this.engineError}`);
@@ -577,8 +579,9 @@ export class WinRateService {
     const meId = Number(this.data.me);
     const meProfile = this.data.meProfile;
     if (!meId || !meProfile) throw Error("缺少我的配置快照：请先点「补齐配置」或「全量重抓」");
-    this.engine = this.engine || await prepareWinRateEngine();
+    this.engine = this.engine || await prepareWinRateEngine({ logger: this.logger });
     this.engineReady = true;
+    this.engineVersion = this.engine.version || "";
     const players = Array.isArray(this.roster?.players) ? this.roster.players : [];
     const defenders = players.filter((p) => Number(p.id) !== meId && this.profiles[String(p.id)]);
     if (!defenders.length) throw Error("还没有任何对手配置，请先点「补齐配置」");
@@ -895,6 +898,7 @@ export class WinRateService {
       filter: { enabled, minPercent: threshold, allowUnknown },
       engineReady: this.engineReady,
       engineError: this.engineError,
+      engineVersion: this.engineVersion,
       me: { id: meId, name: String(this.data.meName || ""), hasProfile: !!meProfile, updated: Number(meProfile?.stamp) || 0 },
       roster: { me: meId, meName: this.data.meName || "", updated: Number(this.roster?.updated) || 0, count: players.length },
       counts: {

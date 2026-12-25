@@ -1,39 +1,16 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import os from "node:os";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { requestUrl } from "./net-client.js";
+import { loadBattleModules } from "./battle-modules.js";
 
-// Use the game's published battle calculator unchanged. No game code or credentials are bundled.
-// Same pinned module set as boss-engine.js: hashes are verified before use.
-const base = "https://www.duanwuqiufenmao.top/_nuxt/";
-const modules = {
-  "Cb9yMzIU.js": "29d74724209499a2217ac2a2f25e99c7fbaebecfd32f8a36c1717df920962e95",
-  "fAavF7mE.js": "d82bc6d2956cbb7da092b421aed82cc5d683661d42da213085199056f9a3f8ad",
-  "B4w23FlF.js": "a5558c50c0fefabdd6a2ac327f7731983f03593a4d7b1f1c67ed7d57f842dd25",
-  "B9lhbCpH.js": "aa2ca6cac4c003a126c936cbd0b7371c05ab195049cad644692892344cc7f5ac",
-  "DRn1bzan.js": "5d3bedfea5d25ba38e90513baad24935c44b38566cb0495b18de6cefee9754f8"
-};
-const dataUrl = (text) => "data:text/javascript;base64," + Buffer.from(text).toString("base64");
-
-async function download(file, hash) {
-  const response = await requestUrl(new URL(base + file), { method: "GET", timeoutMs: 15000 });
-  if (!response.ok) throw Error("官网战斗模块下载失败");
-  const source = await response.text();
-  if (createHash("sha256").update(source).digest("hex") !== hash) throw Error("官网战斗模块已变化，需更新适配");
-  return source;
-}
-
+// 官网战斗计算模块：不再写死文件名与哈希，命中已知版本则直接用，
+// 官网发版后自动发现当前构建里的战斗模块（详见 battle-modules.js）。
 let loading;
-async function loadCalculator() {
+async function loadCalculator(logger) {
   if (!loading) loading = (async () => {
-    const downloaded = new Map(await Promise.all(Object.entries(modules).map(async ([file, hash]) => {
-      return [file, await download(file, hash)];
-    })));
-    const entry = downloaded.get("DRn1bzan.js").replace(/from"\.\/([^"]+)"/g, (_, file) => {
-      if (!downloaded.has(file) || file === "DRn1bzan.js") throw Error("未知战斗模块");
-      return 'from"' + dataUrl(downloaded.get(file)) + '"';
-    });
-    return dataUrl(entry);
+    const { entry, version, source } = await loadBattleModules({ logger });
+    logger?.info?.("winrate", `官网战斗模块：${version}（${source === "discovered" ? "自动适配" : "已知版本"}）`);
+    return { entry, version, source };
   })().catch((error) => { loading = null; throw error; });
   return loading;
 }
@@ -155,12 +132,14 @@ let enginePromise = null;
  * 离线千场引擎：每个对手交给一个常驻 worker_thread 跑 1000 场「我 vs 对手」。
  * 引擎模块校验固定哈希（与帮派 Boss 模块同一套官网战斗计算模块）。
  */
-export function prepareWinRateEngine() {
+export function prepareWinRateEngine({ logger = null } = {}) {
   if (!enginePromise) {
     enginePromise = (async () => {
-      const entry = await loadCalculator();
+      const { entry, version, source } = await loadCalculator(logger);
       return {
         trials: WINRATE_TRIALS,
+        version,
+        source,
         async run(input, trials = WINRATE_TRIALS) {
           if (!input || !input.attacker || !input.defender) throw Error("对战输入不完整");
           if (!Number.isInteger(trials) || trials <= 0) throw Error("模拟场次无效");

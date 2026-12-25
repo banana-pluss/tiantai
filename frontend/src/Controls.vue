@@ -45,7 +45,7 @@ function territory(){
 }
 
 // ── 胜率库（服务端：职业榜/配置快照/离线千场/全量重抓/定时抓取）──
-const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',me:{id:0,name:'',hasProfile:false,updated:0},roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
+const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',engineVersion:'',me:{id:0,name:'',hasProfile:false,updated:0},roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
 const wr=computed<Winrate>(()=>props.data.winrate||EMPTY_WR)
 const wrPeers=computed<WinratePeers|null>(()=>props.data.winratePeers||null)
 const wrCanRecalcAll=computed(()=>!!wrPeers.value&&!wrPeers.value.running&&((wrPeers.value.staleTotal||0)+(wr.value.counts.stale||0)>0))
@@ -201,6 +201,7 @@ const wrEta=computed(()=>{
  </div>
  <p v-else-if="wr.progress.message" class="hint">上次结果：{{wr.progress.message}}</p>
  <p v-if="wr.engineError" class="hint danger">官网战斗引擎：{{wr.engineError}}</p>
+ <p v-if="wr.engineReady && wr.engineVersion" class="hint">官网战斗模块：{{wr.engineVersion}}（官网发版后会自动适配）</p>
  <div class="grid wr-grid">
   <label>请求节奏<el-select :model-value="wr.settings.speed" :disabled="preview||!!wr.job" @change="wrSetSpeed"><el-option value="safe" label="稳健 · 1.6s/次 · 1 并发"/><el-option value="standard" label="标准 · 0.8s/次 · 2 并发"/><el-option value="fast" label="快速 · 0.45s/次 · 3 并发"/></el-select></label>
   <label>计算并发<el-select :model-value="wr.settings.workers" :disabled="preview||!!wr.job" @change="wrSetWorkers"><el-option :value="0" :label="'自动（当前 '+wr.workerCount+' 路）'"/><el-option v-for="n in 4" :key="n" :value="n" :label="n+' 路'"/></el-select></label>
