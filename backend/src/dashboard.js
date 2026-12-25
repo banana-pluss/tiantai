@@ -67,6 +67,40 @@ export class Dashboard {
     };
   }
 
+  /** 胜率库诊断报告：远程排查用（服务器上不方便登录时，复制这段即可定位问题） */
+  winrateDiagnose(user) {
+    const accounts = this.userAccounts(user);
+    const stamp = (value) => new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false });
+    const lines = [];
+    lines.push("天台 · 胜率库诊断报告");
+    lines.push(`生成时间：${stamp(Date.now())}`);
+    lines.push(`面板用户：${user?.username || "-"}（${user?.role || "-"}）`);
+    lines.push(`服务：pid ${process.pid} · 已运行 ${Math.round(process.uptime() / 60)} 分钟`);
+    let staleTotal = 0;
+    for (const acct of accounts) {
+      const svc = acct.winRate;
+      if (!svc?.summary) {
+        lines.push(`- ${acct.name}（${acct.id}）：未启用胜率库`);
+        continue;
+      }
+      const s = svc.summary();
+      const v = svc.view();
+      staleTotal += s.counts.stale;
+      lines.push(`- ${acct.name}（${acct.id}）`);
+      lines.push(`    名单 ${s.counts.roster} · 对手配置 ${s.counts.profiles} · 已算 ${s.counts.computed} · 过期 ${s.counts.stale} · 未配置 ${s.counts.missing}`);
+      lines.push(`    官网战斗模块：${v.engineVersion || "未加载"}${v.engineError ? ` · 错误：${v.engineError}` : "（正常）"}`);
+      if (v.engineRetryAt) lines.push(`    引擎将在 ${stamp(v.engineRetryAt)} 自动重试适配`);
+      lines.push(`    上次全量重抓：${s.settings.lastFullRefreshAt ? stamp(s.settings.lastFullRefreshAt) : "从未"}`);
+      if (s.job) lines.push(`    当前任务：${s.job}`);
+    }
+    lines.push(`过期胜率合计：${staleTotal} 条`);
+    lines.push("排查建议：");
+    lines.push("1) 「官网战斗模块」为空或报错 = 官网刚发版，10 分钟内会自动重新适配；也可手动点一次「计算胜率」触发适配。");
+    lines.push("2) 「过期」来自我方或对手配置变化（属性、装备、锻体等），点「重算所有账号过期胜率」一次补齐。");
+    lines.push("3) 表格完全为空时按顺序点「刷新职业榜」→「补齐配置」→「计算胜率」。");
+    return { text: lines.join("\n") };
+  }
+
   /** 后台依次重算当前面板用户可见账号的过期胜率（只做本地离线模拟，不发官网快照请求） */
   recalcStaleWinrates(user) {
     if (this.winrateRecalc?.running) throw Error("已有过期胜率重算正在进行中，请等待完成");
@@ -767,6 +801,14 @@ export class Dashboard {
         await readJsonBody(request).catch(() => ({}));
         const result = this.recalcStaleWinrates(user);
         this.json(response, 200, { ok: true, ...result });
+        return;
+      }
+      if (url.pathname === "/api/winrate/diagnose") {
+        if (method !== "GET" && method !== "HEAD") {
+          this.json(response, 405, { error: "method not allowed" });
+          return;
+        }
+        this.json(response, 200, { ok: true, ...this.winrateDiagnose(user) });
         return;
       }
       if (url.pathname === "/api/winrate/action" || url.pathname === "/api/winrate/settings") {

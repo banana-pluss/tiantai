@@ -45,7 +45,7 @@ function territory(){
 }
 
 // ── 胜率库（服务端：职业榜/配置快照/离线千场/全量重抓/定时抓取）──
-const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',engineVersion:'',me:{id:0,name:'',hasProfile:false,updated:0},roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
+const EMPTY_WR:Winrate={job:null,stopping:false,progress:{label:'',done:0,total:0,message:'',reused:0,startedAt:0},settings:{speed:'standard',workers:0,autoRefreshEnabled:false,autoRefreshDays:3,autoRefreshCalc:true,lastFullRefreshAt:0},speed:{gap:800,concurrency:2,label:'标准 0.8s/次 · 2 并发'},workerCount:1,filter:{enabled:false,minPercent:55,allowUnknown:false},engineReady:false,engineError:'',engineVersion:'',engineRetryAt:0,me:{id:0,name:'',hasProfile:false,updated:0},roster:{me:0,meName:'',updated:0,count:0},counts:{roster:0,profiles:0,computed:0,stale:0,missing:0,total:0},rows:[]}
 const wr=computed<Winrate>(()=>props.data.winrate||EMPTY_WR)
 const wrPeers=computed<WinratePeers|null>(()=>props.data.winratePeers||null)
 const wrCanRecalcAll=computed(()=>!!wrPeers.value&&!wrPeers.value.running&&((wrPeers.value.staleTotal||0)+(wr.value.counts.stale||0)>0))
@@ -98,6 +98,23 @@ function wrStop(){
   await refresh()
  },'已请求暂停胜率库任务')
 }
+const wrReport=ref('')
+const wrReportOpen=ref(false)
+const wrReportCopied=ref(false)
+async function wrDiagnose(){
+ const r=await request<{text:string}>('winrate/diagnose')
+ wrReport.value=r.text
+ wrReportCopied.value=false
+ wrReportOpen.value=true
+}
+async function wrCopyReport(){
+ try{ await navigator.clipboard.writeText(wrReport.value); wrReportCopied.value=true }catch{ wrReportCopied.value=false }
+}
+const wrRetryText=computed(()=>{
+ const at=wr.value.engineRetryAt
+ if(!at)return ''
+ return new Date(at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})
+})
 function wrRecalcAll(){
  run('winrate',async()=>{
   await request('winrate/recalc-all'+q,{action:'stale'})
@@ -167,6 +184,14 @@ const wrEta=computed(()=>{
  <div class="actions"><small v-if="tDirty">有未保存的修改</small><el-button type="primary" id="terrSave" :disabled="preview" :loading="busy.has('territory')" @click="territory"><Save/>保存抢地盘设置</el-button></div>
 </section>
 
+<el-dialog v-model="wrReportOpen" title="胜率库诊断报告" width="720px" class="wr-report">
+ <pre class="wr-report-text">{{wrReport}}</pre>
+ <template #footer>
+  <el-button size="small" @click="wrCopyReport">{{wrReportCopied?'已复制':'复制文本'}}</el-button>
+  <el-button size="small" type="primary" @click="wrReportOpen=false">关闭</el-button>
+ </template>
+</el-dialog>
+
 <section class="panel wr-panel">
  <div class="head"><h2><Activity/>胜率库 <small>内置乐斗模拟 · 服务端自产自算</small></h2>
   <div class="actions wr-actions">
@@ -175,6 +200,7 @@ const wrEta=computed(()=>{
    <el-button id="wrCalc" size="small" :disabled="preview||!!wr.job" @click="wrAction('calc')">计算胜率</el-button>
    <el-button id="wrFull" size="small" type="primary" plain :disabled="preview||!!wr.job" @click="wrFullRefresh">立即全量重抓</el-button>
    <el-button id="wrStop" size="small" type="danger" plain :disabled="preview||!wr.job" @click="wrStop">暂停</el-button>
+   <el-button id="wrDiagnose" size="small" plain :disabled="preview" @click="wrDiagnose">诊断</el-button>
   </div>
  </div>
  <div class="stats wr-stats">
@@ -200,7 +226,7 @@ const wrEta=computed(()=>{
   <p v-if="wr.progress.message" class="hint">{{wr.progress.message}}</p>
  </div>
  <p v-else-if="wr.progress.message" class="hint">上次结果：{{wr.progress.message}}</p>
- <p v-if="wr.engineError" class="hint danger">官网战斗引擎：{{wr.engineError}}</p>
+ <p v-if="wr.engineError" class="hint danger">官网战斗引擎：{{wr.engineError}}<template v-if="wrRetryText"> · 将于 {{wrRetryText}} 自动重新适配</template></p>
  <p v-if="wr.engineReady && wr.engineVersion" class="hint">官网战斗模块：{{wr.engineVersion}}（官网发版后会自动适配）</p>
  <div class="grid wr-grid">
   <label>请求节奏<el-select :model-value="wr.settings.speed" :disabled="preview||!!wr.job" @change="wrSetSpeed"><el-option value="safe" label="稳健 · 1.6s/次 · 1 并发"/><el-option value="standard" label="标准 · 0.8s/次 · 2 并发"/><el-option value="fast" label="快速 · 0.45s/次 · 3 并发"/></el-select></label>

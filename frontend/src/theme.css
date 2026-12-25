@@ -273,3 +273,10 @@ label:not(.el-checkbox,.scope-label,.el-radio){font-size:13px;color:#505572;disp
 }
 @media(max-width:400px){.hero .scene{right:-52px;width:282px}.hero section{max-width:62%}.hero h1{font-size:19px}.metric i{width:33px;height:33px}.content{padding:10px}.scope{gap:6px}.pager{justify-content:center}}
 @media(max-width:355px){.hero .scene{width:233px;right:-40px}.hero section{max-width:58%}}
+
+/* 胜率库诊断报告 */
+.wr-report-text{
+ margin:0;max-height:56vh;overflow:auto;white-space:pre-wrap;word-break:break-word;
+ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.7;
+ padding:12px 14px;border-radius:10px;background:var(--panel-soft,#f6f7fb);color:var(--text,#2b2f3a);
+}

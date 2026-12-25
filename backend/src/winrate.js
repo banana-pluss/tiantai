@@ -364,6 +364,7 @@ export class WinRateService {
     this.engineReady = false;
     this.engineError = "";
     this.engineVersion = "";
+    this.engineRetryAt = 0;
     this.nameIndexCache = null;
     this.flushCounter = 0;
     this.lastFlushAt = 0;
@@ -516,14 +517,7 @@ export class WinRateService {
       return { ok: 0, failed: 0, total: 0 };
     }
     if (!Number.isFinite(Number(me.stamina)) || Number(me.stamina) < 10) throw Error("当前体力不足 10 点，未消耗道具");
-    try {
-      this.engine = this.engine || await prepareWinRateEngine({ logger: this.logger });
-      this.engineReady = true;
-      this.engineVersion = this.engine.version || "";
-    } catch (error) {
-      this.engineError = errorMessage(error);
-      this.logger?.warn("winrate", `官网战斗引擎准备失败（稍后计算胜率时会重试）：${this.engineError}`);
-    }
+    await this.#prepareEngine();
     const preset = this.speedPreset();
     this.progress.total = targets.length;
     this.progress.done = 0;
@@ -579,9 +573,9 @@ export class WinRateService {
     const meId = Number(this.data.me);
     const meProfile = this.data.meProfile;
     if (!meId || !meProfile) throw Error("缺少我的配置快照：请先点「补齐配置」或「全量重抓」");
-    this.engine = this.engine || await prepareWinRateEngine({ logger: this.logger });
-    this.engineReady = true;
-    this.engineVersion = this.engine.version || "";
+    const engine = this.engineReady && this.engine ? this.engine : await this.#prepareEngine();
+    if (!engine) throw Error(this.engineError || "官网战斗引擎不可用，请稍后重试");
+    this.engine = engine;
     const players = Array.isArray(this.roster?.players) ? this.roster.players : [];
     const defenders = players.filter((p) => Number(p.id) !== meId && this.profiles[String(p.id)]);
     if (!defenders.length) throw Error("还没有任何对手配置，请先点「补齐配置」");
@@ -740,7 +734,46 @@ export class WinRateService {
   }
 
   /** 定时全量重抓检查（由主进程每分钟调用） */
+  /** 准备战斗引擎：官网发版后会自动重新适配；失败时记录错误并安排 10 分钟后重试 */
+  async #prepareEngine() {
+    try {
+      const engine = await prepareWinRateEngine({ logger: this.logger });
+      this.engine = engine;
+      this.engineReady = true;
+      this.engineVersion = engine.version || "";
+      this.engineError = "";
+      this.engineRetryAt = 0;
+      return engine;
+    } catch (error) {
+      this.engineReady = false;
+      this.engineError = errorMessage(error);
+      this.engineRetryAt = Date.now() + 10 * 60 * 1000;
+      this.logger?.warn("winrate", `官网战斗引擎准备失败（10 分钟后自动重试）：${this.engineError}`);
+      return null;
+    }
+  }
+
+  /** 引擎恢复后自动补算过期胜率（受「重抓后自动重算」开关控制） */
+  async #healEngine() {
+    const engine = await this.#prepareEngine();
+    if (!engine) return;
+    const counts = this.summary().counts;
+    if (counts.stale <= 0) return;
+    if (this.settings.autoRefreshCalc === false) return;
+    if (this.job) return;
+    this.logger?.info("winrate", `官网战斗引擎已恢复（${this.engineVersion}），自动重算 ${counts.stale} 条过期胜率`);
+    try {
+      this.startJob("calc");
+    } catch (error) {
+      this.logger?.warn("winrate", `自动重算未开始：${errorMessage(error)}`);
+    }
+  }
+
   autoTick() {
+    // 引擎自愈：官网发版导致引擎不可用时，后台自动重新适配并补算过期胜率
+    if (this.engineError && !this.job && Date.now() >= this.engineRetryAt) {
+      void this.#healEngine();
+    }
     const s = this.settings;
     if (s.autoRefreshEnabled !== true) return;
     if (this.job) return;
@@ -899,6 +932,7 @@ export class WinRateService {
       engineReady: this.engineReady,
       engineError: this.engineError,
       engineVersion: this.engineVersion,
+      engineRetryAt: this.engineError ? this.engineRetryAt : 0,
       me: { id: meId, name: String(this.data.meName || ""), hasProfile: !!meProfile, updated: Number(meProfile?.stamp) || 0 },
       roster: { me: meId, meName: this.data.meName || "", updated: Number(this.roster?.updated) || 0, count: players.length },
       counts: {
