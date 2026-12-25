@@ -6,6 +6,7 @@ import {
   errorMessage,
   findByKeys,
   formatDuration,
+  isRateLimitError,
   isSecurityVerificationError,
   parseTime,
   randomDelay,
@@ -166,7 +167,7 @@ export class FarmRunner {
 
     let acted = false;
     let delay = this.#nextDelay(summary);
-    let harvestedFarm = null;
+    let currentFarm = farm;
 
     if (summary.mature > 0) {
       const now = Date.now();
@@ -208,6 +209,8 @@ export class FarmRunner {
             this.logger.info("farm", `双倍收获成功 ${doubled} 块，费用 ${Math.max(0, doubled) * DOUBLE_COST}，等待 ${wait.seconds} 秒后收菜`);
             return wait.until - Date.now() + randomDelay(200, 900);
           }
+          // Keep this batch on the harvest path if the harvest request needs a retry.
+          this.store.update((state) => { state.farm.doubleHarvestWait = { seconds: 0, until: now }; });
         }
         // existingDoubleWait 已到期（双倍等待也过了）→ 直接收菜
       }
@@ -236,7 +239,7 @@ export class FarmRunner {
       const freshPayload = await this.#request("GET", "/farm", {}, "收菜后核验");
       const freshFarm = this.#farmFromResponse(freshPayload);
       const freshSummary = this.#analyzeFarm(freshFarm);
-      harvestedFarm = freshFarm;
+      currentFarm = freshFarm;
       this.lastSummary = freshSummary;
       delay = this.#nextDelay(freshSummary);
     }
@@ -244,12 +247,24 @@ export class FarmRunner {
     if (this.state.harvestWait) this.store.update((state) => { state.farm.harvestWait = null; });
     if (this.state.doubleHarvestWait) this.store.update((state) => { state.farm.doubleHarvestWait = null; });
 
+    if (this.lastSummary.withered > 0) {
+      await this.#removeWithered(currentFarm, this.lastSummary);
+      currentFarm = this.#farmFromResponse(await this.#request("GET", "/farm", {}, "清理后核验"));
+      const remaining = this.#analyzeFarm(currentFarm);
+      if (remaining.withered < this.lastSummary.withered) {
+        acted = true;
+        this.logger.info("farm", `枯萎清理后核验，剩余 ${remaining.withered} 块`);
+      }
+      if (remaining.withered > 0) {
+        this.logger.warn("farm", `仍有 ${remaining.withered} 块枯萎地未清理，下一轮重新核对`);
+      }
+      this.lastSummary = remaining;
+      delay = this.#nextDelay(remaining);
+    }
+
     if (this.lastSummary.empty > 0) {
-      // 收菜后只刷新一次农场，补种直接复用这份最新数据（不再额外 GET）
-      const emptyFarm = harvestedFarm
-        || this.#farmFromResponse(acted ? await this.#request("GET", "/farm", {}, "补种前刷新") : payload);
-      const emptySummary = this.#analyzeFarm(emptyFarm);
-      this.lastSummary = emptySummary;
+      const emptyFarm = currentFarm;
+      const emptySummary = this.lastSummary;
       if (emptySummary.empty > 0) {
         await sleep(randomDelay(350, 1800));
         if (this.cfg.christmasPlanEnabled) {
@@ -269,7 +284,8 @@ export class FarmRunner {
 
         const useEvening = this.#shouldUseEveningCrop(emptySummary);
         const configured = useEvening ? this.cfg.eveningCrop : this.cfg.crop;
-        const cropped = this.#cropForAccount(configured, access, useEvening);
+        const fallback = useEvening ? DEFAULT_NON_PREMIUM_EVENING_CROP : DEFAULT_NON_PREMIUM_DAILY_CROP;
+        const cropped = this.#cropForAccount(configured, access, fallback);
         const planted = await this.#plant(emptyFarm, access, cropped);
         if (planted > 0) {
           acted = true;
@@ -293,7 +309,7 @@ export class FarmRunner {
     const status = this.lastSummary;
     this.logger.info(
       "farm",
-      `运行正常：空地 ${status.empty} · 生长 ${status.growing} · 成熟 ${status.mature}${status.withered ? ` · 枯萎 ${status.withered}` : ""}`,
+      `${status.withered ? "等待复查枯萎地" : "运行正常"}：空地 ${status.empty} · 生长 ${status.growing} · 成熟 ${status.mature}${status.withered ? ` · 枯萎 ${status.withered}` : ""}`,
     );
     return acted ? randomDelay(7000, 26_000, 1.3) : delay;
   }
@@ -551,7 +567,6 @@ export class FarmRunner {
     const matureSlots = slots
       .map((slot, slotIndex) => ({ slot, slotIndex }))
       .filter((item) => this.#slotTime(item.slot, summary.serverNow).state === "mature");
-    const hasDetectedDouble = matureSlots.some((item) => this.#isSlotDoubled(item.slot));
     const result = { count: matureSlots.length, harvestIncome: 0, seedExpenses: 0, unknownCrops: [] };
     for (const { slot, slotIndex } of matureSlots) {
       const cropId = this.#cropId(slot);
@@ -560,7 +575,7 @@ export class FarmRunner {
         result.unknownCrops.push(cropId || "未知作物");
         continue;
       }
-      const doubled = hasDetectedDouble ? this.#isSlotDoubled(slot) : this.cfg.doubleBeforeHarvest !== false;
+      const doubled = this.#isSlotDoubled(slot);
       result.harvestIncome += Math.round(economics.harvest * (doubled ? 2 : 1) * this.#slotHarvestMultiplier(slot, farm, slotIndex));
       result.seedExpenses += economics.seedCost;
     }
@@ -626,26 +641,57 @@ export class FarmRunner {
     return { ...fallback };
   }
 
+  #doubleRejected(error) {
+    return error instanceof ApiError && error.status === 400 &&
+      !(error instanceof SecurityVerificationError) && !isRateLimitError(error) &&
+      /没有可使用双倍经验卡|(?:已使用|已生效).{0,8}双倍|双倍.{0,8}(?:已使用|已生效)|(?:余额|经验|金币|双倍经验卡)(?:不足|不够)/.test(error.message);
+  }
+
   async #applyDouble(farm, access) {
+    const summary = this.#analyzeFarm(farm);
+    const targets = this.#slotsByState(farm, "mature", summary.serverNow)
+      .filter((item) => !this.#isSlotDoubled(item.slot));
+    if (!targets.length) return 0;
     if (access?.isPremium) {
       try {
         const payload = await this.#request("POST", "/farm/actions/double-exp-all", this.#actionBody("double-exp-all"), "双倍收获");
         return Number(payload?.data?.count ?? payload?.count ?? 0);
       } catch (error) {
+        if (this.#doubleRejected(error)) {
+          this.logger.info("farm", `跳过一键双倍，继续收菜 · ${error.message}`);
+          return 0;
+        }
         if (!(error instanceof ApiError) || ![400, 403].includes(error.status) || !/会员|vip|premium|一键.*专属/i.test(error.message)) throw error;
         this.store.update((state) => { state.farm.accountAccess = { isPremium: false, checkedAt: Date.now(), source: "batch-denied" }; });
       }
     }
-    const summary = this.#analyzeFarm(farm);
-    const targets = this.#slotsByState(farm, "mature", summary.serverNow)
-      .filter((item) => !this.#isSlotDoubled(item.slot));
     let count = 0;
-    for (const item of targets) {
-      await this.#request("POST", `/farm/slots/${item.slotIndex}/item`, this.#actionBody("use-item", { itemId: "double_exp" }), "逐地块双倍");
-      count += 1;
-      if (count < targets.length) await sleep(randomInt(250, 900));
+    for (const [index, item] of targets.entries()) {
+      try {
+        await this.#request("POST", `/farm/slots/${item.slotIndex}/item`, this.#actionBody("use-item", { itemId: "double_exp" }), "逐地块双倍");
+        count += 1;
+      } catch (error) {
+        if (!this.#doubleRejected(error)) throw error;
+        this.logger.info("farm", `第 ${item.slotIndex} 号地块跳过双倍 · ${error.message}`);
+        if (/(不足|不够)/.test(error.message)) break;
+      }
+      if (index < targets.length - 1) await sleep(randomInt(250, 900));
     }
     return count;
+  }
+
+  async #removeWithered(farm, summary) {
+    const targets = this.#slotsByState(farm, "withered", summary.serverNow);
+    for (const [index, item] of targets.entries()) {
+      try {
+        await this.#request("POST", `/farm/slots/${item.slotIndex}/remove`, this.#actionBody("remove"), "清理枯萎");
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 400 || error instanceof SecurityVerificationError ||
+            isRateLimitError(error) || !/未枯萎|没有枯萎|非枯萎|没有作物|地块为空|只有枯萎/.test(error.message)) throw error;
+        this.logger.warn("farm", `第 ${item.slotIndex} 号地块清理被拒绝，稍后刷新 · ${error.message}`);
+      }
+      if (index < targets.length - 1) await sleep(randomInt(250, 900));
+    }
   }
 
   async #harvest(farm, access) {
