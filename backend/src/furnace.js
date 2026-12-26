@@ -27,6 +27,12 @@ export function qualification(raw,level) {
 const blank=()=>({members:[],fighter:"",teams:[],revision:"",history:[]});
 // Legacy teams already store the bidder first. The shared account is now the fighter.
 const fighterOf=s=>s.fighter??s.captain??"";
+// rewardsFor preserves roster order. Only fixed teams have the fighter in slot three.
+function fighterRewarded(run) {
+  const reward=run.bidderIndex===0 && run.rewards?.[2];
+  return !!(reward?.confirmed && reward.rewarded!==false &&
+    (reward.rewarded===true || reward.items?.length || reward.medals?.length));
+}
 
 export async function furnaceService({users,storage,dataFile,apiBase,networkForOwner,logger,linked,
     login=passwordLogin,read=readGameStatus,room=runFurnace,now=Date.now,socketFactory=io}) {
@@ -68,7 +74,8 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       party:active.get(user.id)?.party?.view(),
       choices:linked?.choices(user.id,s.members)??[],
       members:s.members.map(m=>({id:m.id,name:m.name,username:m.username,linked:!!m.accountId,entry:entries.get(m.id)})),
-      teams:s.teams,fighter:fighterOf(s),revision:s.revision,history:s.history,
+      teams:s.teams,fighter:fighterOf(s),revision:s.revision,
+      history:s.history.map(row=>fighterRewarded(row)?{...row,fighterRewarded:true}:row),
       active:active.has(user.id),jobId:active.get(user.id)?.id,refreshing:refreshing.has(user.id),
       mysql:!!doc,review:s.history[0]?.state==="review"
     };
@@ -170,7 +177,8 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         await sync(id,members);
         const after=entries.get(members[2].id);
         const remaining=after?.remaining??null;
-        const warning=remaining!=null && remaining<before ? "打手剩余次数减少，请核对官网结算" :
+        const warning=fighterRewarded(get(id).history[0]) ? "打手获得通关奖励，已停止后续队伍，请核对官网次数" :
+          remaining!=null && remaining<before ? "打手剩余次数减少，请核对官网结算" :
           remaining==null || after.reason ? "未能确认打手结算后资格，请核对官网次数" : "";
         await save({fighterRemainingAfter:remaining,state:warning?"review":"done",stage:warning||"本场已结束"});
         if (warning) return;

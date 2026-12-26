@@ -11,7 +11,7 @@ type Team={name:string;members:string[]}
 type Item={name:string;count:number|null}
 type Lot={lotId:string;item:string;quantity:number|null;at:number;bidder:string;requestedAt?:number;reserved?:boolean;winner?:string;price?:number;won?:boolean;status:string;dividends?:{name:string;amount:number}[]}
 const roomNames:Record<string,string>={R1:'左门',R6:'右门',R8:'阿戈隆'}
-type Run={bidderIndex?:number;fighterDetached?:boolean;fighterExitConfirmed?:boolean
+type Run={bidderIndex?:number;fighterDetached?:boolean;fighterExitConfirmed?:boolean;fighterRewarded?:boolean
  fighterRemainingBefore?:number;fighterRemainingAfter?:number|null;battleRosters?:Record<string,string[]>
  ids?:string[];id:string;roomId?:string;at:number;team:string;names:string[];stage:string;state:string;lots:Lot[];rewards:{name:string;confirmed:boolean;rewarded?:boolean;items:Item[];medals:Item[]}[]}
 type View={party?:Party;choices?:{id:string;name:string;username:string}[];members:Member[];fighter:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean}
@@ -115,7 +115,7 @@ async function confirm(action:string,body:string,input:Record<string,unknown>={}
 }
 function start(index?:number){
  const scope=index===undefined?'按顺序执行全部队伍':('执行「'+teams.value[index].name+'」')
- void confirm('start',scope+'。创建困难挑战密码房，通关会消耗官网次数。固定打手「'+name(data.value.fighter)+'」入图跟随后断开。各队队长对每件无人出价的拍品只出价 1 经验，不追价。未确认两人红队或打手次数减少时停止。',{bid:true,fighter:data.value.fighter,index,revision:revision.value})
+ void confirm('start',scope+'。创建困难挑战密码房，通关会消耗官网次数。固定打手「'+name(data.value.fighter)+'」入图跟随后断开。各队队长对每件无人出价的拍品只出价 1 经验，不追价。未确认两人红队、打手获奖或次数减少时停止。',{bid:true,fighter:data.value.fighter,index,revision:revision.value})
 }
 </script>
 <template>
@@ -178,7 +178,7 @@ function start(index?:number){
   <header><h3><ShieldCheck/>左门 → 右门 → 阿戈隆 → 翻牌与竞拍</h3>
    <el-button type="primary" :disabled="locked||dirty||data.refreshing||!data.teams.length" @click="start()"><Play/>按顺序启动</el-button>
   </header>
-  <p>三人入图，固定打手跟随后断开。服务器确认红队只剩队长和队员后才攻坚，只有队长出价。打手离队未确认、次数减少或无次数时停止整批。队长或队员无次数时跳过该组。</p>
+  <p>三人入图，固定打手跟随后断开。服务器确认红队只剩队长和队员后才攻坚，只有队长出价。打手离队未确认、获得通关奖励、次数减少或无次数时停止整批。队长或队员无次数时跳过该组。</p>
   <p v-if="!data.teams.length||dirty">请先在队伍管理保存分组。</p>
   <div class="line" v-for="(t,i) in data.teams" :key="i">
    <header><div><b>{{t.name}}</b><p>队长（竞拍） {{name(t.members[0])}} · 队员 {{name(t.members[1])}} · 打手 {{name(data.fighter)}}</p></div>
@@ -186,7 +186,7 @@ function start(index?:number){
   </div>
   <h3>运行记录</h3>
   <div v-for="r in data.history" :key="r.id" class="line"><b>{{r.team}} · {{r.stage}}</b>
-   <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · <template v-if="r.bidderIndex===0">队长 {{r.names[0]}} · 队员 {{r.names[1]}} · 打手 {{r.names[2]}}{{r.fighterExitConfirmed?'（已确认两人红队）':r.fighterDetached?'（仅确认本地断开）':''}}</template><template v-else>{{r.names.join(' / ')}}</template> {{r.state==='archived'?' · 已归档':''}}</p>
+   <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · <template v-if="r.bidderIndex===0">队长 {{r.names[0]}} · 队员 {{r.names[1]}} · 打手 {{r.names[2]}}{{r.fighterRewarded?'（结算包含打手奖励）':r.fighterExitConfirmed?'（已确认两人红队）':r.fighterDetached?'（仅确认本地断开）':''}}</template><template v-else>{{r.names.join(' / ')}}</template> {{r.state==='archived'?' · 已归档':''}}</p>
    <p v-if="r.fighterRemainingBefore!=null">打手剩余次数 · 开始前 {{r.fighterRemainingBefore}}<template v-if="r.fighterRemainingAfter!==undefined"> → 复查 {{r.fighterRemainingAfter??'未确认'}}</template></p>
    <p v-for="(roster,key) in r.battleRosters" :key="key">{{roomNames[key]||key}}参战 · {{roster.join(' / ')||'未确认'}}</p>
   </div>

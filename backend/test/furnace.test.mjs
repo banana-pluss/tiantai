@@ -284,6 +284,34 @@ test('skip exhausted captain, stop on fighter quota loss, persist and isolate ru
   await restarted.stopAll();
 });
 
+for (const [label,reward,expected] of [
+  ['missing settlement',{confirmed:false},2],
+  ['explicitly not rewarded',{confirmed:true,rewarded:false},2],
+  ['items despite unchanged quota',{confirmed:true,items:[{name:'炉心余烬',count:25},{name:'深渊票',count:150}]},1],
+  ['reward without item list',{confirmed:true,rewarded:true},1]
+]) test('fixed fighter settlement: '+label,async t=>{
+  const user={id:'owner',enabled:true};
+  const roster=Array.from({length:5},(_,i)=>({id:'m'+i,userId:i+10,name:'player'+i}));
+  const teams=[1,3].map(i=>({name:'team'+i,members:['m'+i,'m'+(i+1)]}));
+  const data={owner:{members:roster,fighter:'m0',revision:'x',teams,history:[]}};
+  let rooms=0;
+  const service=await furnaceService({
+    storage:{globalDoc:()=>({readDocument:async()=>data,writeDocument:async()=>{}})},
+    users:{findById:()=>user},networkForOwner:()=>({}),read:async()=>fresh,
+    room:async({save})=>{
+      rooms++;
+      await save({creating:true,rewards:[{rewarded:true},{rewarded:true},{items:[],medals:[],...reward}]});
+    }
+  });
+  await service.operate(user,'start',{revision:'x',bid:true,fighter:'m0'});
+  await t.waitFor(()=>assert.equal(service.view(user).active,false));
+  assert.equal(rooms,expected);
+  const row=service.view(user).history[0];
+  assert.equal(row.state,expected===1?'review':'done');
+  if(expected===1)assert.match(row.stage,/打手.*奖励/);
+  await service.stopAll();
+});
+
 for (const [reason,remaining] of [['reduced',[3,2]],['unknown',[3,null]],['delayed',[3,3,2]]])
 test('do not start team two after '+reason+' fighter quota',async t=>{
   const user={id:'owner',enabled:true};
