@@ -113,6 +113,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
   }
   async function batch(id,teams,controller,party) {
     const signal=controller.signal;
+    let previousRemaining;
     for (const team of teams) {
       if (signal.aborted || stopping) return;
       const state=get(id);
@@ -137,6 +138,12 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         if (signal.aborted) throw Error("已停止");
         const statuses=members.map(m=>entries.get(m.id));
         const required=party?0:2;
+        const before=party?null:statuses[2]?.remaining;
+        if (previousRemaining!=null && before!=null && before<previousRemaining) {
+          await save({state:"review",fighterRemainingBefore:before,
+            stage:"打手剩余次数从 "+previousRemaining+" 降至 "+before+"，请核对上一场，未创建新房间"});
+          return;
+        }
         const stop=statuses.findIndex((e,i)=>!e || now()-e.at>90000 || (e.reason && (i===required || e.remaining!==0)));
         if (stop>=0) throw Error(members[stop].name+" · "+(statuses[stop]?.reason||"资格查询过期"));
         const skip=statuses.findIndex(e=>e.remaining===0);
@@ -144,6 +151,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
           await save({state:"skipped",stage:members[skip].name+" 今日次数已用完"});
           continue;
         }
+        if (!party) await save({fighterRemainingBefore:before});
         await room({members,now,save,signal,party,
           recheck:async()=>{
             await sync(id,members);
@@ -153,13 +161,31 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
             }
           },
           connect:m=>m.accountId?linked.connect(id,m,socketFactory):connectLobby(apiBase,m,network(id),socketFactory,true)});
-        await save({state:"done",stage:"本场已结束"});
+        if (party) {
+          await save({state:"done",stage:"本场已结束"});
+          await sync(id,members);
+          return;
+        }
+        await save({stage:"核对打手剩余次数"});
         await sync(id,members);
+        const after=entries.get(members[2].id);
+        const remaining=after?.remaining??null;
+        const warning=remaining!=null && remaining<before ? "打手剩余次数减少，请核对官网结算" :
+          remaining==null || after.reason ? "未能确认打手结算后资格，请核对官网次数" : "";
+        await save({fighterRemainingAfter:remaining,state:warning?"review":"done",stage:warning||"本场已结束"});
+        if (warning) return;
+        previousRemaining=remaining;
       } catch(e) {
         const row=get(id).history[0];
-        if (row?.id===run.id && row.state==="running") await save({
-          state:row.creating?"review":"stopped",stage:errorMessage(e).slice(0,150)
-        });
+        if (row?.id===run.id && row.state==="running") {
+          const patch={state:row.creating?"review":"stopped",stage:errorMessage(e).slice(0,150)};
+          if (!party && row.battleRosters && !signal.aborted && !stopping && users.findById(id)?.enabled) {
+            const entry=await query(id,members[2]);
+            entries.set(members[2].id,entry);
+            patch.fighterRemainingAfter=entry.remaining??null;
+          }
+          await save(patch);
+        }
         return;
       } finally {
         release?.();

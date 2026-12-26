@@ -58,11 +58,12 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
   const [leader] = members;
   const fighter=party?null:members[2];
   requireState(party || (members.length===3 && new Set(members.map(m=>String(m.userId))).size===3),"固定队伍需三名不同角色");
-  let detached=false;
+  let detached=false, exitConfirmed=false;
+  const battleRosters={};
   const online=()=>detached?members.slice(0,2):members;
-  // The game may retain the disconnected follower in some snapshots.
-  const rosterFor=rows=>detached && rows?.length===2 ? online() : members;
-  const teamMatches=()=>assigned(game.teams,rosterFor(game.teams?.red));
+  // The lobby can retain offline players. Only the actual red team confirms departure.
+  const lobbyRoster=rows=>detached && rows?.length===2 ? online() : members;
+  const teamMatches=()=>assigned(game.teams,online());
   const game = {playerPositions:{},doorStatus:{},clearedRooms:[],followState:{}};
   let room, fault, started=false, prepared=false, boss=false, complete, auctionDone=false;
   let target, battle, result, auctionSync, pendingAuction;
@@ -100,7 +101,10 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
       "bossCooldownUntil","bossCooldownUntilByUser"]) if (p[key]!=null) game[key]=p[key];
     Object.assign(game.playerPositions,p.playerPositions);
     Object.assign(game.doorStatus,p.doorStatus);
-    if (game.teams && !teamMatches()) fail("开战后分队发生变化");
+    if (detached && p.teams && teamMatches()) exitConfirmed=true;
+    // Allow the original three only while waiting for the server to process disconnect.
+    if (game.teams && !teamMatches() && !(detached && !exitConfirmed && assigned(game.teams,members)))
+      fail("开战后分队发生变化");
   }
   function auction(event,p) {
     if (!complete) {
@@ -135,12 +139,19 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     on("game_room_updated",p=>{
       if (same(room?.id,p.room?.id)) {
         room={...room,...p.room};
-        if (started && !boss) checkRoom(room,rosterFor(room.players));
+        if (started && !boss) {
+          checkRoom(room,lobbyRoster(room.players));
+          if (detached && p.room.furnaceTeams) applyGame({teams:p.room.furnaceTeams});
+        }
       }
     });
     on("game_player_ready_changed",p=>{
       const row=room?.players?.find(m=>same(m.id??m.userId,p.playerId));
       if(row) row.isReady=p.isReady;
+    });
+    on("game_player_joined",p=>{
+      if (detached && !complete && same(p.player?.id??p.player?.userId??p.playerId??p.userId,fighter.userId))
+        fail("打手重新加入房间，已停止攻坚");
     });
     on("game_player_left",p=>{
       if (detached && same(p.playerId??p.userId??p.player?.id,fighter.userId)) return;
@@ -148,7 +159,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     });
     on("game_started",p=>{
       if (p.gameType && p.gameType!=="lost_furnace") fail("开战类型不符");
-      if (p.room) checkRoom(p.room,rosterFor(p.room.players));
+      if (p.room) checkRoom(p.room,lobbyRoster(p.room.players));
       if (p.gameData?.mode || p.gameData?.practice) applyGame(p.gameData);
     });
     on("furnace_team_updated",p=>{
@@ -168,7 +179,11 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     });
     on("furnace_battle_started",p=>{
       if (!target || p.roomId!==target || battle) return;
-      const expected=rosterFor(p.membersInRoom);
+      const expected=online();
+      if (detached && Array.isArray(p.membersInRoom)) {
+        battleRosters[target]=p.membersInRoom.map(id=>members.find(m=>same(id,m.userId))?.name??"未知角色");
+        if (p.membersInRoom.some(id=>same(id,fighter.userId))) return fail(targets[target]+"回执包含打手参战，请核对次数");
+      }
       if (p.team && p.team!=="red" || p.starterUserId && !same(p.starterUserId,leader.userId) ||
           !Array.isArray(p.membersInRoom) || p.membersInRoom.length!==expected.length ||
           !expected.every(m=>p.membersInRoom.some(id=>same(id,m.userId)))) return fail("战斗参与者未匹配全队");
@@ -256,7 +271,10 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
         detached=true;
         sockets[i].disconnect();
         requireState(!sockets[i].connected,"打手断开未确认");
-        await save({fighterDetached:true,stage:"打手已跟随并断开，队长继续攻坚"});
+        await save({fighterDetached:true,stage:"打手连接已断开，等待服务器确认两人红队"});
+        if (!exitConfirmed) emit(0,"furnace_sync");
+        await waitFor(()=>exitConfirmed && teamMatches(),"未确认打手离队，已停止攻坚，请核对官网红队名单",15000,true);
+        await save({fighterExitConfirmed:true,stage:"服务器已确认红队仅剩队长和队员"});
       }
     }
   }
@@ -282,13 +300,19 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     const present=()=>online().every(m=>pos(m)?.roomId===key);
     await waitFor(present,"在线队员未全部到达"+name,14000,true);
     await save({stage:"等待"+name+"开战回执"});
+    if (detached) requireState(pos(fighter)?.roomId!==key,"打手仍在"+name+"，已停止攻坚");
     requireState(present() && teamMatches() && game.roomBattleStatus?.[key]!=="fighting" &&
       !game.clearedRooms.includes(key) && (key!=="R8" || game.doorStatus.R1 && game.doorStatus.R6),"开战条件已变化");
     target=key;
     battle=result=null;
     emit(0,"furnace_start_battle",{targetRoomId:key});
-    await waitFor(()=>battle,"未确认"+name+"战斗开始");
-    await save({stage:name+"战斗中"});
+    try {
+      await waitFor(()=>battle,"未确认"+name+"战斗开始");
+    } catch (error) {
+      if (battleRosters[key]) await save({battleRosters});
+      throw error;
+    }
+    await save({stage:name+"战斗中",...(detached?{battleRosters}:{})});
     // Only relay server-provided results. Never infer a victory from elapsed time.
     if (!result && !complete && battle.runId && battle.serverBattles?.length &&
         battle.serverBattles.every(b=>typeof b.won==="boolean")) {
