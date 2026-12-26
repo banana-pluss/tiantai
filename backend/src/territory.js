@@ -23,6 +23,33 @@ export const ALL_MAPS = [
   { name: "九天仙域", slug: "celestial_realm" },
 ];
 
+// The dashboard only needs labels and rates from the personal list, never the raw game response.
+function personalHoldings(payload, maps, checkedAt) {
+  const body = payload?.data ?? payload;
+  const data = body?.data ?? body;
+  const rows = Array.isArray(data) ? data : [data?.mine, data?.list].find(Array.isArray);
+  if (!rows || [payload,body,data].some(part => part?.error || part?.success === false || part?.ok === false)) return null;
+  const label = (...values) => values.find(v => typeof v === "string" && v.trim())?.trim().slice(0, 80) || "";
+  const plots = [];
+  for (const row of rows) {
+    const id = row?.mapId ?? row?.map_id ?? row?.map?.id;
+    const raw = label(row?.mapName, row?.map_name, row?.map?.name, row?.map);
+    const map = id == null ? null : maps.find(m => String(m?.id ?? m?.mapId ?? m?.slug) === String(id));
+    const known = ALL_MAPS.find(m => [id, raw, map?.slug, row?.map?.slug].includes(m.slug));
+    const mapName = known?.name || label(raw, map?.name, map?.mapName);
+    const slotId = row?.slotId ?? row?.slot_id ?? row?.slot?.id;
+    const slotName = label(row?.slotName, row?.slot_name, row?.slot?.name, row?.name) ||
+      (/^\d{1,12}$/.test(String(slotId)) ? `地块 #${slotId}` : "");
+    if (!mapName && !slotName) return null;
+    const rate = row.coinsPerHour ?? row.coins_per_hour ?? row.contributionPerHour ??
+      row.contribution_per_hour ?? row.slot?.coinsPerHour ?? row.slot?.contributionPerHour;
+    const perHour = (typeof rate === "number" || typeof rate === "string") &&
+      /^\d+(\.\d+)?$/.test(String(rate)) && Number.isFinite(+rate) ? +rate : null;
+    plots.push({ mapName, slotName, perHour });
+  }
+  return { checkedAt, plots };
+}
+
 class WriteBudget {
   constructor(limitPerMinute) {
     this.limit = Math.max(1, Number(limitPerMinute) || 8);
@@ -112,6 +139,7 @@ export class TerritoryRunner {
     this.duel = null;
     this.duelAccountId = "";
     this.lastOverview = null;
+    this.holdings = null;
   }
 
   /** Attach the optional win-rate service (orders ready candidates only; disabled = no-op). */
@@ -451,6 +479,7 @@ export class TerritoryRunner {
       attacksRemaining: Number.isFinite(attacksRemaining) ? attacksRemaining : NaN,
       logIdFloor,
     };
+    this.holdings = personalHoldings(myRes, overview.maps, this.endpointCache.my.at);
     return overview;
   }
 
@@ -1062,8 +1091,13 @@ export class TerritoryRunner {
   }
 
   getStatus() {
+    const holdings = this.holdings;
+    const stale = !holdings || Date.now() - holdings.checkedAt > Math.max(60000, Number(this.cfg.myTtlMs || 15000) * 2);
     return {
       summary: this.lastSummary,
+      holdings: holdings && { ...holdings, stale },
+      attacksRemaining: Number.isFinite(this.state.attacksRemaining) &&
+        this.state.attacksRemainingDate === chinaDateKey(this.nowMs()) ? this.state.attacksRemaining : null,
       error: this.lastError,
       clockOffsetMs: this.state.clockOffsetMs,
       pendingRounds: Object.keys(this.state.pendingRounds || {}).length,

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
-import {Leaf,Swords,ScrollText,MapPinned,Settings2,Wallet,Pause,Play,Save} from 'lucide-vue-next'
-import {page,fmt,preview,query,request,run,busy,refresh,go,type Detail,type Numbers,type Farm,type Territory,type DuelRow} from './core'
+import {Leaf,Flag,ScrollText,MapPinned,Settings2,Wallet,Pause,Play,Save} from 'lucide-vue-next'
+import {page,fmt,preview,query,request,run,busy,refresh,online,type Detail,type Numbers,type Farm,type Territory,type DuelRow} from './core'
+import TerritoryOverview from './TerritoryOverview.vue'
 const props=defineProps<{data:Detail}>()
 const copy=<T,>(x:T):T=>JSON.parse(JSON.stringify(x))
 const f=ref(copy(props.data.farmControl)),t=ref(copy(props.data.territoryControl))
@@ -40,7 +41,11 @@ const counts={harvests:'今日收获',plants:'今日补种',doubles:'双倍收�
 const income={harvestIncome:'收获收入',seedExpenses:'种子成本',doubleExpenses:'双倍支出',accelerateExpenses:'加速支出'}
 const net=(p:Numbers|null)=>(p?.harvestIncome||0)-(p?.seedExpenses||0)-(p?.doubleExpenses||0)-(p?.accelerateExpenses||0)
 const signed=(n:number)=>n.toLocaleString('zh-CN',{signDisplay:'exceptZero'})
-const territoryCounts={registers:'报名',attacks:'攻打',settles:'结算',refills:'补体力'}
+const heldMaps=computed(()=>{
+ const h=job.value?.detail?.holdings
+ return new Set(h&&!h.stale&&!online.value&&props.data.mode==='ready'?h.plots.map(p=>p.mapName):[])
+})
+const reports=ref<HTMLElement>()
 const q=query(props.data.account)
 function farm(toggle=false){
  const {crops:_,enabled,crop,eveningCrop,...other}=f.value
@@ -61,15 +66,13 @@ function territory(){
 }
 </script>
 <template>
-<section class="panel">
- <div class="head"><h2><component :is="page==='farm'?Leaf:Swords"/>{{page==='farm'?'农场概况':'地盘概况'}}</h2>
- <el-button v-if="page==='farm'" id="farmToggleBtn" :loading="busy.has('farm')" :disabled="preview" :type="power?'default':'primary'" @click="farm(true)"><component :is="power?Pause:Play"/>{{power?'暂停农场':'开启农场'}}</el-button>
- <button v-else class="link" @click="go('logs')"><ScrollText/>查看日志</button></div>
- <div class="stats" v-if="page==='farm'"><div v-for="(name,key) in counts" :key="key"><small>{{name}}</small><strong>{{data.farm.stats[key]||0}}</strong></div></div>
- <div class="stats" v-else><div v-for="(name,key) in territoryCounts" :key="key"><small>{{name}}</small><strong>{{data.territory.stats[key]||0}}</strong></div></div>
- <p class="hint">{{page==='farm'&&!power?'农场已暂停':job?.lastError||job?.detail?.summary||job?.status||'等待任务启动'}} <span v-if="job?.nextAt"> · 下次执行 {{fmt(job.nextAt)}}</span></p>
-</section>
 <template v-if="page==='farm'">
+<section class="panel">
+ <div class="head"><h2><Leaf/>农场概况</h2>
+ <el-button id="farmToggleBtn" :loading="busy.has('farm')" :disabled="preview" :type="power?'default':'primary'" @click="farm(true)"><component :is="power?Pause:Play"/>{{power?'暂停农场':'开启农场'}}</el-button></div>
+ <div class="stats"><div v-for="(name,key) in counts" :key="key"><small>{{name}}</small><strong>{{data.farm.stats[key]||0}}</strong></div></div>
+ <p class="hint">{{!power?'农场已暂停':job?.lastError||job?.detail?.summary||job?.status||'等待任务启动'}} <span v-if="job?.nextAt"> · 下次执行 {{fmt(job.nextAt)}}</span></p>
+</section>
 <section class="panel"><h2><Wallet/>收益明细</h2><div class="stats">
  <div><small>今日净收益</small><strong :class="net(data.farm.profit)<0?'danger':'good'">{{signed(net(data.farm.profit))}}</strong></div>
  <div v-for="(name,key) in income" :key="key"><small>{{name}}</small><strong>{{signed((data.farm.profit?.[key]||0)*(key==='harvestIncome'?1:-1))}}</strong></div>
@@ -86,8 +89,9 @@ function territory(){
 </section>
 </template>
 <template v-else>
+<TerritoryOverview :data="data" :job="job" @reports="reports?.scrollIntoView({block:'start'})"/>
 <section class="panel"><div class="head"><h2><MapPinned/>巡检区域</h2><small>已选 {{slugs.length}} / {{t.maps.length}}</small></div>
- <div class="map-list"><el-checkbox v-for="m in t.maps" :key="m.slug" border v-model="m.selected" @change="tDirty=true">{{m.name}}</el-checkbox></div>
+ <div class="map-list"><el-checkbox v-for="m in t.maps" :key="m.slug" border v-model="m.selected" @change="tDirty=true">{{m.name}}<span v-if="heldMaps.has(m.name)" class="held-map"><Flag/>已占领</span></el-checkbox></div>
  <p class="hint">{{!slugs.length?'未选区域时暂停巡检、报名与攻打。':t.autoRegister?'开启后，系统会在选中区域报名并发起攻打。':'仅巡检，不报名、不攻打。'}}
   <template v-if="t.duelFilterEnabled&&!duel?.enabled">当前未按胜率筛选。请在下方开启本账号的「胜率预热与排序」。</template>
   <template v-else-if="t.duelFilterEnabled">{{tDirty?'保存后，':''}}只报名或攻打今日胜率达到 {{t.duelMinRate}}% 的目标，跳过暂无胜率的格子。</template>
@@ -111,9 +115,14 @@ function territory(){
  </tbody></table></div>
  <p class="hint" v-if="duel?.rows.some(r=>r.state==='failed')">取数失败的对手当天不再请求。已取得配置但模拟失败的对手可在本地重算。</p>
 </section>
-<section class="panel"><h2><ScrollText/>最近战报 <sup>{{data.territory.results.length}}</sup></h2>
+<section ref="reports" class="panel" style="scroll-margin-top:90px"><h2><ScrollText/>最近战报 <sup>{{data.territory.results.length}}</sup></h2>
  <div v-for="(r,i) in data.territory.results" :key="i" class="report"><b>{{r.mapName}} · {{r.slotName}}</b> <span :class="r.tone==='success'?'good':''">{{r.status}} {{r.final===false?'进行中':''}}</span><small>{{r.rank?'第 '+r.rank+' 名 · ':''}}{{fmt(r.at)}}</small><p v-if="r.detail">{{r.detail}}</p></div>
  <div v-if="!data.territory.results.length" class="empty">暂无战报</div>
 </section>
 </template>
 </template>
+<style scoped>
+.table-wrap{overflow-x:auto}
+.held-map{display:inline-flex;align-items:center;gap:3px;margin-left:8px;color:color-mix(in srgb,#12a277 75%,var(--ink));font-size:12px;font-weight:600}
+.held-map svg{width:12px;height:12px;fill:currentColor;vertical-align:middle}
+</style>

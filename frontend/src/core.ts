@@ -14,12 +14,14 @@ export interface Account {
  exitSummary?:string
  id:string;name:string;username:string;ownerName?:string;ownerId?:string;tokenExpiresAt?:string;mode:string;modeText:string
  farmEnabled:boolean;farmStats:Numbers;territoryStats:Numbers;territorySummary:string
+ territoryHeld?:string
  territoryMode?:'paused'|'auto'|'watch'|null;notifyEnabled?:boolean
  signin?:Pick<Sign,'enabled'|'busy'|'ready'|'signed'|'progress'|'message'>
  boss?:{enabled:boolean;busy:boolean;ready:boolean;resting:boolean;needsReview:boolean;checking:boolean;
    contribution:number|null;limit:number|null;books:number|null;inventoryBooks:number|null}
 }
-export interface Job {name:string;status:string;nextAt:number;lastError?:string;detail?:{summary?:string;error?:string}}
+export interface Holdings {checkedAt:number;stale:boolean;plots:{mapName:string;slotName:string;perHour:number|null}[]}
+export interface Job {name:string;status:string;nextAt:number;lastError?:string;detail?:{summary?:string;error?:string;holdings?:Holdings|null;attacksRemaining?:number|null;pendingRounds?:number}}
 export interface Base {service:string;pid:number;uptimeSec:number;serverTime:number;memoryMB:number;logCount:number}
 interface TeamSummary {members:number;teams:number;running:boolean;review:boolean}
 export interface Overview extends Base {accounts:Account[];furnace?:TeamSummary;lukeRaid?:TeamSummary}

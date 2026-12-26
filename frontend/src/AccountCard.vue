@@ -25,8 +25,8 @@ const features=computed<Feature[]>(()=>{
  return [
   {id:'farm',label:'农场',icon:Sprout,tone:'mint',state:a.farmEnabled?'开启':'暂停',
    info:'收获 '+(a.farmStats.harvests||0)+' · 补种 '+(a.farmStats.plants||0)},
-  {id:'territory',label:'抢地盘',icon:Flag,tone:'blue',state:territory,
-   info:'报名 '+(a.territoryStats.registers||0)+' · 攻打 '+(a.territoryStats.attacks||0),tip:a.territorySummary},
+  {id:'territory',label:'抢地盘',icon:Flag,tone:a.territoryHeld?'mint':'blue',state:a.territoryHeld?'已占领':territory,
+   info:a.territoryHeld||'报名 '+(a.territoryStats.registers||0)+' · 攻打 '+(a.territoryStats.attacks||0),tip:a.territoryHeld||a.territorySummary},
   {id:'signin',label:'活动签到',icon:CalendarCheck,tone:'gold',state:s?(s.enabled?'自动':'手动'):'',
    info:sign==='查看详情'?s?.message:[sign,s?.progress].filter(Boolean).join(' · '),tip:s?.message},
   {id:'boss',label:'帮派 Boss',icon:Swords,tone:'violet',state:bossState,alert:b?.needsReview,

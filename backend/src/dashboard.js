@@ -316,6 +316,8 @@ export class Dashboard {
         const payload = this.accountPayload(acct, { includeDuel: false });
         const territory = payload.territoryControl;
         const tj = (payload.jobs || []).find((job) => job.name === "territory");
+        const holdings = tj?.detail?.holdings;
+        const held = payload.mode === "ready" && holdings && !holdings.stale && holdings.plots[0];
         return {
           id: acct.id,
           name: acct.name,
@@ -331,6 +333,7 @@ export class Dashboard {
           farmEnabled: payload.farmControl ? payload.farmControl.enabled !== false : true,
           farmStats: payload.farm.stats || {},
           territoryStats: payload.territory.stats || {},
+          territoryHeld: held ? [held.mapName, held.slotName].filter(Boolean).join(" · ") : "",
           territoryMode: !territory ? null : !territory.maps.some(m => m.selected) ? "paused" : territory.autoRegister ? "auto" : "watch",
           notifyEnabled: payload.notificationControl?.enabled,
           signin: sign && {
