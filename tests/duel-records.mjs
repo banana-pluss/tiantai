@@ -1,0 +1,38 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {filterByWinRate} from "../backend/src/duel-preheat.js";
+import {duelCategory,matchReports,rankDuels,reportGroup} from "../frontend/src/territoryRecords.ts";
+
+const ready=(wins)=>({state:"ready",rate:wins/1000});
+test("the panel's pass label matches the saved threshold used for territory actions",()=>{
+  for(const min of [0,0.1,57.9,58,60.5,99.9,100]){
+    const cfg={duelFilterEnabled:true,duelMinRate:min};
+    const rows=Array.from({length:1001},(_,i)=>ready(i));
+    assert.deepEqual(rows.filter(r=>duelCategory(r,min)==="pass"),filterByWinRate(rows,cfg,r=>r.rate));
+  }
+  assert.equal(duelCategory(ready(0),null),"ready");
+  for(const state of ["failed","pending","fetching"])assert.notEqual(duelCategory({state,rate:1},0),"pass");
+  for(const rate of [undefined,NaN,Infinity,2])assert.equal(duelCategory({state:"ready",rate},0),"failed");
+});
+
+test("sorts ready opponents in both directions, preserves ties and does not mutate the response",()=>{
+  const zero=ready(0),a=ready(790),b=ready(790),p={state:"pending"},f={state:"failed",snapshotAt:10};
+  const source=[p,zero,a,f,b];
+  assert.deepEqual(rankDuels(source,"desc"),[a,b,zero,p,f]);
+  assert.deepEqual(rankDuels(source,"asc"),[zero,a,b,p,f]);
+  assert.equal(rankDuels(source,"time")[0],f);
+  assert.deepEqual(source,[p,zero,a,f,b]);
+});
+
+test("report search respects the selected map, pending status and neutral outcomes",()=>{
+  const rows=[
+    {slotName:"市集",mapName:"云端之城",final:true,tone:"neutral",status:"未进入前十，无消耗"},
+    {slotName:"市集",mapName:"开心小镇",final:false,tone:"neutral",status:"报名成功"},
+    {slotName:"钟楼",mapName:"开心小镇",final:true,tone:"warning",detail:"体力不足"},
+  ];
+  assert.deepEqual(rows.map(reportGroup),["neutral","pending","warning"]);
+  assert.deepEqual(matchReports(rows,"开心小镇"," 市集 "),[rows[1]]);
+  assert.deepEqual(matchReports(rows,"","无消耗"),[rows[0]]);
+  assert.deepEqual(matchReports(rows,"","体力"),[rows[2]]);
+  assert.deepEqual(matchReports(rows,"云端之城","体力"),[]);
+});

@@ -32,7 +32,9 @@ export interface Profile {id:string;name:string;webhook:string;keyword:string;la
 export interface Notify {enabled:boolean;profileId:string;profiles:Profile[];keyword:string;label:string}
 export interface DuelRow {enemyId:string;retryable?:boolean;state:'ready'|'pending'|'fetching'|'failed';wins?:number;draws?:number;losses?:number;trials:number;rate?:number;snapshotAt?:number;simulatedAt?:number;error?:string}
 export interface Duel {enabled:boolean;leadMinutes:number;status:string;rows:DuelRow[];day:string;engineVersion?:string;trials?:number;summary?:string;active?:number}
-export interface Detail extends Base {account:string;name:string;ownerId?:string;ownerName?:string;ownerNetwork?:Network;mode:string;modeText:string;jobs:Job[];farmControl:Farm;territoryControl:Territory;notificationControl:Notify;farm:{stats:Numbers;profit:Numbers|null;yesterdayProfit:Numbers|null};territory:{stats:Numbers;results:{mapName:string;slotName:string;rank?:number;status:string;at:number;final:boolean;tone:string;detail:string}[]};duel?:Duel|null}
+export interface BattleStep {at:number;rank?:number|null;status:string;detail:string}
+export interface BattleReport extends BattleStep {key?:string;mapName:string;slotName:string;final:boolean;tone:string;steps?:BattleStep[]}
+export interface Detail extends Base {account:string;name:string;ownerId?:string;ownerName?:string;ownerNetwork?:Network;mode:string;modeText:string;jobs:Job[];farmControl:Farm;territoryControl:Territory;notificationControl:Notify;farm:{stats:Numbers;profit:Numbers|null;yesterdayProfit:Numbers|null};territory:{stats:Numbers;results:BattleReport[]};duel?:Duel|null}
 export interface Sign {id:string;name:string;enabled:boolean;busy:boolean;ready:boolean;title:string;progress:string;signed:boolean;last:number;message:string;next:number}
 export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'lukeRaid'|'dungeon'|'furnace'|'network'|'logs'|'users'|'notify'
 export const me=ref<User>(),overview=shallowRef<Overview>(),detail=shallowRef<Detail>(),page=ref<Page>('overview'),selected=ref(''),online=ref(''),egress=ref<Network[]>([])
