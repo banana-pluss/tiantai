@@ -77,6 +77,7 @@ function prepareFixture(attackerId = 500, defenderId = 700, tamper = {}) {
   assert.equal(pled, 1);
   assert.equal(input.attacker.user_id, 500);
   await assert.rejects(source.collect({ accountId: "acc1", enemyId: "abc" }), /userId/);
+  await assert.rejects(source.collect({ accountId: "acc1", enemyId: "701" }), /守方与目标不符/);
   const failed = { post: async () => ({ success: false, message: "体力不足" }) };
   await assert.rejects(createFriendSource({ api: failed }).collect({ accountId: "acc1", enemyId: "700" }), /好友乐斗准备失败/);
   console.log("PASS friend source posts only battle/prepare with targetUserId and paces calls");
@@ -255,6 +256,62 @@ assert.equal(again.enabled, true);
 assert.equal(again.leadMinutes, 8);
 assert.deepEqual(again.getControl(), { enabled: true, leadMinutes: 8, maxWorkers: 2 });
 console.log("PASS control defaults off, persists across restart, and disabled mode never sorts");
+
+// Verify scheduling decisions, including the default-off case with a per-account override.
+const calls = [];
+let stamina = 9, cooldown = false, quota = 8;
+const queued = [1, 2, 3, 4, 5].map(enemyId => ({ accountId: "a", enemyId, opensAt: clock }));
+queued.unshift({accountId:"b", enemyId:6, opensAt:clock}, {accountId:"a", enemyId:1, opensAt:clock + 600_000});
+const limitedApi = {
+  get: async () => ({ data: { stamina, user_id: 42 } }),
+  post: async (_, { targetUserId }) => {
+    calls.push(targetUserId);
+    if (targetUserId === 1) throw Error("准备失败");
+    if (targetUserId === 2) throw Object.assign(Error("限频"), {status:429});
+    return { success:true, data:prepareFixture(42, targetUserId) };
+  },
+};
+const limited = await new DuelService({
+  accounts: ["a","b"].map(id => ({id, api:limitedApi})), baseDir: path.join(root, "limited"),
+  pacer: { ...pacer, maxWritesPerMinute:8, canWrite:n=>quota>=n, takeWrite:()=>quota--,
+    leftMs:()=>cooldown?1000:0, noteRateLimit:()=>{cooldown=true;} },
+  config: { enabled:false, maxWorkers:1, collectCandidates:()=>queued },
+  timer:false, now:()=>clock, engine:async()=>engine(),
+}).init();
+async function step() { await limited.tick(); await Promise.all([...limited.pending]); }
+await limited.setControl({enabled:true}, "a");
+assert.equal(limited.view("b").enabled, false);
+await step();
+assert.equal(limited.view("a").rows.length, 0, "stamina gate cannot permanently fail an unsent request");
+assert.match(limited.view("a").summary, /体力不足/);
+stamina = 30;
+clock += 31_000;
+await step();
+await step();
+assert.deepEqual(calls,[1,2], "nearer map is considered and a failed opponent does not monopolize the queue");
+assert.equal(cooldown,true);
+await step();
+assert.deepEqual(calls,[1,2]);
+cooldown = false;
+engineFails = 2;
+await step();
+await step();
+await step();
+assert.deepEqual(calls,[1,2,3,4], "repeated local errors back off without refetching or blocking others");
+assert.equal(limited.view("a").rows.find(r=>r.enemyId==="3").retryable,true);
+quota = 2;
+clock += 16_000;
+await step();
+await step();
+assert.equal(limited.rate("a",3), 0.3, "cached input retries locally even with no spare write budget");
+assert.deepEqual(calls,[1,2,3,4]);
+quota = 8;
+await step();
+assert.deepEqual(calls,[1,2,3,4,5]);
+await limited.forgetAccount("a", true);
+assert.equal(limited.view("a").enabled, false);
+assert.deepEqual(limited.view("a").rows, []);
+console.log("PASS worker fairness, rate limit, stamina recovery, account isolation and removal");
 
 console.log("ALL duel-friend tests passed");
 await rm(root, { recursive: true, force: true });

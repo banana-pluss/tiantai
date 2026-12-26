@@ -94,12 +94,15 @@ export function friendBattleInput(data) {
  */
 export function createFriendSource({ api, pace, beforeFetch = null }) {
   async function collect({ accountId, enemyId }) {
-    if (!/^\d+$/.test(String(enemyId))) throw Error("对手 userId 不合法");
+    const target = Number(enemyId);
+    if (!/^\d+$/.test(String(enemyId)) || !Number.isSafeInteger(target) || target <= 0) throw Error("对手 userId 不合法");
     if (beforeFetch) await beforeFetch(accountId);
     if (pace) await pace();
     const response = await api.post("/qpet/battle/prepare", { isNpc: false, targetUserId: Number(enemyId) }, { retries: 0, timeoutMs: 20000, label: "好友乐斗准备" });
     if (!response?.success || !response.data) throw Error("好友乐斗准备失败：" + String(response?.message || "未返回配置"));
-    return friendBattleInput(response.data);
+    const input = friendBattleInput(response.data);
+    if (input.defender.user_id !== target) throw Error("好友乐斗返回的守方与目标不符");
+    return input;
   }
   return { collect };
 }

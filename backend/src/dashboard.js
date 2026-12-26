@@ -246,7 +246,7 @@ export class Dashboard {
     this.send(response, status, JSON.stringify(value), "application/json; charset=utf-8", headers);
   }
 
-  accountPayload(acct) {
+  accountPayload(acct, { includeDuel = true } = {}) {
     const base = typeof acct.getStatus === "function" ? acct.getStatus() : { mode: acct.mode, modeText: acct.modeText, jobs: [] };
     const state = acct.store?.state || {};
     const memory = process.memoryUsage();
@@ -290,7 +290,7 @@ export class Dashboard {
         results: Array.isArray(state.territory?.results) ? state.territory.results.slice(0, 30) : [],
       },
       territoryControl: acct.territoryControl?.get ? acct.territoryControl.get() : null,
-      duel: this.accountManager?.duel?.view ? this.accountManager.duel.view(acct.id) : null,
+      duel: includeDuel && this.accountManager?.duel?.view ? this.accountManager.duel.view(acct.id) : null,
       farmControl: acct.farmControl?.get ? acct.farmControl.get() : null,
       notificationControl: acct.notificationControl?.get ? acct.notificationControl.get() : null,
     };
@@ -313,7 +313,7 @@ export class Dashboard {
       accounts: owned.map((acct) => {
         const sign = this.accountManager?.activity?.view(acct);
         const boss = this.accountManager?.gangBoss?.view(acct);
-        const payload = this.accountPayload(acct);
+        const payload = this.accountPayload(acct, { includeDuel: false });
         const territory = payload.territoryControl;
         const tj = (payload.jobs || []).find((job) => job.name === "territory");
         return {
@@ -827,27 +827,32 @@ export class Dashboard {
         return;
       }
       if (url.pathname === "/api/duel/control") {
+        if (method !== "GET" && method !== "POST") {
+          this.json(response, 405, { error: "method not allowed" });
+          return;
+        }
+        const body = method === "POST" ? await readJsonBody(request) : {};
+        const accountId = url.searchParams.get("account") || (typeof body.account === "string" ? body.account : "");
+        const acct = this.findAccountFor(user, accountId);
+        if (!acct || (method === "POST" && !accountId)) {
+          this.json(response, 404, { error: "游戏账号不存在或无权操作" });
+          return;
+        }
+        const duel = this.accountManager?.duel;
         if (method === "POST") {
-          const body = await readJsonBody(request);
-          const accountId = url.searchParams.get("account") || (body && typeof body.account === "string" ? body.account : "");
-          const acct = this.findAccountFor(user, accountId);
-          if (!acct) {
-            this.json(response, 404, { error: `账号不存在: ${accountId}` });
-            return;
-          }
-          if (this.preview || !this.accountManager?.duel?.setControl) {
+          if (this.preview || !duel?.setControl) {
             this.json(response, 403, { error: "只读预览，无法修改胜率设置" });
             return;
           }
-          await this.accountManager.duel.setControl({
-            ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
-            ...(body.leadMinutes !== undefined ? { leadMinutes: body.leadMinutes } : {}),
-            ...(body.maxWorkers !== undefined ? { maxWorkers: body.maxWorkers } : {}),
-          });
-          this.json(response, 200, { ok: true, duel: this.accountManager.duel.getControl() });
-          return;
+          if ((body.leadMinutes !== undefined || body.maxWorkers !== undefined) && !managesAllAccounts(user)) {
+            this.json(response, 403, { error: "仅主管理员可修改全站预热时间和并发数" });
+            return;
+          }
+          const patch = { leadMinutes: body.leadMinutes, maxWorkers: body.maxWorkers };
+          if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
+          await duel.setControl(patch, acct.id);
         }
-        this.json(response, 200, { ok: true, duel: this.accountManager?.duel?.getControl?.() || { enabled: false, leadMinutes: 5 } });
+        this.json(response, 200, { ok: true, duel: duel?.getControl(acct.id) || { enabled: false, leadMinutes: 5 } });
         return;
       }
       if (url.pathname === "/api/territory/control" || url.pathname === "/api/farm/control") {

@@ -1,0 +1,84 @@
+// Run the actual panel against disposable accounts with no game credentials.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { createServer } from "node:net";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { hashPassword } from "../backend/src/users.js";
+
+test("account-specific preheat, permissions and fractional territory settings survive restart", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "tiantai-duel-panel-"));
+  const write = (name, obj) => writeFile(path.join(dir, name), JSON.stringify(obj));
+  const listener = createServer().listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const port = listener.address().port;
+  await new Promise(resolve => listener.close(resolve));
+  const url = "http://127.0.0.1:" + port;
+  let app, cookie;
+  async function api(route, body, status = 200) {
+    const response = await fetch(url + "/api/" + route, {
+      headers: { cookie: cookie || "", "content-type": "application/json", origin: url },
+      method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await response.json();
+    assert.equal(response.status, status, route + " " + (data.error || ""));
+    if (response.headers.has("set-cookie")) cookie = response.headers.get("set-cookie").split(";")[0];
+    return data;
+  }
+  async function start() {
+    const entry = fileURLToPath(new URL("../backend/src/index.js", import.meta.url));
+    app = spawn(process.execPath, [entry, "--config", path.join(dir, "config.json")], { cwd: dir, stdio: ["ignore", "ignore", "inherit"] });
+    for (let i = 0; i < 100; i++) {
+      assert.equal(app.exitCode, null);
+      if ((await api("health").catch(() => null))?.pid === app.pid) {
+        await api("login", { username: "tester", password: "local-test-only" });
+        return;
+      }
+      await delay(50);
+    }
+    assert.fail("panel did not start");
+  }
+  async function stop() {
+    if (app && app.exitCode === null && !app.signalCode) {
+      const done = once(app, "exit");
+      app.kill();
+      await done;
+    }
+  }
+  try {
+    await write("users.json", { users: [{ id: "owner", username: "tester", role: "user", enabled: true, passwordHash: hashPassword("local-test-only") }] });
+    const accounts = ["a","b","c"].map(id => ({ id, owner: id === "c" ? "other" : "owner", enabled: false }));
+    await write("config.json", { apiBase: url, accounts, dashboard: { port }, logFile: false });
+    await write("duel-control.json", { enabled: true, leadMinutes: 0, maxWorkers: 2 });
+    await start();
+    const control = "duel/control?account=";
+    const territory = "territory/control?account=a";
+    assert.equal((await api(control + "a")).duel.enabled, true);
+    await api(control + "c", { enabled: false }, 404);
+    await api(control + "c", undefined, 404);
+    await api(control + "a", { enabled: false, maxWorkers: 4 }, 403);
+    assert.equal((await api(control + "a", { enabled: false })).duel.enabled, false);
+    assert.equal((await api(control + "b")).duel.enabled, true);
+    const patch = { slugs: ["happy_town"], duelFilterEnabled: true, duelMinRate: 62.5 };
+    assert.equal((await api(territory, patch)).control.duelMinRate, 62.5);
+    await stop();
+    await start();
+    const a = await api("status?account=a"), b = await api("status?account=b");
+    assert.equal(a.duel.enabled, false);
+    assert.equal(a.duel.leadMinutes, 0);
+    assert.equal(b.duel.enabled, true);
+    assert.equal(a.territoryControl.duelFilterEnabled, true);
+    assert.equal(a.territoryControl.duelMinRate, 62.5);
+    assert.equal(b.territoryControl.duelFilterEnabled, false);
+    assert.equal((await api(territory, { ...patch, duelMinRate: 0 })).control.duelMinRate, 0);
+  } finally {
+    await stop();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

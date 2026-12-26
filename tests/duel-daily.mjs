@@ -169,7 +169,7 @@ try {
   const pending = slow.evaluate("acc1", "9001");
   for (let i = 0; i < 40; i += 1) {
     const durable = JSON.parse(await readFile(file, "utf8"));
-    if (durable.accounts.acc1?.enemies?.enemyA?.state === "fetching") break;
+    if (durable.accounts.acc1?.enemies?.["9001"]?.state === "fetching" && release) break;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   const crashed = JSON.parse(await readFile(file, "utf8"));
@@ -203,6 +203,40 @@ try {
   assert.equal(fightKey({ a: 1, b: { c: 2, d: 3 } }), fightKey({ b: { d: 3, c: 2 }, a: 1 }));
   assert.notEqual(fightKey({ a: 1 }), fightKey({ a: 2 }));
   console.log("PASS fightKey is deterministic and value-sensitive");
+
+  const parallelFile = path.join(root, "parallel.json");
+  const running = new Map();
+  let fetches = 0;
+  const parallel = new DuelDaily({
+    file: parallelFile, now, dayKey, engineVersion: "test",
+    collect: async ({enemyId}) => { fetches++; return { enemyId }; },
+    engine: async () => ({
+      version: "test", trials: 1000,
+      simulate: ({enemyId}) => new Promise(resolve => running.set(enemyId, wins => resolve({wins, draws: 0, trials: 1000, seed: 5}))),
+    }),
+  });
+  await parallel.init();
+  const firstJob = parallel.evaluate("acc", "1");
+  const sameJob = parallel.evaluate("acc", "1");
+  const secondJob = parallel.evaluate("acc", "2");
+  for (let i = 0; i < 100 && running.size < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(running.size, 2, "both workers can start before either finishes");
+  assert.equal(fetches, 2);
+  running.get("2")(850);
+  await secondJob;
+  running.get("1")(580);
+  await Promise.all([firstJob, sameJob]);
+  const stored = JSON.parse(await readFile(parallelFile, "utf8")).accounts.acc.scores;
+  assert.equal(stored["1"].wins, 580);
+  assert.equal(stored["2"].wins, 850);
+  assert.equal(stored["2"].inputHash.length, 64);
+  const late = parallel.evaluate("acc", "3");
+  for (let i = 0; i < 100 && !running.has("3"); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  await parallel.forget("acc");
+  running.get("3")(999);
+  await late;
+  assert.deepEqual(parallel.view("acc").rows, [], "late completion cannot restore a removed account");
+  console.log("PASS overlapping simulations deduplicate, merge out of order and discard stale results");
 
   console.log("ALL duel-daily tests passed");
 } finally {

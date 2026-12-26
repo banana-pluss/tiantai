@@ -37,6 +37,8 @@ config.json
 users.json
 themes.json
 dungeon.json
+duel.json
+duel-control.json
 secrets.json
 mysql-password.txt
 *.sql.gz

@@ -2,14 +2,15 @@
 // disabled = exact original order, unknown rates keep position; plus preheat candidate targets.
 import assert from "node:assert/strict";
 import { TerritoryRunner } from "../backend/src/territory.js";
-import { orderByWinRate, filterByWinRate, contributionOk } from "../backend/src/duel-preheat.js";
+import { DuelService, filterByWinRate, contributionOk, normalizeDuelMinRate } from "../backend/src/duel-preheat.js";
 
 function makeRunner(cfg = {}) {
-  const state = { territory: { attacksRemaining: 3, attackedSlots: [], slotBackoffUntil: {}, lastFetchAt: {}, pendingRounds: {}, results: [] } };
+  const state = { territory: { attacksRemaining: 3, attackedSlots: [], slotBackoffUntil: {}, lastFetchAt: {}, pendingRounds: {}, results: [], lastRegisterAtByRound: {},
+    errorStreak: 0, stats: { attacks: 0, registers: 0, settles: 0 } } };
   const store = { get: (k) => (k === "territory" ? state.territory : state), update: (fn) => fn(state), flush: async () => {} };
   const api = { nowMs: () => 1_800_000_000_000, get: async () => ({}), post: async () => ({}), request: async () => ({}) };
   const logger = { info() {}, warn() {}, debug() {}, error() {} };
-  const pacer = { paced: async (_g, task) => task(), leftMs: () => 0 };
+  const pacer = { paced: async (_g, task) => task(), leftMs: () => 0, canWrite: () => true, takeWrite() {}, resetRateLimit() {} };
   const config = { enabled: true, autoRegister: false, restEnabled: false, contributionFilterEnabled: true, contributionMin: 90, skipAttackWhenHasTerritory: true, ...cfg };
   return new TerritoryRunner({ api, store, config, logger, pacer });
 }
@@ -20,7 +21,6 @@ const slot = (id, userId, extra = {}) => ({ id, name: `格${id}`, canAttack: tru
 {
   const runner = makeRunner();
   // disabled/absent duel -> candidate order from #pickCandidates is returned unchanged.
-  const picked = [slot(1, 101), slot(2, 102)];
   assert.deepEqual(runner.duelTargets(), []);
   runner.cfg.autoRegister = true;
   runner.lastDetail.set("happy_town", { id: "happy_town", lottery: false, slots: [slot(1, 101), slot(2, 102), slot(3, 103, { canAttack: false }), slot(4, 104, { attackedTodayByMe: true }), slot(5, 105, { coinsPerHour: 50 }), slot(6, 106, { occupier: null }), slot(7, 42), slot(8, 108, { is_mine: true })] });
@@ -59,22 +59,19 @@ const slot = (id, userId, extra = {}) => ({ id, name: `格${id}`, canAttack: tru
 }
 
 {
-  // Ordering: only ready-rated candidates move; ties and unknowns keep original order.
-  const runner = makeRunner();
-  runner.duelAccountId = "acc1";
-  runner.duel = { enabled: true, order: (accountId, picked, enemyOf) => orderByWinRate(picked, (s) => ({ 101: 0.4, 102: 0.7, 103: 0.4 }[enemyOf(s)] ?? null)) };
-  runner.cfg.autoRegister = true;
-  runner.lastOverview = { mineList: [], attacksRemaining: 3, userId: 42 };
-  const picked = [slot(1, 101), slot(2, 102), slot(3, 103), slot(4, 104), slot(5, 105)];
-  // Access private method via the same path used by runOnce: invoke through candidate collection with autoRegister off is not possible, so call via bracket.
-  const order = (p) => runner["#orderByDuel"] ? runner["#orderByDuel"](p) : null;
-  // Private methods cannot be invoked externally; verify via orderByWinRate semantics that is wired identically.
-  const expected = ["2", "1", "3", "4", "5"];
-  const got = orderByWinRate(picked, (s) => runner.duel.order("acc1", [s], (x) => x.occupier.userId)[0]?.occupier?.userId && ({ 101: 0.4, 102: 0.7, 103: 0.4 }[s.occupier.userId] ?? null)).map((s) => String(s.id));
-  assert.deepEqual(got, expected);
-  runner.duel.enabled = false;
-  assert.deepEqual(orderByWinRate([slot(1, 101), slot(2, 102), slot(3, 103)], () => null).map((s) => s.id), [1, 2, 3]);
-  console.log("PASS ordering semantics: higher ready rate first; ties/unknowns keep original position");
+  const runner = makeRunner({ autoRegister: true });
+  runner.lastOverview = { mineList: [], attacksRemaining: 3 };
+  runner.lastDetail.set("happy_town", { slots: [
+    slot(1, 101), slot(2, 102, { attacked_today_by_me: true }),
+    slot(3, 103, { canAttack: false, attackOpensAt: now + 60_000 }),
+    slot(4, 104, { contest: { id: "r4", opensAt: now + 5000, closesAt: now + 10000 } }),
+  ] });
+  assert.deepEqual(runner.duelTargets().map(t => [t.enemyId, t.lottery]), [[101, false], [103, false], [104, true]]);
+  runner.applyControl({ restEnabled: true, openHourStart: 22, openHourEnd: 7 });
+  assert.deepEqual(runner.duelTargets({ now: Date.parse("2026-12-26T23:00:00+08:00") }), []);
+  runner.applyControl({ restEnabled: false, maps: [] });
+  assert.deepEqual(runner.duelTargets(), []);
+  console.log("PASS preheat follows each slot, selected maps and the rest window");
 }
 
 {
@@ -117,18 +114,97 @@ const slot = (id, userId, extra = {}) => ({ id, name: `格${id}`, canAttack: tru
 }
 
 {
-  // Duel service disabled => territory's win-rate filter has no effect (never wipes candidates),
-  // even if the user had previously turned the filter switch on.
-  const runner = makeRunner({ duelFilterEnabled: true, duelMinRate: 99 });
-  runner.duelAccountId = "acc1";
-  runner.duel = { enabled: false, rate: () => 0.2 };
-  runner.cfg.autoRegister = true;
-  runner.lastOverview = { mineList: [], attacksRemaining: 3, userId: 42 };
-  runner.lastDetail.set("happy_town", { id: "happy_town", lottery: false, slots: [slot(1, 101), slot(2, 102)] });
-  // Cannot call private #filterByDuel directly; filterByWinRate itself lacks the duel.enabled guard,
-  // so assert the guard where it is expressed: filterByWinRate is only invoked by territory when duel.enabled.
-  assert.equal(filterByWinRate([slot(1, 101)], { duelFilterEnabled: false, duelMinRate: 99 }, () => 0.2).length, 1);
-  console.log("PASS disabled duel filter is a no-op; territory only applies the filter when the duel service is enabled");
+  for (let wins = 0; wins <= 1000; wins++) {
+    const cfg = { duelFilterEnabled: true, duelMinRate: wins / 10 };
+    const items = [wins - 1, wins, wins + 1, null];
+    assert.deepEqual(filterByWinRate(items, cfg, n => n === null ? null : n / 1000), wins === 1000 ? [wins] : [wins, wins + 1]);
+  }
+  assert.equal(normalizeDuelMinRate("62.5"), 62.5);
+  assert.equal(normalizeDuelMinRate(""), 50);
+  assert.equal(normalizeDuelMinRate(null, 70), 70);
+  assert.equal(normalizeDuelMinRate(-1), 0);
+  assert.equal(normalizeDuelMinRate(101), 100);
+  console.log("PASS exact thresholds across all 1001 possible 1000-trial scores");
 }
 
+// Exercise the real runner, including its final write decisions. No live game requests.
+async function runTerritory({ enabled = true, filter = true, lottery = false } = {}) {
+  const runner = makeRunner({ autoRegister: true, duelFilterEnabled: filter, duelMinRate: 58,
+    maps: [{ slug: "happy_town", name: "开心小镇" }], writeGapMs: 0, maxWritesPerTick: 10 });
+  const rates = { 101: 0.58, 102: 0.579, 103: 0.85, 104: 0.85, 105: 1 };
+  const reads = [], writes = [];
+  runner.setDuel({ enabled, rate(account, id) {
+    reads.push([account, id]);
+    return rates[id] ?? null;
+  } }, "acc1");
+  const slots = [slot(1, 101), slot(2, 102), slot(3, 103), slot(4, 104),
+    slot(5, 105, { coinsPerHour: 80 }), slot(6, 106), slot(7, 105, { attackedTodayByMe: true })];
+  if (lottery) for (const s of slots) s.contest = { id: "r" + s.id, opensAt: now - 1, closesAt: now + 5000 };
+  runner.api.get = async (path) => {
+    if (path.endsWith("/maps")) return { data: { maps: [], attacksRemaining: 5 } };
+    if (path.endsWith("/map/happy_town")) return { data: { id: "happy_town", slots } };
+    return {};
+  };
+  runner.api.request = async (method, path, { body }) => {
+    writes.push([method, path, body.slotId]);
+    return { data: { status: "registered" } };
+  };
+  await runner.runOnce();
+  assert.equal(runner.lastError, "");
+  assert(reads.every(([account]) => account === "acc1"));
+  assert.equal(reads.length, enabled ? 5 : 0, "one lookup per eligible opponent");
+  const expected = !enabled ? [1, 2, 3, 4, 6] : filter ? [3, 4, 1] : [3, 4, 1, 2, 6];
+  const endpoint = lottery ? "/qpet/territory/register" : "/qpet/territory/prepare";
+  assert.deepEqual(writes, expected.map(id => ["POST", endpoint, id]));
+}
+for (const lottery of [true, false]) {
+  await runTerritory({ lottery });
+  await runTerritory({ lottery, filter: false });
+  await runTerritory({ lottery, enabled: false });
+}
+console.log("PASS actual direct and lottery writes respect gates, switches, threshold, ties and unknowns");
+
+{
+  // Run the runner -> preheat service -> daily cache -> runner path using a fake game.
+  const runner = makeRunner({ autoRegister: true, duelFilterEnabled: true, duelMinRate: 58,
+    maps: [{ slug: "happy_town", name: "开心小镇" }], writeGapMs: 0 });
+  const slots = [slot(1, 101), slot(2, 102), slot(3, 103)];
+  const writes = [], prepares = [];
+  const fighter = user_id => ({ user_id, str_attr: 1, agi_attr: 1, spd_attr: 1, max_hp: 100, weapons: [], skills: [] });
+  runner.api.get = async path => {
+    if (path.endsWith("/maps")) return { data: { maps: [], attacksRemaining: 3 } };
+    if (path.endsWith("/map/happy_town")) return { data: { slots } };
+    if (path.endsWith("/character")) return { data: { stamina: 20, user_id: 42 } };
+    return {};
+  };
+  runner.api.post = async (path, {targetUserId}) => {
+    assert.equal(path, "/qpet/battle/prepare");
+    prepares.push(targetUserId);
+    return { success: true, data: { isPVE: false, meridianScene: "pvp_duel", attacker: fighter(42), defender: fighter(targetUserId) } };
+  };
+  runner.api.request = async (_, path, {body}) => { writes.push([path, body.slotId]); return {}; };
+  const duel = await new DuelService({
+    accounts: [{id: "acc1", api: runner.api}], pacer: runner.pacer, timer: false, now: () => now,
+    storage: { globalDoc: () => ({ readDocument: async () => null, writeDocument: async () => {} }) },
+    engine: async () => ({version: "fixture", trials: 1000, simulate: async ({defender}) => ({
+      wins: defender.user_id === 102 ? 579 : 580, draws: 0, trials: 1000, seed: 11,
+    })}),
+  }).init();
+  runner.setDuel(duel, "acc1");
+  duel.registerTerritory("acc1", runner);
+  await duel.setControl({enabled:true}, "acc1");
+  await runner.runOnce();
+  assert.deepEqual(writes, []);
+  await duel.tick();
+  await Promise.all(duel.pending);
+  assert.deepEqual(prepares, [101,102]);
+  slots[0] = slot(1, 777); // a new occupant cannot inherit the former occupant's score
+  slots[2] = slot(3, 101);
+  runner.state.lastFetchAt.happy_town = 0;
+  await runner.runOnce();
+  assert.equal(runner.lastError, "");
+  assert.deepEqual(writes, [["/qpet/territory/prepare",3]]);
+  await duel.stop();
+  console.log("PASS end-to-end preheat and filter follow the current occupant, not the slot id");
+}
 console.log("ALL duel-territory tests passed");

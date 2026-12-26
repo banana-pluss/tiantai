@@ -1,6 +1,8 @@
 import { Pacer } from "./pacer.js";
 import { refilling } from "./dungeon-stamina.js";
-import { orderByWinRate, collectCandidates, contributionOk, filterByWinRate } from "./duel-preheat.js";
+import {
+  collectCandidates, eligibleSlot, filterByWinRate, isLotterySlot, normalizeDuelMinRate, occupantId, orderByWinRate,
+} from "./duel-preheat.js";
 import {
   chinaDateKey,
   chinaHour,
@@ -85,6 +87,7 @@ export class TerritoryRunner {
       maxErrorBackoffMs: 10 * 60_000,
       ...(config || {}),
     };
+    this.cfg.duelMinRate = normalizeDuelMinRate(this.cfg.duelMinRate);
     this.writeBudget = new WriteBudget(this.cfg.maxWritesPerMinute);
     this.pacer = pacer || new Pacer({
       readGapMs: this.cfg.readGapMs ?? 2000,
@@ -119,94 +122,41 @@ export class TerritoryRunner {
 
   /** Shape exposed for the preheat service: same gates as #pickCandidates, no side effects. */
   duelTargets({ accountId = this.duelAccountId, now = this.nowMs() } = {}) {
-    if (!this.cfg.enabled || this.cfg.autoRegister === false) return [];
-    if (this.#zeroAttackQuiet()) return [];
-    if (!this.lastOverview) return [];
-    const mine = Array.isArray(this.lastOverview.mineList) ? this.lastOverview.mineList : [];
-    const remaining = Number(this.lastOverview.attacksRemaining);
-    if (mine.length > 0 && this.cfg.skipAttackWhenHasTerritory !== false) return [];
-    if (Number.isFinite(remaining) && remaining <= 0) return [];
-    const userSlug = this.cfg.userId ?? this.lastOverview?.userId ?? null;
-    // If our own userId is unknown, treat the current occupied slot(s) as ours by map/slot/key.
-    const ownKeys = new Set((Array.isArray(this.lastOverview?.mineList) ? this.lastOverview.mineList : []).map((m) => `${m.mapId ?? m.map_id}|${m.slotId ?? m.slot_id}`));
-    const filterOn = this.cfg.duelFilterEnabled === true && this.duel && this.duel.enabled;
+    if (!this.cfg.enabled || !this.cfg.autoRegister || !this.#isOpenWindow(now) || this.#zeroAttackQuiet()) return [];
+    if (!this.lastOverview || this.#cooldownLeft() > 0) return [];
+    if (this.lastOverview.day && this.lastOverview.day !== chinaDateKey(now)) return [];
+    const { mineList: mine = [], attacksRemaining, userId } = this.lastOverview;
+    if (mine.length && this.cfg.skipAttackWhenHasTerritory !== false) return [];
+    if (Number.isFinite(attacksRemaining) && attacksRemaining <= 0) return [];
+    const ownKeys = new Set(mine.map((m) => `${m.mapId ?? m.map_id}|${m.slotId ?? m.slot_id}`));
     const result = [];
-    for (const [slug, detail] of this.lastDetail) {
-      const slots = Array.isArray(detail.slots) ? detail.slots : [];
-      const mapId = detail.id ?? slug;
-      const eligible = slots.filter((slot) => {
-        if (!slot || !slot.occupier) return false;
-        const id = Number(slot.occupier.userId ?? slot.occupier.user_id);
-        if (!Number.isSafeInteger(id) || id <= 0) return false;
-        // Own candidate: identified by game userId (when known), or by our own occupied map/slot, or mine flag.
-        if (userSlug && id === Number(userSlug)) return false;
-        if (ownKeys.has(`${mapId}|${slot.id ?? slot.slotId}`)) return false;
-        if (slot.attackedTodayByMe === true) return false;
-        if (slot.is_mine === true || slot.mine === true || slot.occupier.isMine === true || slot.occupier.is_mine === true) return false;
-        if (!contributionOk(slot, this.cfg)) return false;
-        return true;
+    for (const map of this.#configuredMaps()) {
+      const slug = this.#resolveSlug(map, this.lastOverview.maps || []);
+      const detail = this.lastDetail.get(slug);
+      if (!detail) continue;
+      const list = collectCandidates({
+        detail: { ...detail, id: detail.id ?? detail.mapId ?? slug }, userId: this.cfg.userId ?? userId,
+        now, cfg: this.cfg, attacked: this.state.attackedSlots || [], ownKeys,
       });
-      const mapDetail = { ...detail, id: mapId, slots: eligible };
-      const list = collectCandidates({ detail: mapDetail, territory: this.cfg, userId: userSlug, now, cfg: this.cfg, attacked: this.state.attackedSlots || [], lottery: detail.lottery !== false });
       for (const item of list) {
-        if (this.#slotBlocked({ id: item.slotId, name: item.name })) continue;
-        // If a win-rate filter is active the candidate only makes sense when its rate exists
-        // or can be computed; failed/too-low already-ready rates are skipped. Unknown rates are
-        // still collected so they can be filtered once simulated.
-        if (filterOn) {
-          const row = this.duel.view ? this.duel.view(accountId).rows?.find((r) => r.enemyId === String(item.enemyId)) : null;
-          if (row && row.state === "ready" && Number.isFinite(row.rate) && row.rate * 100 < Math.max(0, Math.min(100, Number(this.cfg.duelMinRate ?? 50)))) continue;
-          if (row && row.state === "failed") continue;
-        }
-        result.push({ accountId, ...item, lottery: detail.lottery !== false });
-        if (result.length >= 200) return result;
+        if (!this.#slotBlocked({ id: item.slotId, name: item.name })) result.push({ accountId, ...item });
       }
     }
     return result;
   }
 
-  /** Rate lookup for a candidate slot's current occupant; null when not known yet. */
-  #rateOfSlot(accountId, slot) {
-    const duel = this.duel;
-    const occupant = slot?.occupier;
-    const id = occupant && typeof occupant === "object" ? (occupant.userId ?? occupant.user_id) : null;
-    if (id == null) return null;
-    return duel && duel.enabled && typeof duel.rate === "function" ? duel.rate(accountId, String(id)) : null;
-  }
-
-  /**
-   * Optional win-rate filter (same pattern as the contribution filter): when the switch is on
-   * AND the duel service is enabled, keep only candidates whose today's ready rate percentage
-   * is >= duelMinRate. Candidates without a ready rate are filtered out. If the duel service
-   * is off, the filter has no effect (candidates are never wiped without rates).
-   */
-  #filterByDuel(picked) {
-    const duel = this.duel;
-    if (this.cfg.duelFilterEnabled !== true || !duel || !duel.enabled || !this.duelAccountId) return picked;
-    const enemyOf = (slot) => {
-      const occupant = slot?.occupier;
-      return occupant && typeof occupant === "object" ? (occupant.userId ?? occupant.user_id) : null;
+  // A single same-day lookup per occupant for both filtering and stable ordering.
+  #duelCandidates(picked) {
+    const { duel, duelAccountId: accountId } = this;
+    if (!accountId || !(duel?.enabledFor?.(accountId) ?? duel?.enabled)) return picked;
+    const rates = new Map();
+    const rateOf = (slot) => {
+      const id = occupantId(slot);
+      if (id == null) return null;
+      if (!rates.has(id)) rates.set(id, duel.rate(accountId, String(id)));
+      return rates.get(id);
     };
-    return filterByWinRate(picked, this.cfg, (slot) => {
-      const id = enemyOf(slot);
-      return id != null ? duel.rate(this.duelAccountId, String(id)) : null;
-    });
-  }
-
-  /** Reorder already-approved candidates by today's ready win rate; unknown ones keep their slot. */
-  #orderByDuel(picked) {
-    const duel = this.duel;
-    if (!duel || !duel.enabled || !this.duelAccountId) return picked;
-    const enemyOf = (slot) => {
-      const occupant = slot?.occupier;
-      return occupant && typeof occupant === "object" ? (occupant.userId ?? occupant.user_id) : null;
-    };
-    if (typeof duel.order === "function") return duel.order(this.duelAccountId, picked, enemyOf);
-    if (typeof duel.rate !== "function") return picked;
-    return orderByWinRate(picked, (slot) => {
-      const id = enemyOf(slot);
-      return id != null ? duel.rate(this.duelAccountId, String(id)) : null;
-    });
+    return orderByWinRate(filterByWinRate(picked, this.cfg, rateOf), rateOf);
   }
 
   get state() { return this.store.get("territory"); }
@@ -243,6 +193,7 @@ export class TerritoryRunner {
     for (const key of keys) {
       if (partial[key] !== undefined && partial[key] !== null) this.cfg[key] = partial[key];
     }
+    this.cfg.duelMinRate = normalizeDuelMinRate(this.cfg.duelMinRate);
     if (Number.isFinite(Number(this.cfg.maxWritesPerMinute))) {
       this.writeBudget.limit = Math.max(1, Number(this.cfg.maxWritesPerMinute));
     }
@@ -299,7 +250,9 @@ export class TerritoryRunner {
         this.lastSummary = "总览读取失败，下拍重试";
         return Math.max(1000, this.cfg.scanIntervalMs - (Date.now() - started));
       }
-      this.lastOverview = { mineList: overview.mine || [], attacksRemaining: overview.attacksRemaining, userId: overview.userId ?? null, at: Date.now() };      const today = chinaDateKey(this.nowMs());
+      const today = chinaDateKey(this.nowMs());
+      if (this.lastOverview?.day && this.lastOverview.day !== today) this.lastDetail.clear();
+      this.lastOverview = { day: today, mineList: overview.mine, attacksRemaining: overview.attacksRemaining, maps: overview.maps };
       if (Number.isFinite(overview.attacksRemaining) &&
           (this.state.attacksRemaining !== overview.attacksRemaining || this.state.attacksRemainingDate !== today)) {
         this.store.update((state) => {
@@ -335,6 +288,7 @@ export class TerritoryRunner {
       }
       let registered = 0;
       let candidates = 0;
+      let filtered = 0;
       let checked = 0;
       let writes = 0;
 
@@ -343,23 +297,24 @@ export class TerritoryRunner {
         const slots = Array.isArray(detail.slots) ? detail.slots : [];
         if (!Array.isArray(detail.slots)) continue;
         checked += 1;
-        const picked = this.#pickCandidates(slots, overview, detail);
+        const picked = this.#pickCandidates(slots, overview);
         candidates += picked.length;
         this.logger.debug("territory", `${map} 候选 ${picked.length}/${slots.length}`);
         if (!this.cfg.autoRegister) continue;
         // Optional win-rate filter, then ordering; both apply only to candidates that already
         // passed every gate above and only when the duel service is enabled.
-        const usable = this.#filterByDuel(picked);
+        const usable = this.#duelCandidates(picked);
+        filtered += picked.length - usable.length;
         if (usable.length !== picked.length)
           this.logger.debug("territory", `${map} 胜率筛选 ${usable.length}/${picked.length}（最低 ${Number(this.cfg.duelMinRate ?? 50)}%）`);
-        for (const slot of this.#orderByDuel(usable)) {
+        for (const slot of usable) {
           if (writes >= this.cfg.maxWritesPerTick) break;
           if (this.windowClosedPauseUntil > this.nowMs()) {
             this.logger.debug("territory", `报名窗口关闭冷却中，跳过本拍剩余报名（剩 ${Math.round((this.windowClosedPauseUntil - this.nowMs()) / 1000)}s）`);
             break;
           }
           if (this.#slotBlocked(slot)) continue;
-          const lottery = detail.lottery !== false && slot.contest && slot.contest.id;
+          const lottery = isLotterySlot(detail, slot);
           const outcome = lottery
             ? await this.#register(slot, detail, map, slug)
             : await this.#attack(slot, detail, map, slug);
@@ -382,7 +337,7 @@ export class TerritoryRunner {
       }
       this.#resetRateLimit();
       const remain = Number.isFinite(overview.attacksRemaining) ? overview.attacksRemaining : "?";
-      this.lastSummary = `巡检完成：查 ${checked} 区 · 报名/攻打 ${registered} · 候选 ${candidates} · 写操作 ${writes} · 剩余次数 ${remain}${this.windowClosedPauseUntil > this.nowMs() ? " · 窗口关闭停火中" : ""}`;
+      this.lastSummary = `巡检完成：查 ${checked} 区 · 报名/攻打 ${registered} · 候选 ${candidates}${filtered ? ` · 胜率筛选后 ${candidates - filtered}` : ""} · 写操作 ${writes} · 剩余次数 ${remain}${this.windowClosedPauseUntil > this.nowMs() ? " · 窗口关闭停火中" : ""}`;
       if (candidates > 0 || registered > 0) this.logger.info("territory", this.lastSummary);
       else this.logger.debug("territory", this.lastSummary);
       return Math.max(1000, this.cfg.scanIntervalMs - (Date.now() - started));
@@ -400,12 +355,12 @@ export class TerritoryRunner {
     }
   }
 
-  #isOpenWindow() {
+  #isOpenWindow(now = this.nowMs()) {
     if (this.cfg.restEnabled === false) return true;
     const start = Number(this.cfg.openHourStart ?? 22);
     const end = Number(this.cfg.openHourEnd ?? 7);
     if (start === end) return true;
-    const hour = chinaHour(this.nowMs());
+    const hour = chinaHour(now);
     // 与原版 isRestNow 一致：支持跨午夜休战（默认 22:00~次日 07:00）
     const inRest = start < end ? (hour >= start && hour < end) : (hour >= start || hour < end);
     return !inRest;
@@ -603,40 +558,11 @@ export class TerritoryRunner {
     });
   }
 
-  #pickCandidates(slots, overview, detail) {
-    const now = this.nowMs();
-    const remaining = Number(overview.attacksRemaining);
-    const noAttacks = Number.isFinite(remaining) && remaining <= 0;
-    const hasOwn = (overview.mine || []).length > 0;
-    const stats = {};
-    if (hasOwn && this.cfg.skipAttackWhenHasTerritory !== false) return [];
-    return (slots || []).filter((slot) => {
-      if (!slot) return false;
-      if (this.cfg.contributionFilterEnabled) {
-        const perHour = Number(slot.coinsPerHour ?? slot.contributionPerHour ?? slot.contribution_per_hour);
-        if (Number.isFinite(perHour) && perHour < Number(this.cfg.contributionMin || 0)) return false;
-      }
-      if (slot.attackedTodayByMe || slot.attacked_today_by_me) return false;
-      const mine = slot.is_mine === true || slot.mine === true || slot.occupier?.isMine === true || slot.occupier?.is_mine === true;
-      if (mine) return false;
-      if (noAttacks) return false;
-      const attacked = this.state.attackedSlots || [];
-      if (attacked.includes(this.#slotName(slot)) || attacked.includes(`slot:${this.#slotId(slot)}`)) return false;
-      const hasOccupier = Boolean(slot.occupier && typeof slot.occupier === "object" && Object.keys(slot.occupier).length);
-      const contest = slot.contest;
-      // 与原版 pickSignupableSlots 一致：有 contest 走抽签报名，否则非抽签看 canAttack/空地
-      if (contest) {
-        const opensAt = Number(contest.opensAt) || 0;
-        const closesAt = Number(contest.closesAt) || 0;
-        if (opensAt && now < opensAt) return false;
-        if (closesAt && now >= closesAt) return false;
-        const registration = contest.myRegistration;
-        if (registration?.status === "registered" && String(registration.roundId || "") === String(contest.id)) return false;
-        return true;
-      }
-      if (!hasOccupier) return true;
-      return slot.canAttack === true || slot.canAttack === 1;
-    });
+  #pickCandidates(slots, overview) {
+    if (overview.mine.length && this.cfg.skipAttackWhenHasTerritory !== false) return [];
+    if (Number.isFinite(overview.attacksRemaining) && overview.attacksRemaining <= 0) return [];
+    const gates = { cfg: this.cfg, now: this.nowMs(), attacked: this.state.attackedSlots || [] };
+    return slots.filter((slot) => eligibleSlot(slot, gates));
   }
 
   #noteRateLimit(message = "") {

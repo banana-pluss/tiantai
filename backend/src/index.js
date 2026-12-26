@@ -23,7 +23,7 @@ import { dungeonService } from "./dungeon.js";
 import { raidAccounts } from "./raid-accounts.js";
 import { furnaceService } from "./furnace.js";
 import { lukeRaidService } from "./luke-raid.js";
-import { DuelService } from "./duel-preheat.js";
+import { DuelService, normalizeDuelMinRate } from "./duel-preheat.js";
 import { prepareDuelEngine } from "./duel-engine.js";
 
 function parseArgs(argv) {
@@ -93,7 +93,7 @@ function territoryFromConfig(runtime) {
     contributionFilterEnabled: cfg.contributionFilterEnabled !== false,
     contributionMin: Number(cfg.contributionMin ?? 90),
     duelFilterEnabled: cfg.duelFilterEnabled === true,
-    duelMinRate: Number(cfg.duelMinRate ?? 50),
+    duelMinRate: normalizeDuelMinRate(cfg.duelMinRate),
     restEnabled: cfg.restEnabled !== false,
     openHourStart: Number(cfg.openHourStart ?? 22),
     openHourEnd: Number(cfg.openHourEnd ?? 7),
@@ -342,7 +342,7 @@ async function main() {
         acct.scheduler.add("farm", acct.farm, true);
         acct.scheduler.add("territory", acct.territory, true);
         acct.mode = "ready";
-        acct.modeText = "：纯签名接口模式" + (duel?.enabled ? "，已启用乐斗胜率排序" : "，胜率模拟未启用");
+        acct.modeText = "：纯签名接口模式";
         acct.logger.info("main", `天台服务已启动${acct.modeText}`);
       } else {
         acct.mode = "disabled";
@@ -503,7 +503,6 @@ async function main() {
         if (typeof input.supplyEnabled === "boolean") next.supplyEnabled = input.supplyEnabled;
         const numericKeys = [
           ["contributionMin", 0, 10000, 90],
-          ["duelMinRate", 0, 100, 50],
           ["openHourStart", 0, 23, 22],
           ["openHourEnd", 0, 23, 7],
           ["writeGapMs", 0, 60000, 2000],
@@ -515,14 +514,14 @@ async function main() {
         for (const [key, min, max, fallback] of numericKeys) {
           if (input[key] !== undefined) next[key] = clampNumber(input[key], min, max, Number(next[key] ?? fallback));
         }
+        next.duelMinRate = normalizeDuelMinRate(input.duelMinRate, normalizeDuelMinRate(next.duelMinRate));
         acct.doc.territory = next;
         acct.runtime.territory = next;
         await writeJsonAtomic(acct.docPath, acct.doc, 0o640);
         acct.territory?.applyControl(next);
-        const normalizedDuelRate = Math.min(100, Math.max(0, Number(next.duelMinRate ?? 50)));
         logger.info(
           "main",
-          `抢地盘设置已保存：${maps.length ? maps.map((item) => item.name).join("、") : "未选任何区域（地盘巡检不执行）"} · 报名与攻打 ${next.autoRegister !== false ? "开" : "关"} · 已有地盘暂停 ${next.skipAttackWhenHasTerritory !== false ? "开" : "关"} · 贡献筛选 ${next.contributionFilterEnabled !== false ? `${next.contributionMin ?? 90}+` : "关"} · 胜率筛选 ${next.duelFilterEnabled === true ? `${normalizedDuelRate}%+` : "关"} · 休战期 ${next.restEnabled !== false ? `${next.openHourStart ?? 22}-${next.openHourEnd ?? 7}时` : "关"} · 读间隔 ${next.readGapMs ?? 2000}ms · 详情缓存 ${next.detailTtlMs ?? 15000}ms`,
+          `抢地盘设置已保存：${maps.length ? maps.map((item) => item.name).join("、") : "未选任何区域（地盘巡检不执行）"} · 报名与攻打 ${next.autoRegister !== false ? "开" : "关"} · 已有地盘暂停 ${next.skipAttackWhenHasTerritory !== false ? "开" : "关"} · 贡献筛选 ${next.contributionFilterEnabled !== false ? `${next.contributionMin ?? 90}+` : "关"} · 胜率筛选 ${next.duelFilterEnabled === true ? `${next.duelMinRate}%+` : "关"} · 休战期 ${next.restEnabled !== false ? `${next.openHourStart ?? 22}-${next.openHourEnd ?? 7}时` : "关"} · 读间隔 ${next.readGapMs ?? 2000}ms · 详情缓存 ${next.detailTtlMs ?? 15000}ms`,
         );
         return acct.territoryControl.get();
       },
@@ -692,6 +691,7 @@ async function main() {
       const apiBase = acct.runtime.apiBase || globalApiBase;
       const network = acct.doc?.localExit ? gameNetwork(acct) : networkForOwner(acct.owner || user.id);
       const secrets = await loginAndBind(apiBase, username, password, network);
+      if (existing.username && existing.username !== username) await duel.forgetAccount(acct.id);
       const merged = { ...existing, ...secrets, updatedAt: Date.now(), createdAt: existing.createdAt || Date.now() };
       await writeJsonAtomic(acct.secretsPath, merged, 0o600);
       acct.username = username;
@@ -789,6 +789,7 @@ async function main() {
       if (acct.legacy) throw new Error("旧单账号布局不支持从面板移除");
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       await acct.store.flush();
+      await duel.forgetAccount(acct.id, true);
       if (storage) await storage.remove(acct.id,stamp);
       acct.scheduler?.stop();
       acct.store.dispose();

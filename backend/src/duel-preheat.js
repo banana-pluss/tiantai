@@ -11,16 +11,17 @@
 // It calls friend prepareBattle only (through DuelDaily's friend collector), never settle,
 // never territory prepare/register. It reuses the shared Pacer for request pacing/rate-limit
 // cooldown and its own small worker limit (default 2).
-import { DuelDaily } from "./duel-daily.js";
+import { DuelDaily, DuelDeferred } from "./duel-daily.js";
 import { createFriendSource } from "./duel-friend-source.js";
-import { readJson, writeJsonAtomic } from "./utils.js";
+import { readJson, writeJsonAtomic, isRateLimitError, chinaDateKey } from "./utils.js";
 
 const DUEL_PREFIX = "duel-engine-v2:";
-const ATTACKS_STOP = "今日攻击次数已用完";
 
-function positiveNumber(value, fallback) {
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+// Panel and simulation both use tenths of a percentage point (1000 trials).
+export function normalizeDuelMinRate(value, fallback = 50) {
+  if (typeof value === "string" && value.trim()) value = Number(value);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.round(Math.min(100, Math.max(0, Number(value))) * 10) / 10;
 }
 
 /** Same contribution gate as TerritoryRunner.#pickCandidates (slot.coinsPerHour ?? contributionPerHour). */
@@ -30,47 +31,48 @@ export function contributionOk(slot, cfg) {
   return !Number.isFinite(perHour) || perHour >= Number(cfg.contributionMin || 0);
 }
 
-function isMine(slot, userId) {
-  const occ = slot.occupier && typeof slot.occupier === "object" ? slot.occupier : null;
-  return slot.is_mine === true || slot.mine === true || occ?.isMine === true || occ?.is_mine === true
-    || (userId != null && Number(occ?.userId ?? occ?.user_id) === Number(userId));
+export function occupantId(slot) {
+  const id = Number(slot?.occupier?.userId ?? slot?.occupier?.user_id);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-/**
- * Candidates that could actually be used this tick. Direct maps: canAttack / not attacked today.
- * Lottery maps: contest registration window not closed and this round not registered yet.
- * Returns [{mapId, slotId, enemyId, name, opensAt}].
- */
-export function collectCandidates({ detail, territory, userId, now, cfg, attacked = [], lottery = false }) {
+export function isLotterySlot(detail, slot) {
+  return detail.lottery !== false && Boolean(slot.contest?.id);
+}
+
+// Use the same eligibility checks for the preheat queue and the actual territory tick.
+// Only preheat may look ahead to a future registration or attack window.
+export function eligibleSlot(slot, { cfg, now, attacked, preheat = false }) {
+  if (!slot || !contributionOk(slot, cfg)) return false;
+  if (slot.attackedTodayByMe || slot.attacked_today_by_me) return false;
+  if (slot.is_mine === true || slot.mine === true || slot.occupier?.isMine === true || slot.occupier?.is_mine === true) return false;
+  const slotId = slot.id ?? slot.slotId ?? slot.slot_id;
+  const name = String(slot.name || slot.slotName || "");
+  if (attacked.includes(name) || attacked.includes(`slot:${slotId}`)) return false;
+  const contest = slot.contest;
+  if (contest) {
+    if (!preheat && Number(contest.opensAt) > now) return false;
+    if (Number(contest.closesAt) && now >= Number(contest.closesAt)) return false;
+    const reg = contest.myRegistration;
+    return !(reg?.status === "registered" && String(reg.roundId || "") === String(contest.id));
+  }
+  if (!slot.occupier || typeof slot.occupier !== "object" || !Object.keys(slot.occupier).length) return true;
+  return slot.canAttack === true || slot.canAttack === 1 || (preheat && Number(slot.attackOpensAt) > now);
+}
+
+export function collectCandidates({ detail, userId, now, cfg, attacked = [], ownKeys = new Set() }) {
   const out = [];
-  if (!detail || !Array.isArray(detail.slots)) return out;
-  const mapId = detail.id || detail.mapId;
+  if (!Array.isArray(detail?.slots)) return out;
+  const mapId = detail.id ?? detail.mapId;
+  const gates = { cfg, now, attacked, preheat: true };
   for (const slot of detail.slots) {
-    if (!slot || !slot.occupier || typeof slot.occupier !== "object") continue;
-    const enemyId = Number(slot.occupier.userId ?? slot.occupier.user_id);
-    if (!Number.isSafeInteger(enemyId) || enemyId <= 0 || enemyId === Number(userId)) continue;
+    const enemyId = occupantId(slot);
+    if (!enemyId || enemyId === Number(userId) || !eligibleSlot(slot, gates)) continue;
     const slotId = slot.id ?? slot.slotId ?? slot.slot_id;
-    const slotName = String(slot.name ?? slot.slotName ?? slotId);
-    if (!contributionOk(slot, cfg)) continue;
-    if (slot.attackedTodayByMe === true) continue;
-    const key = String(slotId ?? slotName);
-    if (attacked.includes(key) || attacked.includes(slotName) || attacked.includes(`slot:${slotId}`)) continue;
-    if (isMine(slot, userId)) continue;
-    if (lottery) {
-      const contest = slot.contest;
-      if (!contest || !contest.id) continue;
-      const closesAt = Number(contest.closesAt) || 0;
-      const opensAt = Number(contest.opensAt) || 0;
-      if (closesAt && now >= closesAt) continue;
-      const reg = contest.myRegistration;
-      if (reg && String(reg.roundId || "") === String(contest.id)) continue;
-      out.push({ mapId, slotId, enemyId, name: slotName, opensAt: opensAt || Number(slot.attackOpensAt) || 0 });
-    } else {
-      const canAttack = slot.canAttack === true || slot.canAttack === 1;
-      if (!canAttack) continue;
-      const opensAt = Number(slot.attackOpensAt) || 0;
-      out.push({ mapId, slotId, enemyId, name: slotName, opensAt });
-    }
+    if (ownKeys.has(`${mapId}|${slotId}`)) continue;
+    const lottery = isLotterySlot(detail, slot);
+    const opensAt = Number(slot.contest?.opensAt) || Number(slot.attackOpensAt) || 0;
+    out.push({ mapId, slotId, enemyId, name: String(slot.name ?? slot.slotName ?? slotId), opensAt, lottery });
   }
   return out;
 }
@@ -96,15 +98,17 @@ export class DuelService {
     this.tickTimer = null;
     this.active = 0;
     this.inflight = new Set();
+    this.pausedAccounts = new Map();
+    this.engineRetryAt = 0;
     this.engine = engine;
     this.baseDir = baseDir;
     this.storage = storage;
     this.dataFile = storage?.globalDoc("duel") ?? (baseDir ? `${baseDir}/duel.json` : null);
     this.fetcher = fetcher;
     this.daily = null;
-    this.healthy = false;
+    this.accountEnabled = new Map();
+    this.controlWrites = Promise.resolve();
     this.lastSummary = "";
-    this.starting = null;
     this.territories = new Map();
     this.hatched = false;
     this.pending = new Set();
@@ -116,9 +120,24 @@ export class DuelService {
     else this.territories.delete(accountId);
   }
 
+  // A panel account id can be reused after removal or bound to a different game login.
+  async forgetAccount(accountId, removed = false) {
+    const runner = this.territories.get(accountId);
+    if (runner) {
+      runner.lastOverview = null;
+      runner.lastDetail.clear();
+      delete runner.cfg.userId;
+      this._stamina?.delete(runner.api);
+    }
+    this.pausedAccounts.delete(accountId);
+    if (removed) this.territories.delete(accountId);
+    await this.daily.forget(accountId);
+    if (removed && this.accountEnabled.has(accountId)) await this.setControl({ enabled: null }, accountId);
+  }
+
   /** Reorder already-approved territory candidates by today's ready win rate (sync). */
   order(accountId, candidates, enemyOf) {
-    if (!this.enabled || !this.daily) return candidates;
+    if (!this.enabledFor(accountId) || !this.daily) return candidates;
     return orderByWinRate(candidates, (item) => {
       const id = enemyOf ? enemyOf(item) : item;
       return id != null ? this.daily.rate(accountId, String(id)) : null;
@@ -127,11 +146,13 @@ export class DuelService {
 
   /** Today's ready rate for an opponent or null; never fetches. */
   rate(accountId, enemyId) {
-    if (!this.enabled || !this.daily) return null;
+    if (!this.enabledFor(accountId) || !this.daily) return null;
     return this.daily.rate(accountId, String(enemyId));
   }
 
-  get enabled() { return this.cfg.enabled === true; }
+  // The old file's enabled flag remains the default for accounts without an override.
+  enabledFor(accountId) { return this.accountEnabled.get(accountId) ?? (this.cfg.enabled === true); }
+  get enabled() { return this.cfg.enabled === true || [...this.accountEnabled.values()].includes(true); }
   get leadMinutes() { return Math.max(0, Number(this.cfg.leadMinutes ?? 5)); }
 
   async init() {
@@ -141,7 +162,10 @@ export class DuelService {
         const saved = await readJson(this.controlFile, null);
         if (saved && typeof saved === "object") {
           if (typeof saved.enabled === "boolean") this.cfg.enabled = saved.enabled;
-          if (saved.leadMinutes !== undefined) this.cfg.leadMinutes = Math.max(0, Number(saved.leadMinutes) || 5);
+          for (const [id, enabled] of Object.entries(saved.accounts || {})) {
+            if (typeof enabled === "boolean") this.accountEnabled.set(id, enabled);
+          }
+          if (Number.isFinite(saved.leadMinutes)) this.cfg.leadMinutes = Math.min(60, Math.max(0, saved.leadMinutes));
           if (saved.maxWorkers !== undefined) this.cfg.maxWorkers = Math.min(4, Math.max(1, Number(saved.maxWorkers) || 2));
         }
       } catch (error) {
@@ -164,21 +188,55 @@ export class DuelService {
   }
 
   // Overridable in tests; production calls friend prepareBattle via each account's api.
-  async #collectFriend({ accountId, enemyId }) {
+  async #collectFriend({ accountId, enemyId, day }) {
     const api = this.#apiFor(accountId);
-    if (!api) throw Error("账号未登录或 API 不可用");
-    return this.collectWithApi(accountId, enemyId, api);
+    if (!api) throw new DuelDeferred("账号未登录或 API 不可用");
+    return this.collectWithApi(accountId, enemyId, api, day);
   }
 
-  async collectWithApi(accountId, enemyId, api) {
-    // Mirror the script gate: account must have at least 10 stamina before preparing a friend duel.
-    const stamina = await this.getStamina(api, accountId);
-    if (!Number.isFinite(stamina) || stamina < 10) throw Error("体力不足 10 点，未发送好友乐斗准备请求");
-    const pace = () => this.pacer.paced(Math.max(1600, Number(this.pacer.readGapMs) || 0), () => {});
-    const source = createFriendSource({ api, pace });
-    const input = await source.collect({ accountId, enemyId });
-    if (Number.isSafeInteger(input?.attacker?.user_id)) this.noteSelf(accountId, input.attacker.user_id);
-    return input;
+  // Leave enough of the shared budget for a normal territory prepare + settle.
+  #canPrepare() {
+    const limit = this.pacer?.maxWritesPerMinute || 1;
+    return !this.pacer?.canWrite || this.pacer.canWrite(Math.min(3, limit));
+  }
+
+  async collectWithApi(accountId, enemyId, api, day = chinaDateKey(this.now())) {
+    const runner = this.territories.get(accountId);
+    const check = () => {
+      if (this.stopped || !this.enabledFor(accountId) || this.#cooldownMs() > 0 || this.#paused(accountId))
+        throw new DuelDeferred("胜率预热已暂停");
+      if (day !== chinaDateKey(this.now()) || runner !== this.territories.get(accountId))
+        throw new DuelDeferred("游戏日或账号已变化");
+      const withinLead = (item) => item.enemyId === Number(enemyId) && item.opensAt <= this.now() + this.leadMinutes * 60_000;
+      if (runner && (runner.api !== api || !runner.duelTargets().some(withinLead)))
+        throw new DuelDeferred("候选已变化");
+      if (!this.#canPrepare()) throw new DuelDeferred("写请求额度已用完");
+    };
+    try {
+      check();
+      const stamina = await this.getStamina(api, accountId);
+      if (!Number.isFinite(stamina) || stamina < 10) {
+        const reason = Number.isFinite(stamina) ? "体力不足 10 点" : "暂时无法读取体力";
+        this.pausedAccounts.set(accountId, { until: this.now() + 30_000, reason });
+        throw new DuelDeferred(reason);
+      }
+      const pace = () => this.pacer.paced(Math.max(1600, Number(this.pacer.readGapMs) || 0), () => {
+        check();
+        this.pacer.takeWrite?.();
+      });
+      const source = createFriendSource({ api, pace });
+      const input = await source.collect({ accountId, enemyId });
+      this.noteSelf(accountId, input.attacker.user_id);
+      return input;
+    } catch (error) {
+      if (isRateLimitError(error)) this.pacer?.noteRateLimit?.();
+      throw error;
+    }
+  }
+
+  #paused(accountId) {
+    const pause = this.pausedAccounts.get(accountId);
+    return pause?.until > this.now() ? pause.reason : "";
   }
 
   async getStamina(api, accountId = null) {
@@ -186,9 +244,18 @@ export class DuelService {
     const cached = this.#staminaCache(api);
     if (cached !== null) return cached;
     let res;
-    try { res = await api.get("/qpet/character", {}, { retries: 0, timeoutMs: 12000, label: "读取角色体力" }); }
-    catch { return NaN; }
-    const data = res?.data;
+    try {
+      res = await this.pacer.paced(this.pacer.readGapMs, () => {
+        if (this.stopped || !this.enabledFor(accountId) || this.#cooldownMs() > 0)
+          throw new DuelDeferred("胜率预热已暂停");
+        return api.get("/qpet/character", {}, { retries: 0, timeoutMs: 12000, label: "读取角色体力" });
+      });
+    } catch (error) {
+      if (error instanceof DuelDeferred) throw error;
+      if (isRateLimitError(error)) this.pacer?.noteRateLimit?.();
+      return NaN;
+    }
+    const data = res?.data?.data ?? res?.data ?? res;
     const value = Number(data?.stamina);
     if (accountId && Number.isSafeInteger(Number(data?.user_id))) this.noteSelf(accountId, Number(data.user_id));
     this.#rememberStamina(api, value);
@@ -198,11 +265,11 @@ export class DuelService {
   #staminaCache(api) {
     this._stamina ??= new WeakMap();
     const hit = this._stamina.get(api);
-    if (!hit || Date.now() - hit.at > 2000) return null;
+    if (!hit || this.now() - hit.at > 2000) return null;
     return hit.value;
   }
 
-  #rememberStamina(api, value) { this._stamina.set(api, { at: Date.now(), value }); }
+  #rememberStamina(api, value) { this._stamina.set(api, { at: this.now(), value }); }
 
   /** Resolve the runner's API for an account (TerritoryRunner keeps api private). */
   #apiFor(accountId) {
@@ -228,34 +295,26 @@ export class DuelService {
   async tick() {
     if (!this.enabled || this.stopped || !this.daily) return;
     if (this.#cooldownMs() > 0) { this.lastSummary = "限频冷却中，暂不预热"; return; }
-    if (this.active >= Math.max(1, Number(this.cfg.maxWorkers) || 2)) return;
+    if (this.engineRetryAt > this.now() || this.active >= Math.max(1, Number(this.cfg.maxWorkers) || 2)) return;
     let work;
     try { work = await this.#candidates(); }
     catch (error) { this.lastSummary = "读取候选失败：" + String(error?.message || error).slice(0, 120); return; }
     if (!work?.length) { this.lastSummary = "没有需要预热的对手"; return; }
     const now = this.now();
     const leadMs = this.leadMinutes * 60_000;
+    const canPrepare = this.#canPrepare();
     let started = 0;
-    const seen = new Set();
     for (const item of work) {
-      if (this.stopped || !this.enabled) break;
-      if (this.active >= Math.max(1, Number(this.cfg.maxWorkers) || 2)) break;
-      if (this.#cooldownMs() > 0) break;
+      if (this.stopped || this.active >= Math.max(1, Number(this.cfg.maxWorkers) || 2) || this.#cooldownMs() > 0) break;
       const { accountId, enemyId, opensAt } = item;
-      if (seen.has(`${accountId}|${enemyId}`)) continue;
-      seen.add(`${accountId}|${enemyId}`);
-      // Already ready today: nothing to do.
-      if (this.daily.rate(accountId, enemyId) !== null) continue;
-      const key = `${accountId}|${enemyId}`;
-      if (this.inflight.has(key)) continue;
-      // Only preheat when the open/registration window is within the lead window (or already open
-      // and still usable). Candidates with unknown opensAt are preheated conservatively.
+      if (!this.enabledFor(accountId) || this.#paused(accountId)) continue;
       if (opensAt && now + leadMs < opensAt) continue;
+      const key = `${accountId}|${enemyId}`;
+      if (this.inflight.has(key) || !this.daily.needsEvaluation(accountId, String(enemyId), canPrepare)) continue;
       this.active++;
       this.inflight.add(key);
       started++;
       const p = this.#evaluateOne(accountId, enemyId, item).finally(() => { this.active--; this.inflight.delete(key); });
-      this.pending ??= new Set();
       this.pending.add(p);
       p.finally(() => this.pending?.delete(p));
     }
@@ -266,7 +325,7 @@ export class DuelService {
     const acct = this.accounts.find((a) => a.id === accountId);
     return Promise.resolve()
       .then(() => {
-        if (this.stopped || !this.enabled) return null;
+        if (this.stopped || !this.enabledFor(accountId) || this.#paused(accountId)) return null;
         if (!acct || acct.enabled === false) return null;
         if (!acct.api) return null;
         return this.daily.evaluate(accountId, String(enemyId));
@@ -274,8 +333,10 @@ export class DuelService {
       .then((row) => {
         if (row && row.state === "ready")
           this.#say("info", `${item?.mapId || ""} ${item?.name || ""} → 对手 ${enemyId} 胜率 ${(row.rate * 100).toFixed(1)}%（${row.wins}/${row.trials}）`);
-        else if (row && row.state === "failed")
+        else if (row && row.state === "failed") {
+          if (row.engineUnavailable) this.engineRetryAt = this.now() + 30_000;
           this.#say("warn", `对手 ${enemyId} 胜率未就绪：${row.error || "失败"}`);
+        }
       })
       .catch((error) => this.#say("warn", `预热异常：${String(error?.message || error).slice(0, 140)}`));
   }
@@ -284,14 +345,15 @@ export class DuelService {
   async #candidates() {
     if (typeof this.cfg.collectCandidates === "function") return this.cfg.collectCandidates({ now: this.now() });
     const out = [];
+    const accounts = new Map(this.accounts.map((account) => [account.id, account]));
     for (const [accountId, runner] of this.territories) {
-      const acct = this.accounts.find((a) => a.id === accountId);
+      if (!this.enabledFor(accountId) || this.#paused(accountId)) continue;
+      const acct = accounts.get(accountId);
       if (!acct || acct.enabled === false || !acct.api) continue;
       if (typeof runner.duelTargets !== "function") continue;
       let list = [];
       try { list = runner.duelTargets({ accountId }); } catch { list = []; }
       for (const item of list) out.push(item);
-      if (out.length >= 200) break;
     }
     return out;
   }
@@ -305,33 +367,47 @@ export class DuelService {
     if (t) t.cfg.userId = Number(userId);
   }
 
-  async setControl(partial = {}) {
-    const prev = this.getControl();
-    if (typeof partial.enabled === "boolean") this.cfg.enabled = partial.enabled;
-    if (partial.leadMinutes !== undefined) this.cfg.leadMinutes = Math.min(60, Math.max(0, Number(partial.leadMinutes) || 5));
-    if (partial.maxWorkers !== undefined) this.cfg.maxWorkers = Math.min(4, Math.max(1, Number(partial.maxWorkers) || 2));
-    if (this.controlFile) {
-      try { await writeJsonAtomic(this.controlFile, this.getControl(), 0o600); }
-      catch (error) {
-        this.cfg.enabled = prev.enabled;
-        this.cfg.leadMinutes = prev.leadMinutes;
-        this.cfg.maxWorkers = prev.maxWorkers;
-        throw error;
+  setControl(partial = {}, accountId = null) {
+    const write = this.controlWrites.then(async () => {
+      const control = this.getControl();
+      const accounts = new Map(this.accountEnabled);
+      if (accountId && partial.enabled === null) accounts.delete(accountId);
+      if (typeof partial.enabled === "boolean") {
+        if (accountId) accounts.set(accountId, partial.enabled);
+        else control.enabled = partial.enabled;
       }
-    }
-    if (!this.cfg.enabled) { await this.stop(); return; }
-    this.resume();
+      if (Number.isFinite(partial.leadMinutes)) control.leadMinutes = Math.min(60, Math.max(0, partial.leadMinutes));
+      if (Number.isFinite(partial.maxWorkers)) control.maxWorkers = Math.min(4, Math.max(1, Math.floor(partial.maxWorkers)));
+      if (this.controlFile) {
+        await writeJsonAtomic(this.controlFile, { ...control, accounts: Object.fromEntries(accounts) }, 0o600);
+      }
+      Object.assign(this.cfg, control);
+      this.accountEnabled = accounts;
+      if (this.enabled) this.resume();
+      else await this.stop();
+    });
+    this.controlWrites = write.catch(() => {});
+    return write;
   }
 
-  getControl() {
-    return { enabled: this.enabled, leadMinutes: this.leadMinutes, maxWorkers: Math.max(1, Number(this.cfg.maxWorkers) || 2) };
+  getControl(accountId = null) {
+    return { enabled: this.enabledFor(accountId), leadMinutes: this.leadMinutes, maxWorkers: Math.max(1, Number(this.cfg.maxWorkers) || 2) };
   }
 
   /** Panel-safe status: controls + today's rows (no snapshots/tokens). */
   view(accountId) {
-    if (!this.daily) return { enabled: this.enabled, leadMinutes: this.leadMinutes, status: "unconfigured", rows: [], day: "" };
-    const v = this.daily.view(accountId, undefined);
-    return { ...v, enabled: this.enabled, leadMinutes: this.leadMinutes, active: this.active, summary: this.lastSummary };
+    const enabled = this.enabledFor(accountId);
+    const view = this.daily?.view(accountId) ?? { status: "unconfigured", rows: [], day: "" };
+    const active = [...this.inflight].filter((key) => key.startsWith(`${accountId}|`)).length;
+    let summary = "";
+    if (enabled) {
+      if (this.#cooldownMs() > 0) summary = "限频冷却中，暂不预热";
+      else if (this.engineRetryAt > this.now()) summary = "模拟引擎暂不可用，稍后重试";
+      else if (this.#paused(accountId)) summary = this.#paused(accountId) + "，稍后重试";
+      else if (active) summary = `正在预热 ${active} 个对手`;
+      else if (!this.#canPrepare()) summary = "等待写入额度，优先保障地盘请求";
+    }
+    return { ...view, enabled, leadMinutes: this.leadMinutes, active, summary };
   }
 
   start() {
@@ -395,11 +471,12 @@ export function orderByWinRate(candidates, rateOf) {
  */
 export function filterByWinRate(candidates, cfg, rateOf) {
   if (!cfg?.duelFilterEnabled) return candidates;
-  const min = Math.max(0, Math.min(100, Number(cfg.duelMinRate ?? 50)));
+  // Compare fractions directly. For example, 580 / 1000 * 100 is just below 58 in JS.
+  const min = Math.round(normalizeDuelMinRate(cfg.duelMinRate) * 10) / 1000;
   const out = [];
   for (const item of candidates) {
     const rate = rateOf ? rateOf(item) : null;
-    if (Number.isFinite(rate) && rate * 100 >= min) out.push(item);
+    if (Number.isFinite(rate) && rate >= min && rate <= 1) out.push(item);
   }
   return out;
 }
