@@ -3,7 +3,7 @@ import {computed,nextTick,reactive,ref,watch} from 'vue'
 import {ChartNoAxesColumn,ScrollText,ChevronDown,Search,Inbox,Info} from 'lucide-vue-next'
 import {preview,fmt,type BattleReport,type Duel,type DuelRow,type Territory} from './core'
 
-import {duelCategory,matchReports,rankDuels,rate,reportGroup,reportLabels} from './territoryRecords'
+import {duelCategory,matchDuels,matchReports,rankDuels,rate,reportGroup,reportLabels} from './territoryRecords'
 
 const props=defineProps<{duel?:Duel|null;control:Territory;reports:BattleReport[];loading:boolean}>()
 defineEmits<{toggle:[enabled:boolean]}>()
@@ -37,7 +37,7 @@ function duelStatus(r:DuelRow){
  return {pass:'已达标',below:'未达标',ready:'已就绪',pending:'待计算',failed:'数据异常'}[duelGroup(r)]
 }
 const keyOf=(r:BattleReport)=>r.key||[r.mapName,r.slotName].join('|')
-const duelMatches=computed(()=>duelRows.value.filter(r=>String(r.enemyId).includes(duels.search.trim())))
+const duelMatches=computed(()=>matchDuels(duelRows.value,duels.search))
 const reportMatches=computed(()=>matchReports(props.reports,map.value,battles.search))
 const options=computed(()=>{
  const labels= isDuel.value
@@ -84,10 +84,11 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
  </div>
  <div class="note" v-if="isDuel">
   <span v-if="filtered">最低胜率 <b>{{control.duelMinRate}}%</b>，未就绪或未达标的对手会被跳过</span>
-  <span v-else>{{duel?.enabled?'优先选择胜率高的对手，未就绪的排在最后':'本账号未开启预热，胜率筛选未生效'}}</span>
+  <span v-if="control.smartOrder&&duel?.enabled">智能排序 · 胜率 × 每小时贡献</span>
+  <span v-else-if="!filtered">{{duel?.enabled?'优先选择胜率高的对手，未就绪的排在最后':'本账号未开启预热，胜率筛选未生效'}}</span>
   <el-popover trigger="click" :width="275" placement="bottom">
    <template #reference><button class="link"><Info/>估算说明</button></template>
-   提前 {{duel?.leadMinutes??5}} 分钟获取配置，本地模拟 {{duel?.trials||1000}} 场。同一账号当天跨地图复用结果，胜率仅供参考。取数失败当天不再请求，已取到配置的模拟失败可在本地重算。
+   提前 {{duel?.leadMinutes??5}} 分钟获取配置，本地模拟 {{duel?.trials||1000}} 场。同一账号当天跨地图复用结果，胜率仅供参考。地块为本次运行中当日最后一次巡检看到的位置，占领者可能变化。取数失败当天不再请求，已取到配置的模拟失败可在本地重算。
   </el-popover>
   <span v-if="duel?.summary">{{duel.summary}}</span>
  </div>
@@ -96,7 +97,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
    <button v-for="o in options" :key="o.key" :aria-pressed="query.filter===o.key" @click="query.filter=o.key">{{o.name}} <b>{{o.count}}</b></button>
   </div>
   <div class="tools">
-   <el-input v-model="query.search" :aria-label="isDuel?'搜索对手 ID':'搜索地块或结果'" clearable :prefix-icon="Search" :placeholder="isDuel?'搜索对手 ID':'搜索地块或结果'"/>
+   <el-input v-model="query.search" :aria-label="isDuel?'搜索对手 ID、昵称或地块':'搜索地块或结果'" clearable :prefix-icon="Search" :placeholder="isDuel?'ID / 昵称 / 地块':'搜索地块或结果'"/>
    <select v-if="isDuel" v-model="order" aria-label="排序方式">
     <option value="desc">胜率从高到低</option><option value="asc">胜率从低到高</option><option value="time">最近取样</option>
    </select>
@@ -111,10 +112,13 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
   <template v-else>{{isDuel?(duel?.enabled?'今日暂无已预热对手':'暂无胜率数据'):'暂无战报'}}</template>
  </div>
  <table v-else-if="isDuel" aria-label="乐斗胜率估算">
-  <thead><tr><th>对手 ID</th><th>胜率</th><th>状态</th><th>胜 / 平 / 负</th><th>场次</th><th>取样时间</th></tr></thead>
+  <thead><tr><th>对手 / 最近巡检地块</th><th>胜率</th><th>状态</th><th>胜 / 平 / 负</th><th>场次</th><th>取样时间</th></tr></thead>
   <tbody>
    <tr v-for="r in visibleDuels" :key="r.enemyId" :class="duelGroup(r)">
-    <td class="enemy">{{r.enemyId}}</td>
+    <td class="enemy">
+     <b v-if="r.nickname">{{r.nickname}}</b><span :class="{muted:r.nickname}">{{r.enemyId}}</span>
+     <small v-if="r.locations?.length" :title="r.locations.join('、')">{{r.locations.join('、')}}</small>
+    </td>
     <td class="score">
      <div v-if="rate(r)!==null" class="meter">
       <b>{{(r.rate!*100).toFixed(1)}}%</b>
@@ -186,8 +190,8 @@ select{border:1px solid var(--el-border-color);background:var(--base);border-rad
 table{table-layout:fixed}
 th,td{text-align:left;padding:11px 12px;color:var(--soft);border-color:var(--line)}
 th{background:var(--tint)}
-th:first-child{border-radius:9px 0 0 9px;width:17%}
-th:nth-child(2){width:25%}
+th:first-child{border-radius:9px 0 0 9px;width:23%}
+th:nth-child(2){width:19%}
 th:nth-child(3){width:16%}
 th:nth-child(4){width:16%}
 th:nth-child(5){width:9%}
@@ -195,6 +199,9 @@ th:last-child{text-align:right;border-radius:0 9px 9px 0}
 td.time{text-align:right}
 tr:hover td,.summary:not(:disabled):hover{background:var(--tint)}
 .enemy,.record strong,.location b{color:var(--ink);font-weight:600}
+.enemy .muted{display:inline-block;margin-left:6px}
+.enemy .muted,.enemy small{font-size:12px;color:var(--soft);font-weight:400}
+.enemy small{display:block;margin-top:3px}
 .enemy,.record{white-space:normal;overflow-wrap:anywhere}
 .meter{gap:12px}
 .meter b{min-width:56px;color:var(--tone)}

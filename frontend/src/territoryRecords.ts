@@ -13,6 +13,13 @@ export function duelCategory(row:DuelRow,minPercent:number|null){
  return score>=Math.round(minPercent*10)/1000?'pass':'below'
 }
 
+export function matchDuels(rows:DuelRow[],query:string){
+ const term=query.trim().toLowerCase()
+ if(!term)return rows
+ return rows.filter(r=>String(r.enemyId).includes(term)||r.nickname?.toLowerCase().includes(term)||
+  r.locations?.some(place=>place.toLowerCase().includes(term)))
+}
+
 export function rankDuels(rows:DuelRow[],order:string){
  return [...rows].sort((a,b)=>{
   if(order==='time')return (b.snapshotAt||0)-(a.snapshotAt||0)

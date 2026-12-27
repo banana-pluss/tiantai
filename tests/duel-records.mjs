@@ -1,7 +1,14 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {filterByWinRate} from "../backend/src/duel-preheat.js";
-import {duelCategory,matchReports,rankDuels,reportGroup} from "../frontend/src/territoryRecords.ts";
+import {duelCategory,matchDuels,matchReports,rankDuels,reportGroup} from "../frontend/src/territoryRecords.ts";
+
+test("searches IDs, nicknames and every known location without dropping unlabelled rows",()=>{
+  const rows=[{enemyId:"001",nickname:"Cloud",locations:["东 · 树屋","西 · 码头"]},{enemyId:"123"}];
+  assert.equal(matchDuels(rows," "),rows);
+  for(const term of ["云","cloud"," 码头","001","东"])assert.deepEqual(matchDuels(rows,term),term==="云"?[]:[rows[0]]);
+  assert.deepEqual(matchDuels(rows,"23"),[rows[1]]);
+});
 
 const ready=(wins)=>({state:"ready",rate:wins/1000});
 test("the panel's pass label matches the saved threshold used for territory actions",()=>{

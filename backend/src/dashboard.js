@@ -333,6 +333,8 @@ export class Dashboard {
           farmEnabled: payload.farmControl ? payload.farmControl.enabled !== false : true,
           farmStats: payload.farm.stats || {},
           territoryStats: payload.territory.stats || {},
+          territoryHoldings: payload.mode === "ready" ? holdings ?? null : null,
+          attacksRemaining: payload.mode === "ready" ? tj?.detail?.attacksRemaining ?? null : null,
           territoryHeld: held ? [held.mapName, held.slotName].filter(Boolean).join(" · ") : "",
           territoryMode: !territory ? null : !territory.maps.some(m => m.selected) ? "paused" : territory.autoRegister ? "auto" : "watch",
           notifyEnabled: payload.notificationControl?.enabled,
@@ -859,6 +861,10 @@ export class Dashboard {
         return;
       }
       if (url.pathname === "/api/territory/control" || url.pathname === "/api/farm/control") {
+        if (this.preview) {
+          this.json(response, 403, { error: "只读预览，无法修改账号设置" });
+          return;
+        }
         if (method !== "POST") {
           this.json(response, 405, { error: "method not allowed" });
           return;

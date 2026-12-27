@@ -125,7 +125,10 @@ export class DuelService {
     const runner = this.territories.get(accountId);
     if (runner) {
       runner.lastOverview = null;
+      runner.holdings = null;
       runner.lastDetail.clear();
+      runner.opponentLabels?.clear();
+      for (const entry of Object.values(runner.endpointCache || {})) entry.ok = false;
       delete runner.cfg.userId;
       this._stamina?.delete(runner.api);
     }
@@ -407,7 +410,8 @@ export class DuelService {
       else if (active) summary = `正在预热 ${active} 个对手`;
       else if (!this.#canPrepare()) summary = "等待写入额度，优先保障地盘请求";
     }
-    return { ...view, enabled, leadMinutes: this.leadMinutes, active, summary };
+    const rows = this.territories.get(accountId)?.describeOpponents?.(view.rows) ?? view.rows;
+    return { ...view, rows, enabled, leadMinutes: this.leadMinutes, active, summary };
   }
 
   start() {

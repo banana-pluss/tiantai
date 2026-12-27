@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { farmSettings, territorySettings } from "../frontend/src/controlSettings.ts";
 import { hashPassword } from "../backend/src/users.js";
 
 test("account-specific preheat, permissions and fractional territory settings survive restart", async () => {
@@ -65,7 +66,9 @@ test("account-specific preheat, permissions and fractional territory settings su
     await api(control + "a", { enabled: false, maxWorkers: 4 }, 403);
     assert.equal((await api(control + "a", { enabled: false })).duel.enabled, false);
     assert.equal((await api(control + "b")).duel.enabled, true);
-    const patch = { slugs: ["happy_town"], duelFilterEnabled: true, duelMinRate: 62.5 };
+    const patch = { slugs: ["happy_town"], smartOrder: true, duelFilterEnabled: true, duelMinRate: 62.5 };
+    await api("territory/control?account=c", patch, 404);
+    await api("farm/control?account=c", {enabled:true}, 404);
     assert.equal((await api(territory, patch)).control.duelMinRate, 62.5);
     await stop();
     await start();
@@ -73,9 +76,22 @@ test("account-specific preheat, permissions and fractional territory settings su
     assert.equal(a.duel.enabled, false);
     assert.equal(a.duel.leadMinutes, 0);
     assert.equal(b.duel.enabled, true);
+    assert.equal(a.territoryControl.smartOrder, true);
+    assert.equal(b.territoryControl.smartOrder, false);
     assert.equal(a.territoryControl.duelFilterEnabled, true);
     assert.equal(a.territoryControl.duelMinRate, 62.5);
     assert.equal(b.territoryControl.duelFilterEnabled, false);
+    const farm = farmSettings({...a.farmControl, enabled:true, secret:"not copied"});
+    assert.ok(!("enabled" in farm || "crops" in farm || "secret" in farm));
+    await api("farm/control?account=b", {enabled:false});
+    assert.equal((await api("farm/control?account=b", farm)).control.enabled, false);
+    const land = territorySettings({...a.territoryControl, writeGapMs:12345, secret:"not copied"});
+    assert.ok(!("writeGapMs" in land || "secret" in land));
+    assert.deepEqual(land.slugs, ["happy_town"]);
+    const copied = (await api("territory/control?account=b", land)).control;
+    assert.equal(copied.smartOrder, true);
+    assert.equal(copied.duelMinRate, 62.5);
+    assert.equal((await api(control + "b")).duel.enabled, true);
     assert.equal((await api(territory, { ...patch, duelMinRate: 0 })).control.duelMinRate, 0);
   } finally {
     await stop();

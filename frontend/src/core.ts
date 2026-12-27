@@ -14,7 +14,7 @@ export interface Account {
  exitSummary?:string
  id:string;name:string;username:string;ownerName?:string;ownerId?:string;tokenExpiresAt?:string;mode:string;modeText:string
  farmEnabled:boolean;farmStats:Numbers;territoryStats:Numbers;territorySummary:string
- territoryHeld?:string
+ territoryHeld?:string;territoryHoldings?:Holdings|null;attacksRemaining?:number|null
  territoryMode?:'paused'|'auto'|'watch'|null;notifyEnabled?:boolean
  signin?:Pick<Sign,'enabled'|'busy'|'ready'|'signed'|'progress'|'message'>
  boss?:{enabled:boolean;busy:boolean;ready:boolean;resting:boolean;needsReview:boolean;checking:boolean;
@@ -27,10 +27,10 @@ interface TeamSummary {members:number;teams:number;running:boolean;review:boolea
 export interface Overview extends Base {accounts:Account[];furnace?:TeamSummary;lukeRaid?:TeamSummary}
 export interface Crop {id:string;name:string}
 export interface Farm {enabled:boolean;crop:Crop;eveningCrop:Crop;crops:Crop[];eveningStartMinutes:number;doubleBeforeHarvest:boolean;accelerateAfterPlant:boolean;christmasPlanEnabled:boolean;harvestWaitMaxSeconds:number;doubleHarvestWaitMaxSeconds:number}
-export interface Territory {maps:{name:string;slug:string;selected:boolean}[];autoRegister:boolean;skipAttackWhenHasTerritory:boolean;contributionFilterEnabled:boolean;contributionMin:number;duelFilterEnabled:boolean;duelMinRate:number;restEnabled:boolean;openHourStart:number;openHourEnd:number;readGapMs:number;writeGapMs:number;detailTtlMs:number;maxWritesPerMinute:number;supplyEnabled:boolean;supplyMaxAttempts:number}
+export interface Territory {maps:{name:string;slug:string;selected:boolean}[];autoRegister:boolean;skipAttackWhenHasTerritory:boolean;contributionFilterEnabled:boolean;contributionMin:number;smartOrder:boolean;duelFilterEnabled:boolean;duelMinRate:number;restEnabled:boolean;openHourStart:number;openHourEnd:number;readGapMs:number;writeGapMs:number;detailTtlMs:number;maxWritesPerMinute:number;supplyEnabled:boolean;supplyMaxAttempts:number}
 export interface Profile {id:string;name:string;webhook:string;keyword:string;label:string;hasSecret?:boolean}
 export interface Notify {enabled:boolean;profileId:string;profiles:Profile[];keyword:string;label:string}
-export interface DuelRow {enemyId:string;retryable?:boolean;state:'ready'|'pending'|'fetching'|'failed';wins?:number;draws?:number;losses?:number;trials:number;rate?:number;snapshotAt?:number;simulatedAt?:number;error?:string}
+export interface DuelRow {enemyId:string;nickname?:string;locations?:string[];retryable?:boolean;state:'ready'|'pending'|'fetching'|'failed';wins?:number;draws?:number;losses?:number;trials:number;rate?:number;snapshotAt?:number;simulatedAt?:number;error?:string}
 export interface Duel {enabled:boolean;leadMinutes:number;status:string;rows:DuelRow[];day:string;engineVersion?:string;trials?:number;summary?:string;active?:number}
 export interface BattleStep {at:number;rank?:number|null;status:string;detail:string}
 export interface BattleReport extends BattleStep {key?:string;mapName:string;slotName:string;final:boolean;tone:string;steps?:BattleStep[]}

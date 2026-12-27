@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import {computed} from 'vue'
+import {computed,ref} from 'vue'
 import {Flag, ScrollText, NotebookText, Timer, Swords, Ticket, CircleCheck, Zap, Clock3, Coins, MapPin, Radio} from 'lucide-vue-next'
 import {accounts,fmt,go,online,type Detail,type Job} from './core'
+import TerritoryAccounts from './TerritoryAccounts.vue'
 import TerritoryScene from './TerritoryScene.vue'
 
 const props=defineProps<{data:Detail;job?:Job}>()
@@ -10,6 +11,7 @@ const holdings=computed(()=>props.job?.detail?.holdings)
 const stale=computed(()=>holdings.value?.stale||!!online.value||props.data.mode!=='ready')
 const plots=computed(()=>holdings.value?.plots||[])
 const held=computed(()=>plots.value.length>0&&!stale.value)
+const expanded=ref(false)
 const owners=computed(()=>online.value?[]:accounts.value.filter(a=>
  a.territoryHeld&&(a.id!==props.data.account||held.value)
 ))
@@ -73,13 +75,16 @@ const clock=(at:number)=>new Date(at).toLocaleTimeString('zh-CN',{timeZone:'Asia
  <div class="totals">
   <div v-for="m in metrics" :key="m.title"><span><component :is="m.icon"/>{{m.title}}</span><b>{{m.value}}</b></div>
  </div>
- <div v-if="owners.length&&accounts.length>1" class="holders">
-  <small>已占领账号 · {{owners.length}}</small>
-  <div class="choices">
+ <div v-if="accounts.length>1" class="holders">
+  <button class="link" :aria-expanded="expanded" @click="expanded=!expanded">{{expanded?'收起总览':'多账号总览'}} · {{accounts.length}}</button>
+  <small v-if="owners.length&&!expanded">已占领账号 · {{owners.length}}</small>
+  <div v-if="owners.length&&!expanded" class="choices">
    <button v-for="a in owners" :key="a.id" :aria-pressed="a.id===data.account" :title="a.name+' · '+a.id+' · '+a.territoryHeld"
     @click="a.id!==data.account&&go('territory',a.id)"><Flag/>{{a.name}}<span>{{a.territoryHeld}}</span></button>
   </div>
+  <slot/>
  </div>
+ <TerritoryAccounts v-if="expanded" :current="data.account"/>
 </section>
 </template>
 
@@ -111,14 +116,16 @@ const clock=(at:number)=>new Date(at).toLocaleTimeString('zh-CN',{timeZone:'Asia
 .totals b{display:block;font-size:22px;margin-top:5px;line-height:1.15}
 .totals svg,.totals>div:first-child b{color:var(--brand)}
 .holders{gap:14px;min-width:0;margin-top:18px;border-top:1px solid var(--line);padding-top:15px}
-.holders small{flex:none}
+.holders small,.holders>.link{flex:none}
+.holders :deep(.copy-launch){margin-left:auto}
+.choices{min-width:0}
 .choices{gap:8px;flex-wrap:wrap;max-height:92px;overflow:auto;scrollbar-width:thin;padding:3px}
 .choices button{border:1px solid var(--line);border-radius:9px;gap:6px;padding:8px 11px;font-weight:600;font-size:13px;overflow-wrap:anywhere;text-align:left;max-width:100%}
 .choices span{color:var(--soft);font-weight:400}
 .choices button:hover,.choices [aria-pressed=true]{background:color-mix(in srgb,var(--green) 7%,var(--base));border-color:color-mix(in srgb,var(--green) 38%,var(--base))}
 .choices svg{color:var(--green)}
 @media(max-width:900px){
- .holders{display:block}.choices{margin-top:5px}
+ .holders{flex-wrap:wrap;gap:10px}.choices{order:3;width:100%}
  .caption{padding:18px;max-width:76%}
  .totals>div{padding-left:12px}
 }

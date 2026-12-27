@@ -204,7 +204,39 @@ console.log("PASS actual direct and lottery writes respect gates, switches, thre
   await runner.runOnce();
   assert.equal(runner.lastError, "");
   assert.deepEqual(writes, [["/qpet/territory/prepare",3]]);
+  const opponent = duel.view("acc1").rows.find(r => String(r.enemyId) === "101");
+  assert.equal(opponent.nickname, "敌101");
+  assert.deepEqual(opponent.locations, ["开心小镇 · 格3"]);
+  assert.equal(opponent.occupier, undefined);
+  slots[2] = slot(3, 888);
+  runner.state.lastFetchAt.happy_town = 0;
+  await runner.runOnce();
+  assert.deepEqual(duel.view("acc1").rows.find(r => String(r.enemyId) === "101").locations, ["开心小镇 · 格3"]);
+  runner.lastOverview.day = "2000-01-01";
+  assert.equal(duel.view("acc1").rows.find(r => String(r.enemyId) === "101").nickname, undefined);
   await duel.stop();
   console.log("PASS end-to-end preheat and filter follow the current occupant, not the slot id");
+}
+for (const [smartOrder,enabled,expected] of [[false,true,[1,2,5]], [true,true,[3,1,4]], [true,false,[1,2,3]]]) {
+  const runner = makeRunner({autoRegister:true, maxDetailsPerTick:2, writeGapMs:0, maxWritesPerTick:3,
+    maps:[{slug:"happy_town",name:"开心小镇"},{slug:"sunshine_beach",name:"阳光海岸"}]});
+  assert.equal(runner.getControl().smartOrder,false);
+  runner.applyControl({smartOrder});
+  const rates = {101:0.95,103:0.7,104:1};
+  const writes = [], reads = [];
+  runner.setDuel({enabled,rate(_,id){reads.push(id);return rates[id]??null}}, "acc1");
+  runner.api.get = async path => {
+    if (path.endsWith("/maps")) return {maps:[],attacksRemaining:5};
+    if (path.endsWith("/map/happy_town")) return {slots:[slot(1,101),slot(2,102)]};
+    if (path.endsWith("/map/sunshine_beach")) return {slots:[
+      slot(3,103,{coinsPerHour:160}),slot(4,101),slot(5,104,{coinsPerHour:undefined})]};
+    return {};
+  };
+  runner.api.request = async (_,path,{body})=>{writes.push(body.slotId);return {}};
+  await runner.runOnce();
+  assert.equal(runner.lastError,"");
+  assert.deepEqual(writes,expected);
+  assert.equal(reads.length,enabled?4:0);
+  assert.deepEqual(runner.describeOpponents([{enemyId:"101"}])[0].locations,["开心小镇 · 格1","阳光海岸 · 格4"]);
 }
 console.log("ALL duel-territory tests passed");

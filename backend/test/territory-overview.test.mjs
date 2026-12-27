@@ -59,6 +59,20 @@ test("distinguish a confirmed empty list, zero attacks, and missing or invalid p
   }
 });
 
+test("a direct list of owned plots pauses writes and preheat just like a named list",async()=>{
+  const owned=[{map_id:22,slot_name:"珊瑚湾"}];
+  for(const personal of [owned,{data:owned},{data:{data:owned}},{mine:owned}]){
+    const {runner,reads}=fixture(personal,5);
+    runner.applyControl({autoRegister:true,skipAttackWhenHasTerritory:true});
+    await runner.runOnce();
+    assert.equal(runner.lastError,"");
+    assert.equal(runner.getStatus().summary,"已有地盘：阳光海岸 - 珊瑚湾");
+    assert.deepEqual(runner.lastOverview.mineList,owned);
+    assert.equal(reads.length,3);
+    assert.deepEqual(runner.duelTargets(),[]);
+  }
+});
+
 test("account shortcuts respect ownership, account state and stale personal data",async()=>{
   const {runner}=fixture({data:[{map_id:"happy_town",slotId:9}]});
   await runner.runOnce();
@@ -66,6 +80,9 @@ test("account shortcuts respect ownership, account state and stale personal data
   const dashboard=new Dashboard({accounts:[acct("u","ready"),acct("other","ready"),acct("u","disabled")]});
   const view=()=>dashboard.overviewPayload({id:"u",role:"user"}).accounts.map(a=>a.territoryHeld);
   assert.deepEqual(view(),["开心小镇 · 地块 #9",""]);
+  const accounts=dashboard.overviewPayload({id:"u",role:"user"}).accounts;
+  assert.deepEqual(accounts.map(a=>a.territoryHoldings),[runner.getStatus().holdings,null]);
+  assert.deepEqual(accounts.map(a=>a.attacksRemaining),[runner.getStatus().attacksRemaining,null]);
   runner.holdings.checkedAt-=120000;
   assert.equal(runner.getStatus().holdings.stale,true);
   assert.deepEqual(view(),["",""]);

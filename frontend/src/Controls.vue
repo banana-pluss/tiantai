@@ -2,6 +2,8 @@
 import {computed,ref,watch} from 'vue'
 import {Leaf,Settings2,Wallet,Pause,Play,Save} from 'lucide-vue-next'
 import {page,fmt,preview,query,request,run,busy,refresh,online,type Detail,type Numbers,type Farm,type Territory} from './core'
+import {farmSettings,territorySettings} from './controlSettings'
+import CopySettings from './CopySettings.vue'
 import TerritoryOverview from './TerritoryOverview.vue'
 import TerritoryPatrol from './TerritoryPatrol.vue'
 import TerritoryRecords from './TerritoryRecords.vue'
@@ -42,8 +44,7 @@ const heldMaps=computed(()=>{
 const records=ref<InstanceType<typeof TerritoryRecords>>()
 const q=query(props.data.account)
 function farm(toggle=false){
- const {crops:_,enabled,crop,eveningCrop,...other}=f.value
- const patch=toggle?{enabled:!power.value}:{...other,crop:{id:crop.id},eveningCrop:{id:eveningCrop.id}}
+ const patch=toggle?{enabled:!power.value}:farmSettings(f.value)
  run('farm',async()=>{
   const r=await request<{control:Farm}>('farm/control'+q,patch)
   if(!toggle){f.value=copy(r.control);fDirty.value=false}
@@ -52,8 +53,7 @@ function farm(toggle=false){
 }
 function territory(){
  run('territory',async()=>{
-  const {maps,writeGapMs,...other}=t.value
-  const r=await request<{control:Territory}>('territory/control'+q,{...other,slugs:slugs.value})
+  const r=await request<{control:Territory}>('territory/control'+q,territorySettings(t.value))
   t.value=copy(r.control);tDirty.value=false
   await refresh()
  },'抢地盘设置已保存')
@@ -72,7 +72,8 @@ function territory(){
  <div v-for="(name,key) in income" :key="key"><small>{{name}}</small><strong>{{signed((data.farm.profit?.[key]||0)*(key==='harvestIncome'?1:-1))}}</strong></div>
  <div><small>昨日净收益</small><strong>{{signed(net(data.farm.yesterdayProfit))}}</strong></div>
 </div></section>
-<section class="panel"><h2><Settings2/>种植设置</h2>
+<section class="panel"><div class="head"><h2><Settings2/>种植设置</h2>
+ <CopySettings :data="data" :dirty="tDirty||fDirty"/></div>
  <div class="grid">
  <label v-for="key in (['crop','eveningCrop'] as const)" :key="key">{{key==='crop'?'补种作物':'晚间补种作物'}}<el-select v-model="f[key].id" filterable @change="fDirty=true"><el-option v-for="c in crops" :key="c.id" :value="c.id" :label="(c.name||c.id)+' · '+c.id"/></el-select></label>
  <label>晚间补种开始<input class="field" v-model="evening" type="time"/></label>
@@ -83,7 +84,9 @@ function territory(){
 </section>
 </template>
 <template v-else>
-<TerritoryOverview :data="data" :job="job" @reports="records?.showReports()"/>
+<TerritoryOverview :data="data" :job="job" @reports="records?.showReports()">
+ <CopySettings :data="data" :dirty="tDirty||fDirty"/>
+</TerritoryOverview>
 <TerritoryPatrol :draft="t" :held-maps="heldMaps" :count="slugs.length" :dirty="tDirty" :preheat="!!duel?.enabled"
  @change="tDirty=true" @save="territory"/>
 <TerritoryRecords ref="records" :duel="duel" :control="data.territoryControl" :reports="data.territory.results"

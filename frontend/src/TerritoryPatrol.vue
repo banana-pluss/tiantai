@@ -64,6 +64,10 @@ function selectAll(){
    </div>
   </div>
  </div>
+ <div class="rule smart">
+  <el-switch v-model="draft.smartOrder" active-text="智能排序" aria-label="智能排序" :disabled="preview" @change="emit('change')"/>
+  <small>同轮候选按胜率 × 每小时贡献从高到低排列，缺少数据的排在后面。<b v-if="draft.smartOrder&&!preheat">需开启下方胜率预热才会生效。</b></small>
+ </div>
  <details class="advanced">
   <summary><SlidersHorizontal/>请求频率与缓存<ChevronDown/></summary>
   <div class="grid">
@@ -96,6 +100,8 @@ function selectAll(){
 .claimed svg{width:11px;height:11px;fill:currentColor}
 .settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:36px}
 .rule{min-height:55px;padding:8px 0;gap:6px;flex-wrap:wrap;justify-content:space-between;border-top:1px solid var(--line)}
+.rule.smart{justify-content:flex-start;column-gap:20px}
+.smart b{color:var(--brand)}
 .rule :deep(.el-switch__label){font-size:13px;color:var(--ink)}
 .rule :deep(.el-switch__core){min-width:34px}
 .value{gap:7px;margin-left:auto}

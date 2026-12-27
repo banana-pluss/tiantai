@@ -23,12 +23,17 @@ export const ALL_MAPS = [
   { name: "九天仙域", slug: "celestial_realm" },
 ];
 
-// The dashboard only needs labels and rates from the personal list, never the raw game response.
-function personalHoldings(payload, maps, checkedAt) {
+function personalRows(payload) {
   const body = payload?.data ?? payload;
   const data = body?.data ?? body;
   const rows = Array.isArray(data) ? data : [data?.mine, data?.list].find(Array.isArray);
-  if (!rows || [payload,body,data].some(part => part?.error || part?.success === false || part?.ok === false)) return null;
+  if ([payload, body, data].some(part => part?.error || part?.success === false || part?.ok === false)) return null;
+  return rows ?? null;
+}
+
+// The dashboard only needs labels and rates from the personal list, never the raw game response.
+function personalHoldings(rows, maps, checkedAt) {
+  if (!rows) return null;
   const label = (...values) => values.find(v => typeof v === "string" && v.trim())?.trim().slice(0, 80) || "";
   const plots = [];
   for (const row of rows) {
@@ -97,6 +102,7 @@ export class TerritoryRunner {
       skipAttackWhenHasTerritory: true,
       contributionFilterEnabled: true,
       contributionMin: 90,
+      smartOrder: false,
       duelFilterEnabled: false,
       duelMinRate: 50,
       restEnabled: true,
@@ -130,6 +136,7 @@ export class TerritoryRunner {
       logs: { at: 0, ok: false, value: null },
     };
     this.lastDetail = new Map();
+    this.opponentLabels = new Map();
     this.windowClosedPauseUntil = 0;
     this.lastWriteAt = 0;
     this.staminaCache = { value: 0, at: 0 };
@@ -173,18 +180,59 @@ export class TerritoryRunner {
     return result;
   }
 
-  // A single same-day lookup per occupant for both filtering and stable ordering.
-  #duelCandidates(picked) {
+  // Keep the last observed labels when ownership changes. Never store the raw occupier.
+  #rememberOpponents() {
+    const labels = new Map();
+    for (const map of this.#configuredMaps()) {
+      const slug = this.#resolveSlug(map, this.lastOverview.maps || []);
+      const slots = this.lastDetail.get(slug)?.slots;
+      if (!Array.isArray(slots)) continue;
+      for (const slot of slots) {
+        const id = occupantId(slot);
+        if (id == null) continue;
+        const key = String(id);
+        const label = labels.get(key) || { nickname: "", locations: [] };
+        label.nickname ||= this.#ownerName(slot);
+        const location = [map.name || slug, this.#slotName(slot).slice(0, 80)].filter(Boolean).join(" · ");
+        if (location && !label.locations.includes(location)) label.locations.push(location);
+        labels.set(key, label);
+      }
+    }
+    for (const [id,label] of labels) {
+      this.opponentLabels.delete(id);
+      this.opponentLabels.set(id, label);
+    }
+    while (this.opponentLabels.size > 2000) this.opponentLabels.delete(this.opponentLabels.keys().next().value);
+  }
+
+  describeOpponents(rows) {
+    if (!rows.length || this.lastOverview?.day !== chinaDateKey(this.nowMs())) return rows;
+    return rows.map(row => ({ ...row, ...this.opponentLabels.get(String(row.enemyId)) }));
+  }
+
+  // Read each opponent's daily rate once, after all ordinary eligibility gates.
+  #attackQueue(groups) {
     const { duel, duelAccountId: accountId } = this;
-    if (!accountId || !(duel?.enabledFor?.(accountId) ?? duel?.enabled)) return picked;
+    if (!accountId || !(duel?.enabledFor?.(accountId) ?? duel?.enabled)) return groups.flat();
     const rates = new Map();
-    const rateOf = (slot) => {
+    const rateOf = ({ slot }) => {
       const id = occupantId(slot);
       if (id == null) return null;
       if (!rates.has(id)) rates.set(id, duel.rate(accountId, String(id)));
       return rates.get(id);
     };
-    return orderByWinRate(filterByWinRate(picked, this.cfg, rateOf), rateOf);
+    const eligible = groups.map(group => filterByWinRate(group, this.cfg, rateOf));
+    if (!this.cfg.smartOrder) return eligible.flatMap(group => orderByWinRate(group, rateOf));
+    // Compare only maps fetched together. Missing yield follows complete scores,
+    // then unknown rates. Stable ties retain the original inspection order.
+    return eligible.flat().map(item => {
+      const { slot } = item;
+      const rate = rateOf(item);
+      const hourly = Number(slot.coinsPerHour ?? slot.contributionPerHour ?? slot.contribution_per_hour ?? NaN);
+      const known = Number.isFinite(rate);
+      const complete = known && Number.isFinite(hourly) && hourly >= 0;
+      return { item, tier: complete ? 2 : known ? 1 : 0, score: complete ? rate * hourly : known ? rate : 0 };
+    }).sort((a,b) => b.tier - a.tier || b.score - a.score).map(entry => entry.item);
   }
 
   get state() { return this.store.get("territory"); }
@@ -197,6 +245,7 @@ export class TerritoryRunner {
       skipAttackWhenHasTerritory: this.cfg.skipAttackWhenHasTerritory !== false,
       contributionFilterEnabled: this.cfg.contributionFilterEnabled !== false,
       contributionMin: Number(this.cfg.contributionMin ?? 90),
+      smartOrder: this.cfg.smartOrder === true,
       duelFilterEnabled: this.cfg.duelFilterEnabled === true,
       duelMinRate: Number(this.cfg.duelMinRate ?? 50),
       restEnabled: this.cfg.restEnabled !== false,
@@ -215,7 +264,7 @@ export class TerritoryRunner {
     if (Array.isArray(partial.maps)) this.cfg.maps = partial.maps.map((item) => ({ name: item.name, slug: item.slug }));
     const keys = [
       "autoRegister", "skipAttackWhenHasTerritory", "contributionFilterEnabled",
-      "contributionMin", "duelFilterEnabled", "duelMinRate", "restEnabled", "openHourStart", "openHourEnd",
+      "contributionMin", "smartOrder", "duelFilterEnabled", "duelMinRate", "restEnabled", "openHourStart", "openHourEnd",
       "writeGapMs", "readGapMs", "detailTtlMs", "maxWritesPerMinute", "supplyEnabled", "supplyMaxAttempts",
     ];
     for (const key of keys) {
@@ -279,7 +328,10 @@ export class TerritoryRunner {
         return Math.max(1000, this.cfg.scanIntervalMs - (Date.now() - started));
       }
       const today = chinaDateKey(this.nowMs());
-      if (this.lastOverview?.day && this.lastOverview.day !== today) this.lastDetail.clear();
+      if (this.lastOverview?.day && this.lastOverview.day !== today) {
+        this.lastDetail.clear();
+        this.opponentLabels.clear();
+      }
       this.lastOverview = { day: today, mineList: overview.mine, attacksRemaining: overview.attacksRemaining, maps: overview.maps };
       if (Number.isFinite(overview.attacksRemaining) &&
           (this.state.attacksRemaining !== overview.attacksRemaining || this.state.attacksRemainingDate !== today)) {
@@ -292,8 +344,8 @@ export class TerritoryRunner {
       await this.#resolvePendingRounds();
       const own = (overview.mine || [])[0] || null;
       if (own && this.cfg.skipAttackWhenHasTerritory !== false) {
-        const ownMap = own.mapName || own.map_name || own.map || "";
-        this.lastSummary = `已有地盘：${ownMap}${own.slotName ? ` - ${own.slotName}` : ""}`;
+        const plot = this.holdings?.plots[0] || own;
+        this.lastSummary = "已有地盘：" + [plot.mapName || plot.map_name, plot.slotName || plot.slot_name].filter(Boolean).join(" - ");
         if (this.state.errorStreak) this.store.update((state) => { state.territory.errorStreak = 0; });
         this.lastError = "";
         return Math.max(1000, this.cfg.scanIntervalMs - (Date.now() - started));
@@ -309,6 +361,7 @@ export class TerritoryRunner {
         return Math.min(60_000, Math.max(1000, this.#nextResumeAt() - Date.now()));
       }
       const detailResults = await this.#fetchDetails(overview.maps);
+      if (detailResults.length && this.duel) this.#rememberOpponents();
       const backoffAfterDetails = this.#cooldownLeft();
       if (backoffAfterDetails > 0) {
         this.lastSummary = `限频冷却中：${Math.ceil(backoffAfterDetails / 1000)}s 后继续`;
@@ -316,7 +369,7 @@ export class TerritoryRunner {
       }
       let registered = 0;
       let candidates = 0;
-      let filtered = 0;
+      const groups = [];
       let checked = 0;
       let writes = 0;
 
@@ -329,29 +382,26 @@ export class TerritoryRunner {
         candidates += picked.length;
         this.logger.debug("territory", `${map} 候选 ${picked.length}/${slots.length}`);
         if (!this.cfg.autoRegister) continue;
-        // Optional win-rate filter, then ordering; both apply only to candidates that already
-        // passed every gate above and only when the duel service is enabled.
-        const usable = this.#duelCandidates(picked);
-        filtered += picked.length - usable.length;
-        if (usable.length !== picked.length)
-          this.logger.debug("territory", `${map} 胜率筛选 ${usable.length}/${picked.length}（最低 ${Number(this.cfg.duelMinRate ?? 50)}%）`);
-        for (const slot of usable) {
-          if (writes >= this.cfg.maxWritesPerTick) break;
-          if (this.windowClosedPauseUntil > this.nowMs()) {
-            this.logger.debug("territory", `报名窗口关闭冷却中，跳过本拍剩余报名（剩 ${Math.round((this.windowClosedPauseUntil - this.nowMs()) / 1000)}s）`);
-            break;
-          }
-          if (this.#slotBlocked(slot)) continue;
-          const lottery = isLotterySlot(detail, slot);
-          const outcome = lottery
-            ? await this.#register(slot, detail, map, slug)
-            : await this.#attack(slot, detail, map, slug);
-          if (outcome.skipped) continue;
-          writes += 1;
-          if (outcome.ok) registered += 1;
-          if (outcome.windowClosed || this.#cooldownLeft() > 0 || this.windowClosedPauseUntil > this.nowMs()) break;
+        groups.push(picked.map(slot => ({ slot, detail, map, slug })));
+      }
+      const queue = this.#attackQueue(groups);
+      const filtered = this.cfg.autoRegister ? candidates - queue.length : 0;
+      for (const { slot, detail, map, slug } of queue) {
+        if (!this.cfg.autoRegister || writes >= this.cfg.maxWritesPerTick) break;
+        if (this.windowClosedPauseUntil > this.nowMs()) {
+          this.logger.debug("territory", `报名窗口关闭冷却中，跳过本拍剩余报名（剩 ${Math.round((this.windowClosedPauseUntil - this.nowMs()) / 1000)}s）`);
+          break;
         }
-        if (this.#cooldownLeft() > 0) break;
+        if (this.#slotBlocked(slot)) continue;
+        // Earlier writes can consume the remaining time in a lottery window.
+        if (!eligibleSlot(slot, { cfg: this.cfg, now: this.nowMs(), attacked: this.state.attackedSlots || [] })) continue;
+        const outcome = isLotterySlot(detail, slot)
+          ? await this.#register(slot, detail, map, slug)
+          : await this.#attack(slot, detail, map, slug);
+        if (outcome.skipped) continue;
+        writes += 1;
+        if (outcome.ok) registered += 1;
+        if (outcome.windowClosed || this.#cooldownLeft() > 0 || this.windowClosedPauseUntil > this.nowMs()) break;
       }
 
       // 本拍写操作结束后再结算一次待抽签轮次
@@ -463,7 +513,8 @@ export class TerritoryRunner {
     };
     const [mapsRes, myRes, logsRes] = await Promise.all(specs.map(fetchOne));
     const maps = findByKeys(mapsRes, ["maps", "list"]) || [];
-    const mine = findByKeys(myRes, ["mine", "list"]) || [];
+    const rows = personalRows(myRes);
+    const mine = rows ?? findByKeys(myRes, ["mine", "list"]) ?? [];
     const logs = findByKeys(logsRes, ["logs", "records"]) || [];
     const attacksRemainingRaw = findByKeys(mapsRes, ["attacksRemaining", "attacks_remaining", "attacksLeft"]);
     const attacksRemaining = attacksRemainingRaw === undefined || attacksRemainingRaw === null || attacksRemainingRaw === ""
@@ -479,7 +530,7 @@ export class TerritoryRunner {
       attacksRemaining: Number.isFinite(attacksRemaining) ? attacksRemaining : NaN,
       logIdFloor,
     };
-    this.holdings = personalHoldings(myRes, overview.maps, this.endpointCache.my.at);
+    this.holdings = personalHoldings(rows, overview.maps, this.endpointCache.my.at);
     return overview;
   }
 
@@ -570,8 +621,8 @@ export class TerritoryRunner {
 
   #ownerName(slot) {
     const occupier = slot?.occupier;
-    if (occupier && typeof occupier === "object") return String(occupier.nickname || occupier.name || "");
-    return String(slot?.ownerName || slot?.owner_name || "");
+    const name = occupier?.nickname || occupier?.name || slot?.ownerName || slot?.owner_name;
+    return typeof name === "string" ? name.trim().slice(0, 80) : "";
   }
 
   #slotBlocked(slot) {
