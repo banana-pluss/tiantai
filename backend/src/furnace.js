@@ -159,7 +159,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
           continue;
         }
         if (!party) await save({fighterRemainingBefore:before});
-        await room({members,now,save,signal,party,
+        const exit=await room({members,now,save,signal,party,
           recheck:async()=>{
             await sync(id,members);
             for(const m of members){
@@ -168,8 +168,9 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
             }
           },
           connect:m=>m.accountId?linked.connect(id,m,socketFactory):connectLobby(apiBase,m,network(id),socketFactory,true)});
+        const finished=exit?.roomClosed?"本场已结束，房间已解散":"本场已结束，托管账号已退房";
         if (party) {
-          await save({state:"done",stage:"本场已结束"});
+          await save({state:"done",stage:finished});
           await sync(id,members);
           return;
         }
@@ -180,7 +181,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         const warning=fighterRewarded(get(id).history[0]) ? "打手获得通关奖励，已停止后续队伍，请核对官网次数" :
           remaining!=null && remaining<before ? "打手剩余次数减少，请核对官网结算" :
           remaining==null || after.reason ? "未能确认打手结算后资格，请核对官网次数" : "";
-        await save({fighterRemainingAfter:remaining,state:warning?"review":"done",stage:warning||"本场已结束"});
+        await save({fighterRemainingAfter:remaining,state:warning?"review":"done",stage:warning||finished});
         if (warning) return;
         previousRemaining=remaining;
       } catch(e) {
