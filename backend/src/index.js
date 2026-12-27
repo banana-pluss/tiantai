@@ -8,7 +8,7 @@ import { Logger } from "./logger.js";
 import { Notifier } from "./notifier.js";
 import { NotifyProfileStore } from "./notify-profiles.js";
 import { scheduleBackups } from "./task-backup.js";
-import { Pacer } from "./pacer.js";
+import { PacerPool } from "./pacer.js";
 import { Scheduler } from "./scheduler.js";
 import { Signer } from "./signer.js";
 import { Store } from "./store.js";
@@ -171,7 +171,7 @@ async function main() {
   const globalApiBase = String(config.apiBase || "https://api.duanwuqiufenmao.top/api");
 
   const legacyTerritory = config.territory || {};
-  const pacer = new Pacer({
+  const pacer = new PacerPool({
     readGapMs: Number(config.rateLimit?.readGapMs ?? legacyTerritory.readGapMs ?? 2000),
     maxWritesPerMinute: Number(config.rateLimit?.maxWritesPerMinute ?? legacyTerritory.maxWritesPerMinute ?? 8),
     cooldownStartMs: Number(config.rateLimit?.cooldownStartMs ?? 5000),
@@ -561,7 +561,7 @@ async function main() {
   const linked=raidAccounts({users,available,apiBase:globalApiBase,reservations});
   const gangBoss=gangBossService(accounts,users,pacer,{blocked:a=>tower.busy.has(a)});
   const tower=towerService(accounts,users,pacer,{timer:config.previewOnly!==true,
-    blocked:a=>reservations.has("game:"+a.id)||gangBoss.busy.has(a),
+    blocked:a=>reservations.has("game:"+a.id)?"该账号正在执行组队任务":gangBoss.busy.has(a)?"该账号正在挑战帮派 Boss":false,
     reserve:a=>linked.reserve([{accountId:a.id}])});
   const dungeon = await dungeonService({
     users,storage,networkForOwner,logger:rootLogger,apiBase:globalApiBase,

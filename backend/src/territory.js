@@ -1,6 +1,6 @@
 import { appendReport, observeLand } from "./territory-history.js";
 import { randomUUID } from "node:crypto";
-import { Pacer, reserveWrites } from "./pacer.js";
+import { Pacer, pacerFor, reserveWrites } from "./pacer.js";
 import { refilling } from "./dungeon-stamina.js";
 import {
   collectCandidates, contributionOk, eligibleSlot, filterByWinRate, isLotterySlot, isOwnedSlot, normalizeDuelMinRate, occupantId, orderByWinRate,
@@ -112,7 +112,7 @@ export class TerritoryRunner {
     this.writeBudget = new Pacer({ maxWritesPerMinute: this.cfg.maxWritesPerMinute });
     this.roundPolls = new Map();
     this.attacking = false;
-    this.pacer = pacer || new Pacer({
+    this.pacerSource = pacer || new Pacer({
       readGapMs: this.cfg.readGapMs ?? 2000,
       maxWritesPerMinute: this.cfg.maxWritesPerMinute ?? 8,
       cooldownStartMs: 5000,
@@ -139,6 +139,8 @@ export class TerritoryRunner {
     this.lastOverview = null;
     this.holdings = null;
   }
+
+  get pacer() { return pacerFor(this.pacerSource, this); }
 
   /** Attach the optional win-rate service (orders ready candidates only; disabled = no-op). */
   setDuel(duel, accountId = "") {
@@ -491,7 +493,6 @@ export class TerritoryRunner {
       const streak = (this.state.errorStreak || 0) + 1;
       this.store.update((state) => { state.territory.errorStreak = streak; });
       this.lastError = errorMessage(error);
-      if (isRateLimitError(error)) this.#noteRateLimit(error.message);
       const delay = Math.min(
         this.cfg.maxErrorBackoffMs,
         Math.max(5000, 30_000 * (2 ** Math.min(Math.max(0, streak - 1), 5)), Number(error?.retryAfterMs) || 0),
@@ -532,8 +533,20 @@ export class TerritoryRunner {
     }
   }
 
+  async #request(task) {
+    // A response can arrive after the account has switched exits.
+    const pacer = this.pacer;
+    try { return await task(); }
+    catch (error) {
+      if (isRateLimitError(error)) this.#noteRateLimit(error, pacer);
+      throw error;
+    }
+  }
+
   async #paced(task) {
-    return this.pacer.paced(Number(this.cfg.readGapMs ?? 2000), task);
+    const pacer = this.pacer;
+    return pacer.paced(Number(this.cfg.readGapMs ?? 2000), () =>
+      pacer === this.pacer ? this.#request(task) : this.#paced(task));
   }
 
   /** 次数用完后只复查已报名的抽签，次日恢复巡检。 */
@@ -567,8 +580,7 @@ export class TerritoryRunner {
       this.endpointCache[key] = { at: Date.now(), day: chinaDateKey(this.nowMs()), ok: value !== null, value };
       return value;
     } catch (error) {
-      if (isRateLimitError(error)) this.#noteRateLimit(errorMessage(error));
-      else this.logger.warn("territory", `读取 ${label} 失败: ${errorMessage(error)}`);
+      if (!isRateLimitError(error)) this.logger.warn("territory", `读取 ${label} 失败: ${errorMessage(error)}`);
       return null;
     }
   }
@@ -719,7 +731,6 @@ export class TerritoryRunner {
         if (detail) this.lastDetail.set(slug, detail);
         results.push({ map: map.name || slug, slug, detail });
       } catch (error) {
-        if (isRateLimitError(error)) this.#noteRateLimit(errorMessage(error));
         this.logger.warn("territory", `读取地图 ${map.name || slug} 失败: ${errorMessage(error)}`);
       }
     }
@@ -775,17 +786,19 @@ export class TerritoryRunner {
     });
   }
 
-  #noteRateLimit(message = "") {
-    const wait = this.pacer.noteRateLimit();
-    this.store.update((state) => {
+  #noteRateLimit(error, pacer) {
+    const wait = pacer.noteRateLimit(error.retryAfterMs);
+    if (pacer === this.pacer) this.store.update((state) => {
       state.territory.backoffHits = Number(state.territory.backoffHits || 0) + 1;
       state.territory.backoffUntil = Date.now() + wait;
     });
-    this.logger.warn("territory", `检测到限频${message ? `（${message}）` : ""}，全局冷却 ${formatDuration(wait)}`);
+    this.logger.warn("territory", `检测到限频（${errorMessage(error)}），同出口冷却 ${formatDuration(wait)}`);
   }
 
   #resetRateLimit() {
-    this.pacer.resetRateLimit();
+    const pacer = this.pacer;
+    if (pacer.leftMs() > 0) return;
+    pacer.resetRateLimit();
     if (!this.state.backoffHits && !this.state.backoffUntil) return;
     this.store.update((state) => {
       state.territory.backoffHits = 0;
@@ -807,14 +820,29 @@ export class TerritoryRunner {
   #reserveBudget(count) {
     const account = reserveWrites(this.writeBudget, count);
     if (!account) return null;
-    const global = reserveWrites(this.pacer, count);
-    if (!global) {
+    let pacer = this.pacer, shared = reserveWrites(pacer, count);
+    if (!shared) {
       account.release();
       return null;
     }
     return {
-      take() { account.take(); global.take(); },
-      release() { account.release(); global.release(); },
+      take: () => {
+        // If the route changed between prepare and settle, reserve the
+        // outstanding writes on the new exit before spending any of them.
+        const current = this.pacer;
+        if (current !== pacer) {
+          const replacement = reserveWrites(current, count);
+          if (!replacement) return false;
+          shared.release();
+          shared = replacement;
+          pacer = current;
+        }
+        account.take();
+        shared.take();
+        count--;
+        return true;
+      },
+      release() { account.release(); shared.release(); },
     };
   }
 
@@ -834,7 +862,7 @@ export class TerritoryRunner {
       return { ok: false, reason: `限频冷却中 ${Math.ceil(this.#cooldownLeft() / 1000)}s` };
     }
     if (reserved) {
-      reserved.take();
+      if (!reserved.take()) return { ok:false, skipped:true, reason:"切换后的出口写入额度不足" };
     } else {
       if (!this.writeBudget.canWrite() || !this.pacer.canWrite()) {
         return { ok: false, reason: `本分钟写请求已达上限（${this.cfg.maxWritesPerMinute}）` };
@@ -844,13 +872,10 @@ export class TerritoryRunner {
     }
     this.lastWriteAt = Date.now();
     try {
-      const data = await this.api.request("POST", path, { body, timeoutMs: this.cfg.requestTimeoutMs, label });
+      const data = await this.#request(() => this.api.request("POST", path, { body, timeoutMs: this.cfg.requestTimeoutMs, label }));
       return { ok: true, data };
     } catch (error) {
       const msg = errorMessage(error);
-      if (isRateLimitError(error)) {
-        this.#noteRateLimit(msg);
-      }
       return { ok: false, reason: msg, error };
     }
   }
@@ -861,7 +886,7 @@ export class TerritoryRunner {
     if (!force && this.staminaCache.value && now - this.staminaCache.at < 2000) {
       return { value: Number(this.staminaCache.value), max: 300 };
     }
-    const res = await this.api.get("/qpet/character", {}, { retries: 1, label: "读取角色" });
+    const res = await this.#request(() => this.api.get("/qpet/character", {}, { retries: 1, label: "读取角色" }));
     const body = res?.data ?? res;
     const ch = body?.data !== undefined ? body.data : body;
     const value = Number(ch?.stamina);
@@ -874,7 +899,7 @@ export class TerritoryRunner {
 
   /** 读补给库存；失败返回 null（对齐原版 driverFetchSupply） */
   async #fetchSupply() {
-    const res = await this.api.get("/qpet/stamina-supply", {}, { retries: 1, label: "读取补给" });
+    const res = await this.#request(() => this.api.get("/qpet/stamina-supply", {}, { retries: 1, label: "读取补给" }));
     const body = res?.data ?? res;
     const data = body?.data !== undefined ? body.data : body;
     const items = data?.items;
@@ -944,15 +969,15 @@ export class TerritoryRunner {
         if (this.cfg.supplyEnabled === false ||
             this.supplyAttempts >= Math.floor(this.cfg.supplyMaxAttempts))
           return { ok: false, reason: "补给条件已变化或次数已达上限" };
+        if (!budget.take()) return {ok:false,reason:"切换后的出口写入额度不足"};
         this.supplyAttempts++;
         this.staminaUseAt = Date.now();
-        budget.take();
-        await this.api.post("/qpet/inventory/use", {
+        await this.#request(() => this.api.post("/qpet/inventory/use", {
           itemType: "consumable",
           itemId: row.itemId,
           quantity: row.quantity,
           clientRequestId: `qpet-use-item:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`,
-        }, { timeoutMs: this.cfg.requestTimeoutMs, label: "使用体力道具" });
+        }, { timeoutMs: this.cfg.requestTimeoutMs, label: "使用体力道具" }));
         this.store.update((state) => { state.territory.stats.refills += 1; });
         await this.store.flush();
         const fresh = await this.#readStamina(true);
@@ -1270,8 +1295,7 @@ export class TerritoryRunner {
       } catch (error) {
         poll.failures++;
         poll.next = this.nowMs() + Math.min(300_000, 5000 * 2 ** Math.min(poll.failures, 6));
-        if (isRateLimitError(error)) this.#noteRateLimit(errorMessage(error));
-        else this.logger.warn("territory", `查询轮次结果失败 ${roundId.slice(0, 8)}: ${errorMessage(error)}`);
+        if (!isRateLimitError(error)) this.logger.warn("territory", `查询轮次结果失败 ${roundId.slice(0, 8)}: ${errorMessage(error)}`);
       }
     }
   }

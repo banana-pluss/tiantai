@@ -1,6 +1,6 @@
 import { chinaDateKey, isRateLimitError, isSecurityVerificationError, errorMessage } from "./utils.js";
 import { prepareBossEngine } from "./boss-engine.js";
-import { reserveWrites } from "./pacer.js";
+import { Pacer, pacerFor, reserveWrites } from "./pacer.js";
 import { saveSection } from "./store.js";
 import { randomUUID } from "node:crypto";
 
@@ -19,7 +19,7 @@ export function bossWindow(now=Date.now()) {
   const date=chinaDateKey(now), start=Date.parse(date+"T08:00:00+08:00"), end=Date.parse(date+"T22:00:00+08:00");
   return {open:now>=start&&now<end, start,end,next:now<start?start:start+24*hour};
 }
-export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepareBossEngine,timer=true,blocked=()=>false}={}) {
+export function gangBossService(accounts,users,pacerSource=new Pacer(),{now=Date.now,engine=prepareBossEngine,timer=true,blocked=()=>false}={}) {
   const busy=new Set(),retry=new WeakMap();
   let running=false, stopped=false, cursor=0;
   const saved=a=>{
@@ -51,8 +51,14 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       bookTarget:s.date===today?s.bookTarget||null:null
     };
   }
-  async function status(a) {
-    const r=await pacer.paced(pacer.readGapMs,()=>a.api.get(root+"/status",{}, {label:"帮派 Boss 查询"}));
+  function read(a,pacer,path,label) {
+    return pacer.paced(pacer.readGapMs,()=>{
+      if(pacerFor(pacerSource,a)!==pacer)throw Error("账号出口已变更，请稍后重新查询");
+      return a.api.get(path,{}, {label});
+    });
+  }
+  async function status(a,pacer) {
+    const r=await read(a,pacer,root+"/status","帮派 Boss 查询");
     const d=r?.data;
     if (r?.success!==true||!d||!Array.isArray(d.bossList)) throw Error("帮派 Boss 状态格式异常");
     if ([d.todayTotalContrib,d.dailyContribLimit,d.challengeBookCount].some(n=>typeof n!=="number"||!Number.isFinite(n)||n<0)||
@@ -62,8 +68,8 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
     return d;
   }
   function first(b) { return b.isFirstToday===true||b.isFirstToday===1; }
-  async function inventoryBooks(a) {
-    const r=await pacer.paced(pacer.readGapMs,()=>a.api.get('/qpet/inventory',{}, {label:'背包帮派挑战书查询'}));
+  async function inventoryBooks(a,pacer) {
+    const r=await read(a,pacer,'/qpet/inventory','背包帮派挑战书查询');
     if(r?.success!==true||!Array.isArray(r.data?.items))throw Error('背包查询格式异常');
     const items=r.data.items.filter(item=>item?.item_type==='consumable'&&item.item_id==='challenge_book');
     if(items.some(item=>!Number.isSafeInteger(Number(item.quantity))||Number(item.quantity)<0))throw Error('背包挑战书数量异常');
@@ -105,12 +111,12 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
   function rejected(error) {
     return error.payload?.success===false&&[200,400,401,403,404,409,422,429].includes(Number(error.status));
   }
-  async function reconcile(a) {
+  async function reconcile(a,pacer) {
     const pending=saved(a).pending;
     if(!pending)return;
     const identity=a.username;
     try {
-      const d=await status(a);
+      const d=await status(a,pacer);
       if(!ready(a)||identity!==a.username)return;
       if(pending.kind==='book'&&d.challengeBookCount>Number(pending.beforeCredits??0)) {
         // A confirmed usable credit lets the next round challenge without spending another book.
@@ -121,13 +127,13 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
         a.logger.info('gangBoss','自动核对成功，已有可用挑战次数，恢复任务');
         return;
       }
-      const count=await inventoryBooks(a);
+      const count=await inventoryBooks(a,pacer);
       if(!ready(a)||identity!==a.username)return;
       await save(a,{...snapshot(d),inventoryBooks:count,checkFailure:null,last:now(),nextCheck:pending.kind==='book'?now()+minute:0,
         message:pending.kind==='book'?'尚未确认新增可用次数，自动查询中；不会重复使用挑战书':'战斗结果无法仅凭次数确认，请在官网核对后继续'});
     } catch(error) {
       const delay=Math.max(minute,Number(error.retryAfterMs)||0,isRateLimitError(error)?15*minute:minute);
-      if(isRateLimitError(error))pacer.noteRateLimit();
+      if(isRateLimitError(error))pacer.noteRateLimit(error.retryAfterMs);
       const checkFailure=failure(error,'自动核对查询');
       await save(a,{checkFailure,nextCheck:pending.kind==='book'?now()+delay:0,last:now(),
         message:'自动核对查询失败，将稍后重查；不会重复使用挑战书'});
@@ -138,6 +144,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
     if (a.changing||a.savingExit) throw Error("正在更新账号，请稍后再试");
     if (busy.has(a)) throw Error("正在处理帮派 Boss，请稍后再试");
     if ((action==="auto"||action==="run")&&blocked(a)) throw Error("正在自动爬塔，请稍后再试");
+    let pacer=pacerFor(pacerSource,a);
     busy.add(a);
     let stage='准备操作', writeStage='', budget;
     try {
@@ -154,16 +161,16 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       }
       if (!ready(a)) throw Error("请先启用账号并登录游戏");
       const identity=a.username;
-      const valid=()=>ready(a)&&identity===a.username;
-      if(saved(a).pending){await reconcile(a);return;}
+      const valid=()=>ready(a)&&identity===a.username&&pacerFor(pacerSource,a)===pacer;
+      if(saved(a).pending){await reconcile(a,pacer);return;}
       if(!['refresh','verify'].includes(action)&&!bossWindow(now()).open) throw Error("北京时间 22:00 至次日 08:00 停止挑战");
       stage='查询帮派 Boss 状态';
-      let d=await status(a);
+      let d=await status(a,pacer);
       if(!valid())return;
       await save(a,{...snapshot(d),last:now()});
       if(action==='refresh'||action==='verify') {
         stage='查询背包挑战书';
-        const count=await inventoryBooks(a);
+        const count=await inventoryBooks(a,pacer);
         if(!valid())return;
         const refreshed={...saved(a),inventoryBooks:count};
         await save(a,{inventoryBooks:count,last:now(),failure:null,checkFailure:null,failures:0,
@@ -180,7 +187,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       if(!target&&!free&&s.useBooks&&d.challengeBookCount===0&&
           d.todayTotalContrib<d.dailyContribLimit&&highestUnlockedBoss(d.bossList)) {
         stage='查询背包挑战书';
-        const count=await inventoryBooks(a);
+        const count=await inventoryBooks(a,pacer);
         if(!valid())return;
         await save(a,{inventoryBooks:count});
         if(count>0) {
@@ -205,7 +212,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
           },{label:'使用帮派挑战书',retries:0});
           if(used?.success!==true)throw Error('挑战书使用结果未确认');
           writeStage='';stage='使用后查询可用次数';
-          d=await status(a);
+          d=await status(a,pacer);
           if(!(d.challengeBookCount>0))throw Error('挑战书使用后的可用次数尚未确认');
           await save(a,{...snapshot(d),inventoryBooks:count-1,pending:null,nextCheck:0,failure:null,checkFailure:null,last:now(),next:now()+5000,
             failures:0,message:'已使用背包帮派挑战书 ×1，等待下一轮挑战'});
@@ -241,7 +248,14 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       stage='计算 Boss 战斗';
       const atkWon=await simulate(r.data);
       // Check again after both the network wait and the worker calculation.
-      if(!allowed())throw Error("已到停打时间，挑战待核对");
+      const current=pacerFor(pacerSource,a);
+      if(current!==pacer){
+        budget.release();
+        pacer=current;
+        budget=reserveWrites(pacer,1);
+        if(!budget)throw Error("切换后的出口写入额度不足，挑战待核对");
+      }
+      if(!allowed())throw Error("已到停打时间或账号状态变更，挑战待核对");
       stage='提交 Boss 结算';
       budget.take();
       const result=await a.api.post(root+"/settle",{battleToken:r.data.battleToken,atkWon},
@@ -262,7 +276,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       const info=failure(error,stage);
       const auth=error.status===401||error.status===403||isSecurityVerificationError(error);
       const limited=isRateLimitError(error);
-      if(limited)pacer.noteRateLimit();
+      if(limited)pacer.noteRateLimit(error.retryAfterMs);
       const message=s.pending?(s.pending.kind==='book'?'挑战书使用结果待核对，将自动查询确认，期间不会重复使用':'挑战结果待核对，自动挑战已暂停，请先在官网核对'):
         explicit?'官网明确拒绝使用挑战书，将按退避时间重试':
         auth?"请先在官网完成验证或重新登录":
@@ -283,7 +297,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       const checking=s.pending?.kind==='book';
       if(!checking&&(!open||!s.enabled||s.pending||capped(s,today)||blocked(a)))continue;
       const due=Math.max((checking?s.nextCheck:s.next)||0,retry.get(a)||0);
-      if(due<=time&&due<earliest&&!busy.has(a)&&ready(a)){
+      if(due<=time&&due<earliest&&!busy.has(a)&&ready(a)&&!(pacerFor(pacerSource,a).leftMs?.()>0)){
         earliest=due;
         selected=index;
       }

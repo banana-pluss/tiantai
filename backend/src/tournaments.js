@@ -62,7 +62,7 @@ function failure(error,submitted,pacer) {
   if(error?.status===401||error?.status===403||isSecurityVerificationError(error))
     return {message:"请在官网验证或重新登录",block:wait};
   if(isRateLimitError(error)){
-    pacer.noteRateLimit();
+    pacer.noteRateLimit(error?.retryAfterMs);
     return {message:"网站限流，稍后重试",block:wait};
   }
   const message=error?.payload?.message||error?.payload?.error||error?.message||"";
@@ -103,11 +103,11 @@ export async function runTournaments(a,{state={},save,valid,now,pacer,manual}) {
     if(previous?.uncertain&&previous.next>now()&&!result?.done&&!result?.block)continue;
     if(!result){
       if(!pacer.canWrite()){
-        result={message:"等待共用请求额度恢复",block:60000};
+        result={message:"等待同出口请求额度恢复",block:60000};
       }else{
         await record({message:"正在核对报名结果",uncertain:true});
         if(!valid())return;
-        if(!pacer.canWrite())result={message:"等待共用请求额度恢复",block:60000};
+        if(!pacer.canWrite())result={message:"等待同出口请求额度恢复",block:60000};
         else{
           pacer.takeWrite();
           try{

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {computed,onBeforeUnmount,ref} from 'vue'
+import {computed,onBeforeUnmount,ref,watch} from 'vue'
 import {useAccountRows} from './useAccountRows'
 import {ElMessage} from 'element-plus'
 import {ExternalLink,Layers,RefreshCw} from 'lucide-vue-next'
@@ -8,6 +8,8 @@ import {accounts,busy,confirmAction,fmt,preview,query,request,run} from './core'
 type TowerRow={
  id:string;name:string;enabled:boolean;ready:boolean;busy:boolean;time:string;managed:boolean
  free:number|null;maxFloor:number|null;last:number;next:number;message:string
+ serverTime:number;exitLabel:string;quota:{limit:number;remaining:number}
+ wait:{reason:string;until:number}|null
  autoToken:boolean;tokenCount:number|null;tokenUsed:number|null;tokenDailyMax:number|null;pills:number|null
  run:{id:string;floor:number;state:string;auto:boolean;score:number|null;reviveCost:number|null;reviveRemaining:number|null}|null
  latest:{endState:string;endFloor:number|null;floorsCleared:number|null;totalScore:number|null}|null
@@ -20,11 +22,26 @@ const tokenRule='优先使用官网已有次数。次数用完后，天台每天
 const endLabels:Record<string,string>={completed:'通关',exhausted:'战败',abandoned:'已结算'}
 const pendingLabels:Record<string,string>={start:'开局',advance:'挑战',pause:'暂停',resume:'接续',revive:'使用还魂丹',abandon:'结算',token:'使用斗神符'}
 const {rows,error,loading,load}=useAccountRows<TowerRow>('tower',5000)
+// Anchor deadlines to server time. A delayed response must not rewind the clock.
+const serverNow=ref(0)
+let offset=0
+function updateClock(){serverNow.value=offset+performance.now()}
+watch(rows,list=>{
+ const stamp=list[0]?.serverTime
+ if(!stamp)return
+ offset=Math.max(offset,stamp-performance.now())
+ updateClock()
+})
+const timer=window.setInterval(updateClock,1000)
+function countdown(until:number){
+ const seconds=Math.ceil((until-serverNow.value)/1000)
+ return seconds>0?'剩 '+seconds+' 秒':'等待调度'
+}
 const dialog=ref(false),draft=ref({id:'',time:'08:00',enabled:false})
 const editing=computed(()=>rows.value.find(r=>r.id===draft.value.id))
 const working=(r:TowerRow)=>busy.value.has('tower:'+r.id)||r.busy
 let disposed=false
-onBeforeUnmount(()=>{disposed=true})
+onBeforeUnmount(()=>{disposed=true;window.clearInterval(timer)})
 function edit(r:TowerRow){
  draft.value={id:r.id,time:r.time||'08:00',enabled:r.enabled}
  dialog.value=true
@@ -69,13 +86,17 @@ function act(r:TowerRow,action:Action){
   <el-button @click="load" aria-label="刷新列表"><RefreshCw/><span>刷新列表</span></el-button>
  </div>
  <p class="hint">经典挑战通关第 50 层后，可从第 51 层开始普通爬塔。{{reviveRule}}<br/>
-  点「查进度」查看还魂丹和斗神符数量。自动用符默认关闭，有符时可按账号开启。<a class="link" :href="official" target="_blank" rel="noopener noreferrer">官网爬塔<ExternalLink/></a></p>
+  不同网络出口可并行爬塔，同一出口共用每 60 秒的写入额度。点「查进度」查看道具，自动用符默认关闭。<a class="link" :href="official" target="_blank" rel="noopener noreferrer">官网爬塔<ExternalLink/></a></p>
  <div v-if="error" class="warning">{{error}}</div>
  <div class="scroll" v-if="rows.length">
   <table>
    <thead><tr><th>游戏账号</th><th>每日计划（北京）</th><th>本轮进度</th><th>爬塔道具</th><th>爬塔记录</th><th>最新动态</th><th>操作</th></tr></thead>
    <tbody><tr v-for="r in rows" :key="r.id">
-    <td class="account"><b>{{r.name}}</b><small>{{r.id}} {{accounts.find(a=>a.id===r.id)?.ownerName}}</small></td>
+    <td class="account">
+     <b>{{r.name}}</b><small>{{r.id}} {{accounts.find(a=>a.id===r.id)?.ownerName}}</small>
+     <small v-if="r.exitLabel">{{r.exitLabel}}</small>
+     <small v-if="r.quota" class="quota">可用写入 {{r.quota.remaining}} / {{r.quota.limit}} 次</small>
+    </td>
     <td class="plan">
      <span>{{r.enabled?'每天 '+r.time:'未开启'}}</span>
      <small>免费剩余 {{r.free??'—'}} 次</small>
@@ -88,7 +109,7 @@ function act(r:TowerRow,action:Action){
      <span v-else-if="r.managed" class="status ready">{{r.run?'天台托管中':'等待追加开局'}}</span>
      <span v-else-if="r.run" class="status">{{r.run.auto?'官网自动战斗':'未托管'}}</span>
      <span v-else class="status disabled">{{r.free==null?'未查询':'当前无挑战'}}</span>
-     <small v-if="r.run">第 {{r.run.floor}} 层<template v-if="r.run.score!=null"> · {{r.run.score}} 分</template><template v-if="r.run.state==='cooldown'"> · 冷却中</template></small>
+     <small v-if="r.run">第 {{r.run.floor}} 层<template v-if="r.run.score!=null"> · {{r.run.score}} 分</template><template v-if="r.run.state==='cooldown'&&!r.wait"> · 冷却中</template></small>
      <small v-if="r.run?.reviveCost!=null">复活需 {{r.run.reviveCost}} 颗还魂丹</small>
      <small v-if="r.run?.reviveRemaining!=null">还可复活 {{r.run.reviveRemaining}} 次</small>
     </td>
@@ -112,9 +133,13 @@ function act(r:TowerRow,action:Action){
     </td>
     <td class="report">
      <div v-if="r.pending&&!r.busy" class="danger">{{pendingLabels[r.pending.action]||'操作'}}结果待核对<small><template v-if="r.pending.floor!=null">第 {{r.pending.floor}} 层 · </template>{{fmt(r.pending.at)}}</small></div>
-     <small>{{r.message}}</small>
-     <small v-if="r.next">{{r.pending?'下次核对':'下次执行'}} {{fmt(r.next)}}</small>
-     <small v-else-if="!r.pending&&r.last">最近更新 {{fmt(r.last)}}</small>
+     <div v-if="r.wait" class="wait">
+      <span>{{r.wait.reason}}</span>
+      <b v-if="r.wait.until>0" :title="fmt(r.wait.until)">{{countdown(r.wait.until)}}</b>
+     </div>
+     <small v-if="r.message&&r.message!==r.wait?.reason">{{r.message}}</small>
+     <small v-if="!r.wait&&r.next">{{r.pending?'下次核对':'下次执行'}} {{fmt(r.next)}}</small>
+     <small v-else-if="!r.wait&&!r.pending&&r.last">最近更新 {{fmt(r.last)}}</small>
     </td>
     <td><div class="controls">
      <button class="link" :disabled="preview||working(r)||!r.ready" @click="act(r,'refresh')">查进度</button>
@@ -149,6 +174,9 @@ th,td{padding-inline:8px}
 .account{min-width:110px;max-width:180px}
 .report{min-width:160px;max-width:280px}
 .report small{max-width:none}
+.wait{display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap;font-size:13px}
+.wait b{color:var(--brand);white-space:nowrap}
+.quota,.wait b{font-variant-numeric:tabular-nums}
 .items small,.record small,.progress small{white-space:nowrap}
 .token{display:flex;align-items:center;flex-direction:row;gap:6px;margin-top:4px;cursor:pointer}
 .controls,.setting{display:flex;align-items:center;gap:10px}

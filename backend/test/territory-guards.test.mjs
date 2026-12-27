@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import {TerritoryRunner} from "../src/territory.js";
-import {Pacer} from "../src/pacer.js";
+import {Pacer,PacerPool} from "../src/pacer.js";
 import {chinaDateKey} from "../src/utils.js";
 
 const direct=id=>({id,name:"plot-"+id,canAttack:true,occupier:{userId:id+100}});
@@ -59,6 +59,48 @@ test("reserve both prepare and settle on both budgets before attacking",async()=
   assert.deepEqual(f.writes,[]);
   assert.ok(global.canWrite(1));
   assert.ok(f.runner.writeBudget.canWrite(8));
+});
+
+test("a mid-battle exit change charges only the remaining settlement to the new exit",async()=>{
+  const pool=new PacerPool({readGapMs:0,maxWritesPerMinute:2});
+  const f=fixture({pacer:pool,slots:[direct(1)],prepare:()=>{
+    f.runner.api.network={bindIp:"192.0.2.1"};
+    return {battleToken:"ephemeral"};
+  }});
+  const first=f.runner.pacer;
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,["prepare","settle"]);
+  assert.notEqual(f.runner.pacer,first);
+  assert.equal(first.writeStatus().remaining,1);
+  assert.equal(f.runner.pacer.writeStatus().remaining,1);
+  assert.equal(f.runner.writeBudget.writeStatus().remaining,6);
+});
+
+test("an exit change while storing a battle cannot borrow another exit's reservation",async()=>{
+  const pool=new PacerPool({readGapMs:0,maxWritesPerMinute:2});
+  const f=fixture({pacer:pool,slots:[direct(1)]});
+  const network={bindIp:"192.0.2.2"};
+  pool.forAccount({network}).takeWrite();
+  const first=f.runner.pacer;
+  f.store.flush=async()=>{if(f.state.pendingAttack)f.runner.api.network=network;};
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,[]);
+  assert.ok(first.canWrite(2)&&f.runner.writeBudget.canWrite(8));
+  assert.equal(f.runner.pacer.writeStatus().remaining,1);
+  assert.equal(f.state.pendingAttack,undefined);
+});
+
+test("a late 429 cools down the exit used for the request only",async()=>{
+  const pool=new PacerPool({readGapMs:0,now:()=>1000});
+  const f=fixture({pacer:pool,prepare:()=>{
+    f.runner.api.network={bindIp:"192.0.2.3"};
+    throw Object.assign(Error("rate limit"),{status:429,retryAfterMs:75000});
+  },slots:[direct(1)]});
+  const first=f.runner.pacer;
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,["prepare"]);
+  assert.equal(first.leftMs(),75000);
+  assert.equal(f.runner.pacer.leftMs(),0);
 });
 
 test("reserved settlement survives concurrent jobs; an empty plot releases unused budget",async()=>{

@@ -1,6 +1,6 @@
 import { chinaDateKey, isRateLimitError, isSecurityVerificationError } from "./utils.js";
 import { saveSection } from "./store.js";
-import { Pacer } from "./pacer.js";
+import { Pacer, pacerFor } from "./pacer.js";
 import { nextTournamentCheck, runTournaments, tournamentView } from "./tournaments.js";
 
 // Persist the request ID before submission so a lost reply can be reconciled on restart.
@@ -38,7 +38,7 @@ export function activityService(accounts, users, {now=Date.now,timer=true,pacer=
     const s = saved(a);
     if(s.enabled&&s.done!==day()&&now()>=Math.max(s.next||0,Date.parse(day()+"T00:10:00+08:00")))return "auto";
     const next=nextTournamentCheck(s.tournaments,now());
-    if(next&&next<=now()&&pacer.canWrite())return "tournamentAuto";
+    if(next&&next<=now()&&pacerFor(pacer,a).canWrite())return "tournamentAuto";
   }
   async function status(a) {
     const r = await a.api.get("/qpet/signin/status", {}, {label:"活动签到查询"});
@@ -75,7 +75,9 @@ export function activityService(accounts, users, {now=Date.now,timer=true,pacer=
       if(action==="tournamentRun"||action==="tournamentAuto"){
         const state=saved(a).tournaments,manual=action==="tournamentRun";
         if(!manual&&!state?.enabled)return;
-        await runTournaments(a,{state,save:tournaments=>save(a,{tournaments}),valid,now,pacer,manual});
+        const exit=pacerFor(pacer,a);
+        await runTournaments(a,{state,save:tournaments=>save(a,{tournaments}),
+          valid:()=>valid()&&pacerFor(pacer,a)===exit,now,pacer:exit,manual});
         return;
       }
       if(!["run","refresh","auto"].includes(action))throw Error("无效的签到操作");

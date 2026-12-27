@@ -54,6 +54,9 @@ export class ApiClient {
   }
 
   async request(method, path, options = {}) {
+    // Keep this request on the route whose budget was charged, even if
+    // the user changes their default exit while signing the request.
+    const network = this.network;
     const {
       params = {},
       body = null,
@@ -90,8 +93,8 @@ export class ApiClient {
           body: effectiveBody === null || effectiveBody === undefined ? undefined : JSON.stringify(effectiveBody),
           timeoutMs,
           readPool: options.readPool,
-          proxy: this.network.proxy,
-          bindIp: this.network.bindIp,
+          proxy: network.proxy,
+          bindIp: network.bindIp,
         });
         const text = await response.text();
         let payload = null;
