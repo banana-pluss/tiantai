@@ -137,7 +137,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
   async function operate(a,action,body={}) {
     if (a.changing||a.savingExit) throw Error("正在更新账号，请稍后再试");
     if (busy.has(a)) throw Error("正在处理帮派 Boss，请稍后再试");
-    if ((action==="auto"||action==="run")&&blocked(a)) throw Error("正在处理斗神塔，请稍后再试");
+    if ((action==="auto"||action==="run")&&blocked(a)) throw Error("正在自动爬塔，请稍后再试");
     busy.add(a);
     let stage='准备操作', writeStage='', budget;
     try {

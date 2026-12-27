@@ -58,12 +58,13 @@ export function registerSigningKey(){throw Error("offline");}
             if count==0:
                 for n in range(21):
                     req('/api/accounts/add',dict(username='mock'+str(n),password='offline'))
-                req('/api/tower?account=acc1',dict(action='configure',enabled=False,floor=37,time='07:35'))
+                req('/api/tower?account=acc1',dict(action='configure',enabled=False,time='07:35'))
             assert len(req('/api/accounts')['accounts'])==21
             towers={row['id']:row for row in req('/api/tower')['rows']}
             assert len(towers)==21 and not any(row['enabled'] for row in towers.values())
-            assert towers['acc1']['floor']==37 and towers['acc1']['time']=='07:35'
-            assert towers['acc2']['floor']==1 and towers['acc2']['time']=='08:00'
+            assert all('floor' not in row and not row['managed'] and not row['autoToken'] for row in towers.values())
+            assert towers['acc1']['time']=='07:35'
+            assert towers['acc2']['time']=='08:00'
             if count:
                 # The old token must never override a duplicate or changed role on renewal.
                 assert towers['acc1']['ready']

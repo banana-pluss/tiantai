@@ -761,7 +761,7 @@ export class Dashboard {
         const id=url.searchParams.get("account");
         const acct=id&&this.findAccountFor(user,id);
         if(!acct){this.json(response,404,{error:"账号不存在"});return;}
-        if(!["configure","refresh","run","resolve"].includes(body.action))throw Error("无效的斗神塔操作");
+        if(!["configure","token","refresh","run","pause","resolve"].includes(body.action))throw Error("无效的爬塔操作");
         await service.operate(acct,body.action,body);
         this.json(response,200,{ok:true,row:service.view(acct)});
         return;

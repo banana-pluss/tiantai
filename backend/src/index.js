@@ -760,7 +760,7 @@ async function main() {
     async setLocalExit(acct, exit) {
       if (acct.legacy || acct.savingExit || acct.changing) throw Error("旧版单账号或正在保存，暂不能更改");
       if (dungeon.busy(acct)) throw Error("组队任务中，请稍后再试");
-      if (activity.busy.has(acct) || gangBoss.busy.has(acct)||tower.busy.has(acct)) throw Error("签到、帮派 Boss 或斗神塔执行中，请稍后重试");
+      if (activity.busy.has(acct) || gangBoss.busy.has(acct)||tower.busy.has(acct)) throw Error("签到、帮派 Boss 或自动爬塔执行中，请稍后重试");
       acct.savingExit = true;
       const old = acct.doc.localExit;
       try {

@@ -75,7 +75,7 @@ test("both manual and scheduled boss runs wait for a tower battle on the same ac
   let inTower = true;
   const f = schedule([{ free: true }], () => inTower);
   await f.tick();
-  await assert.rejects(f.service.operate(f.accounts[0], "run"), /斗神塔/);
+  await assert.rejects(f.service.operate(f.accounts[0], "run"), /自动爬塔/);
   assert.deepEqual(f.queries, []);
   inTower = false;
   await f.tick();

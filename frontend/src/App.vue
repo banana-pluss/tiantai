@@ -27,7 +27,7 @@ const menu=[
  {id:'territory',title:'抢地盘',icon:Flag},
  {id:'signin',title:'活动签到',icon:CalendarCheck},
  {id:'boss',title:'帮派 Boss',icon:Swords},
- {id:'tower',title:'斗神塔',icon:Layers},
+ {id:'tower',title:'自动爬塔',icon:Layers},
  {id:'dungeon',title:'组队秘境',icon:Castle},
  {id:'furnace',title:'失落熔炉',icon:Flame},
  {id:'lukeRaid',title:'光暗核心攻坚',icon:Sun},
