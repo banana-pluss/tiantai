@@ -17,9 +17,9 @@ export function bossWindow(now=Date.now()) {
   const date=chinaDateKey(now), start=Date.parse(date+"T08:00:00+08:00"), end=Date.parse(date+"T22:00:00+08:00");
   return {open:now>=start&&now<end, start,end,next:now<start?start:start+24*hour};
 }
-export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepareBossEngine,timer=true}={}) {
+export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepareBossEngine,timer=true,blocked=()=>false}={}) {
   const busy=new Set(),retry=new WeakMap();
-  let running=false, stopped=false;
+  let running=false, stopped=false, cursor=0;
   const saved=a=>{
     const s=a.store.get("gangBoss");
     return s?.identity===a.username?s:{identity:a.username,enabled:false,useBooks:false};
@@ -135,6 +135,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
   }
   async function operate(a,action,body={}) {
     if (busy.has(a)) throw Error("正在处理帮派 Boss，请稍后再试");
+    if ((action==="auto"||action==="run")&&blocked(a)) throw Error("正在处理斗神塔，请稍后再试");
     busy.add(a);
     let stage='准备操作', writeStage='';
     try {
@@ -192,6 +193,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
           await save(a,{pending:{kind:'book',requestId:clientRequestId,date:chinaDateKey(now()),beforeCredits:d.challengeBookCount,
             beforeInventory:count,submittedAt:now()},failure:null,checkFailure:null,nextCheck:now()+minute,last:now(),message:'正在使用背包帮派挑战书 ×1'});
           if(!allowed()){await save(a,{pending:null});return;}
+          if(!pacer.canWrite()){await save(a,{pending:null,next:now()+minute,message:"写入额度不足，稍后再试"});return;}
           pacer.takeWrite();
           stage='使用背包帮派挑战书';writeStage='book';
           const used=await a.api.post('/qpet/inventory/use',{
@@ -264,20 +266,37 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       throw Error(message);
     } finally {busy.delete(a);}
   }
+  // Share the queue with read-only book checks. Start after the last pick to rotate ties.
+  function nextDue(time) {
+    const open=bossWindow(time).open, today=chinaDateKey(time);
+    let earliest=Infinity, selected=-1;
+    for(let offset=0;offset<accounts.length;offset++){
+      const index=(cursor+offset)%accounts.length;
+      const a=accounts[index], s=saved(a);
+      const checking=s.pending?.kind==='book';
+      if(!checking&&(!open||!s.enabled||s.pending||capped(s,today)||blocked(a)))continue;
+      const due=Math.max((checking?s.nextCheck:s.next)||0,retry.get(a)||0);
+      if(due<=time&&due<earliest&&!busy.has(a)&&ready(a)){
+        earliest=due;
+        selected=index;
+      }
+    }
+    if(selected<0)return;
+    cursor=(selected+1)%accounts.length;
+    return accounts[selected];
+  }
   const service={view,operate,busy,paused:false,tick:async()=>{
     if(running||service.paused||stopped)return;
-    // These checks never submit book-use or battle requests, including during night hours.
-      const checking=accounts.find(a=>{const s=saved(a);return s.pending?.kind==='book'&&ready(a)&&!busy.has(a)&&now()>=Math.max(s.nextCheck||0,retry.get(a)||0);});
-    if(checking){running=true;try{await operate(checking,'verify');}catch{retry.set(checking,now()+minute);}finally{running=false;}return;}
-    const time=now();
-    if(!bossWindow(time).open)return;
-    const today=chinaDateKey(time);
-    const a=accounts.find(a=>{const s=saved(a);return s.enabled&&!s.pending&&!capped(s,today)&&ready(a)&&!busy.has(a)&&
-      now()>=Math.max(s.next||0,retry.get(a)||0);});
+    const a=nextDue(now());
     if(!a)return;
+    const checking=saved(a).pending?.kind==='book';
     running=true;
-    try {await operate(a,"auto");}
-    catch {if(saved(a).pending?.kind==='book')retry.delete(a);else retry.set(a,now()+15*minute);}
+    try {await operate(a,checking?"verify":"auto");}
+    catch {
+      if(checking)retry.set(a,now()+minute);
+      else if(saved(a).pending?.kind==='book')retry.delete(a);
+      else retry.set(a,now()+15*minute);
+    }
     finally {running=false;}
   },stop:async()=>{
     stopped=true;clearInterval(handle);

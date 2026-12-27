@@ -5,23 +5,24 @@ import {computed,onBeforeUnmount,onMounted,ref} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import {Flame,RefreshCw,Plus,Trash2,Play,ArrowLeftRight,ShieldCheck,Gavel} from 'lucide-vue-next'
 import {preview,request,message} from './core'
+import {furnaceTotals,type FurnaceRun as Run} from './furnaceTotals'
 
 type Member={id:string;name:string;username:string;linked?:boolean;entry?:{reason:string;level?:number;remaining?:number;limit?:number;at:number}}
 type Team={name:string;members:string[]}
-type Item={name:string;count:number|null}
-type Lot={lotId:string;item:string;quantity:number|null;at:number;bidder:string;requestedAt?:number;reserved?:boolean;winner?:string;price?:number;won?:boolean;status:string;dividends?:{name:string;amount:number}[]}
+type OldRoom={runId:string;roomId:string;memberId:string;team:string;name:string;host:string}
+type RoomCheck={at:number;rooms:OldRoom[];blocked:number;message?:string;error?:string}
 const roomNames:Record<string,string>={R1:'左门',R6:'右门',R8:'阿戈隆'}
-type Run={bidderIndex?:number;fighterDetached?:boolean;fighterExitConfirmed?:boolean;fighterRewarded?:boolean
- fighterRemainingBefore?:number;fighterRemainingAfter?:number|null;battleRosters?:Record<string,string[]>
- ids?:string[];id:string;roomId?:string;at:number;team:string;names:string[];stage:string;state:string;lots:Lot[];rewards:{name:string;confirmed:boolean;rewarded?:boolean;items:Item[];medals:Item[]}[]}
-type View={party?:Party;choices?:{id:string;name:string;username:string}[];members:Member[];fighter:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean}
+type View={party?:Party;choices?:{id:string;name:string;username:string}[];members:Member[];fighter:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean;roomCheck?:RoomCheck;checking?:boolean}
 const data=ref<View>({members:[],teams:[],fighter:'',revision:'',active:false,review:false,history:[],refreshing:false,mysql:false})
 const tabs=['账号管理','队伍管理','自动攻坚','竞拍记录','收益统计']
 const tab=ref(0),busy=ref(false),err=ref(''),dialog=ref(false)
 const form=ref({username:'',password:'',name:''})
 const teams=ref<Team[]>([]),fighter=ref(''),revision=ref(''),dirty=ref(false)
 const latest=computed(()=>data.value.history[0])
-const locked=computed(()=>preview.value||busy.value||data.value.active||data.value.review)
+const locked=computed(()=>preview.value||busy.value||data.value.active||data.value.review||!!data.value.checking)
+const canCheck=computed(()=>!preview.value&&!busy.value&&!data.value.active&&!data.value.refreshing&&!data.value.checking&&!dirty.value)
+const hasHistory=computed(()=>data.value.history.some(r=>r.roomId&&!r.roomClosed))
+const checking=ref(false)
 const eligible=computed(()=>data.value.members.filter(m=>m.entry&&!m.entry.reason).length)
 const members=computed(()=>data.value.members.filter(m=>m.id!==fighter.value))
 const name=(id:string)=>data.value.members.find(m=>m.id===id)?.name||'未选择'
@@ -30,28 +31,7 @@ const filter=ref(''),day=ref('')
 const records=computed(()=>data.value.history.filter(r=>(!day.value||new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(r.at)===day.value)&&
  (!filter.value||[r.team,...r.names,String(r.roomId||'')].some(s=>s.includes(filter.value)))))
 const auctions=computed(()=>records.value.flatMap(run=>run.lots.map(lot=>({run,lot}))))
-const totals=computed(()=>{
- const stats=new Map<string,{name:string;items:Map<string,number>;paid:number;income:number;returned:boolean}>()
- function row(key:string,display:string){
-  if(!stats.has(key))stats.set(key,{name:display,items:new Map(),paid:0,income:0,returned:false})
-  return stats.get(key)!
- }
- for(const r of records.value){
-  const player=(i:number)=>row(r.ids?.[i]||r.names[i],r.names[i])
-  r.rewards.forEach((p,i)=>{
-   const x=player(i)
-   for(const item of [...p.items,...p.medals])if(item.count!=null)x.items.set(item.name,(x.items.get(item.name)||0)+item.count)
-  })
-  for(const lot of r.lots){
-   if(lot.won&&lot.price!=null)player(r.bidderIndex??1).paid+=lot.price
-   for(const d of lot.dividends||[]){
-    const i=r.names.indexOf(d.name)
-    if(i>=0){const x=player(i);x.income+=d.amount;x.returned=true}
-   }
-  }
- }
- return Array.from(stats.values())
-})
+const totals=computed(()=>furnaceTotals(records.value))
 function reset(){
  fighter.value=data.value.fighter
  teams.value=data.value.teams.map(t=>({name:t.name,members:[...t.members]}))
@@ -81,7 +61,17 @@ async function poll(){
  if(!document.hidden)await call()
  if(!disposed)timer=window.setTimeout(poll,data.value.active||data.value.refreshing?1600:6000)
 }
-onMounted(async()=>{await call();if(!data.value.active&&!preview.value)await call('refresh');if(!disposed)timer=window.setTimeout(poll,1200)})
+async function checkRooms(){
+ if(!canCheck.value)return
+ checking.value=true
+ try{await call('check-rooms')}finally{checking.value=false}
+}
+onMounted(async()=>{
+ await call()
+ if(hasHistory.value&&!data.value.roomCheck)await checkRooms()
+ if(!data.value.active&&!data.value.checking&&!preview.value)await call('refresh')
+ if(!disposed)timer=window.setTimeout(poll,1200)
+})
 onBeforeUnmount(()=>{disposed=true;serial++;clearTimeout(timer)})
 function auto(){
  const rows=members.value.filter(m=>m.entry&&!m.entry.reason)
@@ -117,6 +107,10 @@ function start(index?:number){
  const scope=index===undefined?'按顺序执行全部队伍':('执行「'+teams.value[index].name+'」')
  void confirm('start',scope+'。创建困难挑战密码房，通关会消耗官网次数。固定打手「'+name(data.value.fighter)+'」入图跟随后断开。各队队长对每件无人出价的拍品只出价 1 经验，不追价。未确认两人红队、打手获奖或次数减少时停止。',{bid:true,fighter:data.value.fighter,index,revision:revision.value})
 }
+function leaveOldRoom(r:OldRoom){
+ void confirm('leave-old-room','确认让「'+r.host+'」退出「'+r.name+'」？仅在这间房仍是单人等待房、房主未变化时执行。待核对记录仍需单独归档。',
+   {runId:r.runId,roomId:r.roomId,memberId:r.memberId,confirm:true})
+}
 </script>
 <template>
 <section class="panel furnace">
@@ -132,6 +126,24 @@ function start(index?:number){
   <div><small>任务状态</small><strong>{{data.review?'待核对':data.active?'运行中':'空闲'}}</strong></div>
  </div>
  <el-alert v-if="err" type="error" :title="err" :closable="false"/>
+ <div v-if="!preview&&(hasHistory||data.roomCheck?.message)" class="line">
+  <header>
+   <b>历史房间</b>
+   <el-button :disabled="!canCheck" :loading="checking||data.checking" @click="checkRooms">核对历史房间</el-button>
+  </header>
+  <p>仅核对本账号有记录的熔炉房间。托管房主独自在密码房等候时，可逐间确认退房。</p>
+  <template v-if="data.roomCheck">
+   <p v-if="data.roomCheck.error">{{data.roomCheck.error}}</p>
+   <p v-else>上次核对 {{format(data.roomCheck.at)}} · 可退房 {{data.roomCheck.rooms.length}} 间
+    <span v-if="data.roomCheck.blocked"> · {{data.roomCheck.blocked}} 间不满足退房条件，请在官网查看</span>
+   </p>
+   <p v-if="data.roomCheck.message">{{data.roomCheck.message}}</p>
+   <div v-for="r in data.roomCheck.rooms" :key="r.runId" class="bar">
+    <b>{{r.name}}</b> {{r.team}} · 房主 {{r.host}} · {{r.roomId}}
+    <el-button type="danger" plain :disabled="!canCheck" @click="leaveOldRoom(r)">退出此房间</el-button>
+   </div>
+  </template>
+ </div>
  <div v-if="data.active||data.review" class="live">
   <div><b>{{latest?.team}} · {{latest?.stage||'准备中'}}</b><p>房间 {{latest?.roomId||'待确认'}} · {{latest?.lots.length||0}} 件拍品</p></div>
   <el-button v-if="data.active&&data.party?.phase!=='waiting'" type="danger" :disabled="busy||preview" @click="confirm('stop','停止整个队列并断开连接，已提交的出价仍然有效。',{jobId:data.jobId})">停止并核对</el-button>
@@ -188,6 +200,7 @@ function start(index?:number){
   <div v-for="r in data.history" :key="r.id" class="line"><b>{{r.team}} · {{r.stage}}</b>
    <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · <template v-if="r.bidderIndex===0">队长 {{r.names[0]}} · 队员 {{r.names[1]}} · 打手 {{r.names[2]}}{{r.fighterRewarded?'（结算包含打手奖励）':r.fighterExitConfirmed?'（已确认两人红队）':r.fighterDetached?'（仅确认本地断开）':''}}</template><template v-else>{{r.names.join(' / ')}}</template> {{r.state==='archived'?' · 已归档':''}}</p>
    <p v-if="r.fighterRemainingBefore!=null">打手剩余次数 · 开始前 {{r.fighterRemainingBefore}}<template v-if="r.fighterRemainingAfter!==undefined"> → 复查 {{r.fighterRemainingAfter??'未确认'}}</template></p>
+   <p v-if="r.cleanup">{{format(r.cleanup.at)}} · {{r.cleanup.message}}</p>
    <p v-for="(roster,key) in r.battleRosters" :key="key">{{roomNames[key]||key}}参战 · {{roster.join(' / ')||'未确认'}}</p>
   </div>
  </div>
@@ -209,8 +222,10 @@ function start(index?:number){
   </template>
   <template v-else>
    <p>统计官网返回的翻牌奖励与竞拍收支。没有明确金额的分红显示为横线。</p>
-   <div v-for="(x,i) in totals" :key="i" class="line">
-    <b>{{x.name}}</b> · 竞拍支出 {{x.paid}} 经验 · 分红 {{x.returned?x.income:'—'}}
+   <el-alert v-if="totals.unassigned" type="warning" :closable="false"
+    :title="'有 '+totals.unassigned+' 经验分红无法区分收款角色，未计入个人统计。请核对历史记录。'"/>
+   <div v-for="(x,i) in totals.rows" :key="i" class="line">
+    <b>{{x.name}}</b> {{data.members.find(m=>m.id===x.id)?.username}} · 竞拍支出 {{x.paid}} 经验 · 分红 {{x.returned?x.income:'—'}}
     <p>{{Array.from(x.items,([k,v])=>k+' × '+v).join('、')||'暂无已确认数量的物品'}}</p>
    </div>
    <h3>逐场奖励</h3>

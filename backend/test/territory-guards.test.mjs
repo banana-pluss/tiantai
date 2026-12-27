@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import {test} from "node:test";
+import {TerritoryRunner} from "../src/territory.js";
+import {Pacer} from "../src/pacer.js";
+import {chinaDateKey} from "../src/utils.js";
+
+const direct=id=>({id,name:"plot-"+id,canAttack:true,occupier:{userId:id+100}});
+const lottery=id=>({...direct(id),contest:{id:"r"+id}});
+function fixture({config={},slots=[direct(1),direct(2)],limit=8,pacer,remaining=3,
+    personal={mine:[]},prepare,settle,round,supply,target=0,pendingRounds={},pendingAttack}={}){
+  const state={territory:{attackedSlots:[],pendingRounds,pendingAttack,lastRegisterAtByRound:{},lastFetchAt:{},
+    slotBackoffUntil:{},stats:{attacks:0,settles:0,refills:0,registers:0},results:[]}};
+  let now=Date.now(),stamina=0;
+  const reads=[],writes=[],saves=[],uses=[];
+  const store={get:k=>state[k],update:fn=>fn(state),flush:async()=>{saves.push(structuredClone(state.territory));}};
+  const logger={debug(){},warn(){},info(){},error(){}};
+  const api={nowMs:()=>now,async get(path){
+    reads.push(path);
+    if(path.endsWith("/maps"))return {maps:[],attacksRemaining:remaining};
+    if(path.endsWith("/my"))return typeof personal==="function"?personal():personal;
+    if(path.endsWith("/map/a"))return {id:"a",slots};
+    if(path.includes("/round/"))return round(path.split("/").at(-1));
+    if(path.endsWith("/character"))return {stamina,max_stamina:300};
+    if(path.endsWith("/stamina-supply"))return {items:supply};
+    if(path.endsWith("/logs"))return {logs:[]};
+    throw Error("Unexpected read "+path);
+  },async request(method,path,{body}){
+    const op=path.split("/").at(-1);
+    writes.push(op);
+    if(op==="prepare")return prepare?prepare(body):{battleToken:"ephemeral"};
+    if(op==="settle")return settle?settle(body):{data:{result:"lose"}};
+    if(op==="register"){
+      if(stamina<target)throw Error("体力不足，需要"+target);
+      return {status:"registered"};
+    }
+    throw Error("Unexpected write "+path);
+  },async post(path,{itemId,quantity}){
+    uses.push([itemId,quantity]);
+    stamina+=({stamina_bread:10,stamina_small:20,stamina_medium:50})[itemId]*quantity;
+  }};
+  const runner=new TerritoryRunner({api,store,logger,pacer:pacer??new Pacer({readGapMs:0,maxWritesPerMinute:limit}),
+    config:{restEnabled:false,readGapMs:0,writeGapMs:0,maps:["a"],...config}});
+  return {runner,reads,writes,saves,store,state:state.territory,uses,advance:ms=>{now+=ms;}};
+}
+
+test("reserve both prepare and settle on both budgets before attacking",async()=>{
+  for(const options of [{limit:1},{config:{maxWritesPerMinute:1}}]){
+    const f=fixture(options);
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,[]);
+    assert.ok(f.runner.writeBudget.canWrite());
+    assert.ok(f.runner.pacer.canWrite());
+    assert.equal(f.state.pendingAttack,undefined);
+  }
+  const global=new Pacer({maxWritesPerMinute:8});
+  for(let i=0;i<7;i++)global.takeWrite();
+  const f=fixture({pacer:global});
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,[]);
+  assert.ok(global.canWrite(1));
+  assert.ok(f.runner.writeBudget.canWrite(8));
+});
+
+test("reserved settlement survives concurrent jobs; an empty plot releases unused budget",async()=>{
+  const pacer=new Pacer({maxWritesPerMinute:2});
+  const other=fixture({pacer});
+  const f=fixture({pacer,prepare:async()=>{
+    await other.runner.runOnce();
+    return {battleToken:"ephemeral"};
+  }});
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,["prepare","settle"]);
+  assert.deepEqual(other.writes,[]);
+  assert.ok(!pacer.canWrite());
+  assert.ok(f.saves[0].pendingAttack);
+  assert.ok(!f.saves.at(-1).pendingAttack);
+  assert.ok(!JSON.stringify(f.saves).includes("ephemeral"));
+  const empty=fixture({limit:2,config:{maxWritesPerMinute:2},prepare:()=>({isEmpty:true})});
+  await empty.runner.runOnce();
+  assert.deepEqual(empty.writes,["prepare"]);
+  assert.ok(empty.runner.pacer.canWrite()&&empty.runner.writeBudget.canWrite());
+});
+
+test("uncertain responses stay pending across restart and require exact acknowledgement",async()=>{
+  for(const options of [
+    {settle:()=>{throw Error("timeout");}},
+    {settle:()=>({data:{success:false,result:"win"}})},
+    {settle:()=>({data:{}})},
+    {prepare:()=>{throw Error("timeout");}},
+  ]){
+    const f=fixture(options);
+    await f.runner.runOnce();
+    assert.equal(f.writes.filter(x=>x==="prepare").length,1);
+    const pending=f.saves.at(-1).pendingAttack;
+    assert.equal(f.runner.getControl().attackReview.id,pending.id);
+    const next=fixture({pendingAttack:pending,personal:{mine:[{mapName:"a"}]}});
+    await next.runner.runOnce();
+    assert.deepEqual(next.writes,[]);
+    await assert.rejects(next.runner.acknowledgeAttack("wrong"),/待核对/);
+    const flush=next.store.flush;
+    next.store.flush=async()=>{throw Error("write failure");};
+    await assert.rejects(next.runner.acknowledgeAttack(pending.id),/write failure/);
+    assert.equal(next.state.pendingAttack.id,pending.id);
+    assert.equal(next.state.results.length,0);
+    next.store.flush=flush;
+    await next.runner.acknowledgeAttack(pending.id);
+    assert.equal(next.runner.getControl().attackReview,null);
+    await next.runner.runOnce();
+    assert.ok(next.reads.includes("/qpet/territory/my"));
+    assert.deepEqual(next.writes,[]);
+  }
+});
+
+test("stop after gaining territory, spending last attempt or pausing mid-prepare",async()=>{
+  const won=fixture({settle:()=>({result:"win"})});
+  const spent=fixture({remaining:1});
+  const paused=fixture({prepare:()=>{
+    paused.runner.applyControl({autoRegister:false});
+    return {battleToken:"ephemeral"};
+  }});
+  for(const f of [won,spent,paused]){
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,["prepare","settle"]);
+    assert.equal(f.state.stats.settles,1);
+  }
+  assert.equal(spent.runner.getStatus().attacksRemaining,0);
+  assert.equal(won.runner.getStatus().attacksRemaining,2);
+  const keep=fixture({config:{skipAttackWhenHasTerritory:false},settle:()=>({result:"win"})});
+  await keep.runner.runOnce();
+  assert.deepEqual(keep.writes,["prepare","settle","prepare","settle"]);
+});
+
+test("unknown holdings or invalid quota cannot authorize a new attack",async()=>{
+  for(const options of [{personal:()=>{throw Error("timeout");}},{personal:{}},{personal:{success:false,mine:[]}},
+     {remaining:null},{remaining:true},{remaining:""},{remaining:-1},{remaining:1.5}]){
+    const f=fixture(options);
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,[]);
+    assert.deepEqual(f.runner.duelTargets(),[]);
+  }
+});
+
+test("refill plans must fit both the number of requests and remaining daily doses",async()=>{
+  const options={slots:[lottery(1)],config:{supplyMaxAttempts:1}};
+  const mixed={stamina_small:{quantity:1,dailyRemaining:1},stamina_bread:{quantity:1}};
+  const two=fixture({...options,supply:mixed,target:30});
+  const one=fixture({...options,supply:{stamina_small:{quantity:6,dailyRemaining:1}},target:40});
+  for(const f of [two,one]){
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,["register"]);
+    assert.deepEqual(f.uses,[]);
+  }
+  const single=fixture({...options,supply:{...mixed,stamina_medium:{quantity:1}},target:30});
+  await single.runner.runOnce();
+  assert.deepEqual(single.writes,["register","register"]);
+  assert.deepEqual(single.uses,[["stamina_medium",1]]);
+  const grouped=fixture({...options,supply:{stamina_small:{quantity:4,dailyRemaining:2}},target:40});
+  await grouped.runner.runOnce();
+  assert.deepEqual(grouped.uses,[["stamina_small",2]]);
+});
+
+test("numeric pending rounds rotate; malformed and mismatched results remain pending",async()=>{
+  const pendingRounds={};
+  for(let n=1;n<=5;n++)pendingRounds[n]={at:Date.now()-5000,slotId:n,slotName:"p"+n};
+  const f=fixture({remaining:0,pendingRounds,round:id=>{
+    if(id==="1")throw Error("timeout");
+    if(id==="2")return {data:{}};
+    if(id==="3")return {status:"registering"};
+    if(id==="4")return {registration:{status:"win",roundId:"5"}};
+    return {data:{status:"finished",registration:{status:"lose",roundId:id}}};
+  }});
+  await f.runner.runOnce();
+  assert.equal(Object.keys(f.state.pendingRounds).length,5);
+  f.advance(5100);
+  await f.runner.runOnce();
+  assert.deepEqual(Object.keys(f.state.pendingRounds),["1","2","3","4"]);
+  assert.equal(f.state.results.length,1);
+  assert.equal(f.reads.filter(p=>p.includes("/round/"))[4],"/qpet/territory/round/5");
+  assert.equal(f.reads.filter(p=>p.endsWith("/round/1")).length,1);
+  assert.deepEqual(f.state.attackedSlots,["p5","slot:5"]);
+});
+
+test("late lottery settlement from yesterday must not block today's plot",async()=>{
+  const yesterday=Date.now()-86_400_000;
+  const pendingRounds={past:{slotName:"same",slotId:3,at:yesterday},known:{slotId:4,at:Date.now()-5000,day:chinaDateKey(yesterday)}};
+  const f=fixture({pendingRounds,remaining:0,round:()=>({registration:{status:"lose"}})});
+  await f.runner.runOnce();
+  assert.deepEqual(f.state.pendingRounds,{});
+  assert.deepEqual(f.state.attackedSlots,[]);
+  assert.equal(f.state.results.length,2);
+});

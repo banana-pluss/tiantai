@@ -50,11 +50,11 @@ test('durable once per lot, never chase, ignore late snapshots',async()=>{
 });
 
 function simulateRoom(scenario, members, {persist,signal=new AbortController().signal,
-    settlement={auctionActive:true},leave,finish}={}){
+    settlement={auctionActive:true},leave,finish,beforeComplete,onSync,waiting=false,allowIncomplete=false,partyOverride}={}){
   const [leader,member,fighter]=members.map(m=>m.userId);
   const size=scenario==='free1'?1:scenario==='free2'?2:3;
   const owned=members.slice(0,size);
-  const party=scenario.startsWith('free')?freeRoom({ids:owned.map(m=>m.id),roomName:'周四',password:'thursday',bid:true},'furnace'):undefined;
+  const party=partyOverride??(scenario.startsWith('free')?freeRoom({ids:owned.map(m=>m.id),roomName:'周四',password:'thursday',bid:true},'furnace'):undefined);
   const bidder=party?member:leader;
   const room={...valid,players:[],furnaceTeams:{red:[]}};
   const sockets=[],route=[],bids=[],saved={};
@@ -75,8 +75,11 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
       assert.equal(s.connected,true);
       assert.deepEqual(p,{roomId:room.id,userId:m.userId});
       assert.ok(party || m.userId!==fighter);
-      assert.ok(saved.rewards);
-      if(settlement.auctionActive)assert.ok(saved.lots?.length && saved.lots.every(lot=>lot.settled));
+      if(waiting)assert.equal(route.length,0);
+      else {
+        assert.ok(saved.rewards);
+        if(settlement.auctionActive&&!allowIncomplete)assert.ok(saved.lots?.length && saved.lots.every(lot=>lot.settled));
+      }
       if(leave)return leave(s,p,host);
       setImmediate(()=>s.emit(m.userId===leader?'game_room_disbanded':'game_left_room',p));
     });
@@ -155,10 +158,12 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
       host.emit('furnace_battle_started',{roomId:key,team:'red',membersInRoom:party||scenario==='included'||scenario==='retained'?[leader,member,fighter]:[leader,member]});
       doorStatus[key]=true;
       host.emit('furnace_battle_result',{targetRoomId:key,won:true,doorStatus});
+      if(key==='R8')beforeComplete?.(sockets);
       if(key==='R8')host.emit('furnace_complete',{mode:'challenge',...settlement,
         rewards:[{userId:2,items:[{itemName:'ticket',quantity:150}]}]});
     });
     s.on('furnace_auction_sync',()=>{
+      if(onSync)return onSync(s);
       s.emit('furnace_auction_started',snapshot('a'));
       if(size===1)queueMicrotask(()=>s.emit('furnace_auction_finished',{closedLots:[
         {lot:lot('a'),settlement:{sold:true,winnerId:2,amount:1}}]}));
@@ -317,7 +322,7 @@ for(const [label,reply] of [
   assert.ok(sim.sockets.every(s=>!s.connected));
 });
 
-async function runFixedTeams(t,leave){
+async function runFixedTeams(t,leave,options={}){
   const user={id:'owner',enabled:true};
   const roster=[...members,...[4,5].map(userId=>({id:'a'+userId,userId,name:'n'+userId}))];
   const teams=[1,4].map(i=>({name:'team'+i,members:['a'+i,'a'+(i+1)]}));
@@ -327,7 +332,7 @@ async function runFixedTeams(t,leave){
     storage:{globalDoc:()=>({readDocument:async()=>data,writeDocument:async()=>{}})},
     users:{findById:()=>user},networkForOwner:()=>({}),read:async()=>fresh,
     room:async({members,save,signal})=>{
-      const sim=simulateRoom(rooms.length?'retained':'removed',members,{persist:save,signal,leave});
+      const sim=simulateRoom(rooms.length?'retained':'removed',members,{persist:save,signal,leave,...options});
       rooms.push(sim);
       return sim.task;
     }
@@ -452,6 +457,90 @@ test('do not start team two after '+reason+' fighter quota',async t=>{
   assert.match(row.stage,/打手/);
   assert.equal(remaining.length,0);
   await service.stopAll();
+});
+
+for(const acknowledged of [false,true])test('cancelling a waiting group needs member exit receipts: '+acknowledged,async t=>{
+  const user={id:'owner',enabled:true};
+  const config={revision:'x',ids:['a1','a2'],roomName:'free',password:'thursday'};
+  const data={owner:{members,fighter:'a3',revision:'x',teams:[],history:[]}};
+  const events=[];
+  let simulation;
+  const service=await furnaceService({
+    storage:{globalDoc:()=>({readDocument:async()=>data,writeDocument:async()=>{}})},
+    users:{findById:()=>user},networkForOwner:()=>({}),read:async()=>fresh,
+    room:async({save,signal,party})=>{
+      simulation=simulateRoom('free2',members,{persist:save,signal,waiting:true,partyOverride:party,leave(s,p){
+        events.push('leave '+p.userId);
+        if(acknowledged)setImmediate(()=>{
+          assert.ok(s.connected);
+          events.push('ack '+p.userId);
+          s.emit('game_left_room',p);
+        });
+      }});
+      return simulation.task;
+    }
+  });
+  t.after(()=>service.stopAll());
+  await service.operate(user,'open-room',config);
+  await t.waitFor(()=>assert.equal(service.view(user).party?.phase,'waiting'));
+  await service.operate(user,'cancel-room',{partyId:service.view(user).party.id});
+  await t.waitFor(()=>assert.equal(service.view(user).active,false));
+  const state=service.view(user);
+  assert.equal(state.review,!acknowledged);
+  assert.equal(state.history[0].state,acknowledged?'stopped':'review');
+  assert.equal(state.history[0].roomId,valid.id);
+  assert.deepEqual(events,acknowledged?['leave 2','ack 2','leave 1','ack 1']:['leave 2']);
+  assert.ok(simulation.sockets.every(s=>!s.connected));
+  if(!acknowledged)await assert.rejects(service.operate(user,'open-room',config),/请先核对/);
+});
+
+for(const payload of [{lotId:'a'},{currentLot:lot('a')},{}])
+test('free group respects another bid received before host settlement: '+JSON.stringify(payload),async t=>{
+  const sim=simulateRoom('free2',members,{
+    beforeComplete(sockets){
+      sockets[1].emit('furnace_auction_started',snapshot('a'));
+      sockets[1].emit('furnace_auction_bid_update',{...payload,currentBid:{userId:3,amount:1}});
+    },
+    onSync(s){
+      s.emit('furnace_auction_started',snapshot('a'));
+      setImmediate(()=>s.emit('furnace_auction_finished',{closedLots:[
+        {lot:lot('a'),settlement:{sold:true,winnerId:3,amount:1}}
+      ]}));
+    }
+  });
+  await t.waitFor(()=>assert.equal(sim.party.view().phase,'waiting'));
+  sim.sockets[0].emit('game_player_joined',{roomId:valid.id,player:{id:3,username:'guest',isReady:true}});
+  const view=sim.party.view();
+  sim.party.control('begin-room',{partyId:view.id,rosterVersion:view.revision,confirm:true});
+  await sim.task;
+  assert.deepEqual(sim.bids,[]);
+  assert.equal(sim.saved.lots[0].status,'他人成交');
+  assert.deepEqual(sim.leaves,[2,1]);
+});
+
+test('late lot detail repairs a partial finish before either role leaves',async()=>{
+  const sim=simulateRoom('removed',members,{finish(s,final){
+    s.emit('furnace_auction_finished',{closedLots:[final.closedLots[0]]});
+    setImmediate(()=>s.emit('furnace_auction_lot_closed',final.closedLots[1]));
+  }});
+  assert.equal((await sim.task).auctionIncomplete,undefined);
+  assert.ok(sim.saved.lots.every(row=>row.settled));
+  assert.deepEqual(sim.leaves,[2,1]);
+  assert.equal(sim.bids.length,2);
+});
+
+test('missing final lot after sync is flagged for review, blocks team two and never re-bids',async t=>{
+  const {service,user,rooms}=await runFixedTeams(t,undefined,{allowIncomplete:true,finish(s){
+    s.emit('furnace_auction_finished',{closedLots:[{lot:lot('b'),settlement:{}}]});
+  }});
+  const [row]=service.view(user).history;
+  assert.equal(rooms.length,1);
+  assert.equal(row.state,'review');
+  assert.equal(row.roomClosed,true);
+  assert.match(row.stage,/成交明细不全/);
+  assert.equal(row.lots[1].status,'结算待核对');
+  assert.equal(rooms[0].bids.length,2);
+  assert.deepEqual(rooms[0].leaves,[2,1]);
 });
 
 test('legacy saved groups rotate captains and recheck the same fighter before each room',async t=>{

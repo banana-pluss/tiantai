@@ -9,8 +9,10 @@ with tempfile.TemporaryDirectory() as temp:
     password=secrets.token_urlsafe()
     subprocess.run([node,"init-admin.mjs","users.json"],input=password.encode(),cwd=cwd,check=True)
     (cwd/"offline.mjs").write_text('import {Socket} from "node:net"; Socket.prototype.connect=()=>{throw Error("offline")};')
+    (cwd/"src/account-login.js").rename(cwd/"src/account-login-original.js")
     (cwd/"src/account-login.js").write_text('''
 import {generateKeyPairSync} from "node:crypto";
+export {checkGameAccount,loginRole} from "./account-login-original.js";
 const privateKeyJwk=generateKeyPairSync("ec",{namedCurve:"P-256"}).privateKey.export({format:"jwk"});
 export async function loginAndBind(base,username){return {username,token:"offline",privateKeyJwk};}
 export function passwordLogin(){throw Error("offline");}
@@ -49,8 +51,13 @@ export function registerSigningKey(){throw Error("offline");}
             if count==0:
                 for n in range(21):
                     req('/api/accounts/add',dict(username='mock'+str(n),password='offline'))
+                req('/api/tower?account=acc1',dict(action='configure',enabled=False,floor=37,time='07:35'))
             assert len(req('/api/accounts')['accounts'])==21
+            towers={row['id']:row for row in req('/api/tower')['rows']}
+            assert len(towers)==21 and not any(row['enabled'] for row in towers.values())
+            assert towers['acc1']['floor']==37 and towers['acc1']['time']=='07:35'
+            assert towers['acc2']['floor']==1 and towers['acc2']['time']=='08:00'
         finally:
             proc.terminate()
             proc.wait(10)
-    print("PASS empty accounts, admin setup, 21 mock accounts, restart and persistence")
+    print("PASS empty accounts, admin setup, 21 mock accounts, restart and tower settings persistence")

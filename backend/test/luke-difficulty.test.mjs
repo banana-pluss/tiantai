@@ -5,7 +5,7 @@ import {lukeRaidService} from "../src/luke-raid.js";
 import {roster,validateTeam} from "../src/luke-roster.js";
 
 const user={id:"u",enabled:true};
-async function fixture(reply={}){
+async function fixture(reply={},beforeSave){
   const members=["light","dark"].map((team,i)=>({
     id:team,userId:i+1,username:team,displayName:team,team,captain:true
   }));
@@ -15,7 +15,10 @@ async function fixture(reply={}){
   const created=[],sockets=[],starts=[];
   const init=()=>lukeRaidService({
     users:{findById:()=>user},storage:{globalDoc:()=>({
-      readDocument:async()=>structuredClone(db),writeDocument:async value=>{db=structuredClone(value);}
+      readDocument:async()=>structuredClone(db),writeDocument:async value=>{
+        beforeSave?.(value.users.u);
+        db=structuredClone(value);
+      }
     })},
     apiBase:"https://fixture.invalid",networkForOwner:()=>({}),fetchEntry:async()=>({reason:""}),
     socketFactory(){
@@ -309,6 +312,66 @@ test("a settlement already received cannot be replaced by an exit",async t=>{
   await t.waitFor(()=>assert.equal(f.service.view(user).run.phase,"complete"),{timeout:3000});
   assert.equal(f.service.view(user).results.length,1);
 });
+
+for(const mode of ["transient","review","offline","shutdown"]){
+  test("Luke settlement survives a failed write without replay: "+mode,async t=>{
+    let writes=0,offline=mode==="offline"||mode==="shutdown";
+    const f=await fixture({},state=>{
+      if(!state.results?.length)return;
+      writes++;
+      if(offline||writes<=(mode==="transient"?1:2))throw Error("storage unavailable");
+    });
+    t.after(()=>f.service.stopAll());
+    const {run:{id:runId}}=await f.act("start");
+    const final={roomId:"R",playerResults:[{userId:1,lukeEnergy:8,beansEarned:25}]};
+    for(const s of f.sockets)s.emit("raid_complete",final);
+    await t.waitFor(()=>assert.equal(f.service.view(user).results.length,1),{timeout:4000});
+    const view=f.service.view(user,runId);
+    assert.equal(view.results[0].id,runId);
+    assert.equal(view.results[0].rows[0].beans,25);
+    assert.equal(view.results[0].rows[0].energy,8);
+    assert.ok(f.sockets.every(s=>!s.connected));
+    assert.equal(writes,mode==="transient"?2:3);
+    if(mode!=="transient"){
+      assert.equal(view.run.phase,"paused");
+      assert.equal(view.canResume,false);
+      assert.equal(view.canLeave,false);
+      assert.equal(f.service.summary(user).review,true);
+      await assert.rejects(f.act("start"),/运行/);
+      await assert.rejects(f.act("acknowledge-no-room",{runId}),/不能解除/);
+      if(offline){
+        assert.match(view.run.message,/内存/);
+        assert.equal(f.db().users.u.run.phase,"running");
+        await assert.rejects(f.act("acknowledge-ended",{runId}),/storage unavailable/);
+        assert.equal(f.service.view(user).run.phase,"paused");
+        assert.deepEqual(f.service.view(user).results,view.results);
+        offline=false;
+      }
+      let service=f.service;
+      if(mode!=="offline"){
+        await f.service.stopAll();
+        service=await f.init();
+        t.after(()=>service.stopAll());
+        assert.equal(service.view(user).run.phase,"paused");
+        assert.doesNotMatch(service.view(user).run.message,/内存/);
+        assert.deepEqual(service.view(user).results,view.results);
+      }
+      const saved=await service.operate(user,"acknowledge-ended",{runId});
+      assert.equal(saved.running,false);
+      assert.equal(saved.run.phase,"complete");
+      assert.equal(saved.results.length,1);
+      assert.equal(service.summary(user).review,false);
+    }
+    const state=f.db().users.u;
+    assert.equal(state.run.phase,"complete");
+    assert.equal(state.run.pendingSettlement,undefined);
+    assert.deepEqual(state.results,view.results);
+    assert.deepEqual(state.attempts.map(a=>a.runId),[runId]);
+    assert.equal(f.starts.length,1);
+    assert.equal(f.created.length,1);
+    assert.equal(f.sockets.length,2);
+  });
+}
 
 test("silent host times out and keeps the attempt pending for review",async t=>{
   const f=await fixture();

@@ -74,6 +74,10 @@ function appendBezier(target, from, to, count, spread) {
 }
 
 export class FarmRunner {
+  // A quick pause/resume still ends this pass. The next pass reads fresh plots.
+  #pauseRequested = false;
+  get #paused() { return this.#pauseRequested || !this.cfg.enabled; }
+
   constructor({ api, store, config, logger, notifier = null }) {
     this.api = api;
     this.store = store;
@@ -116,6 +120,7 @@ export class FarmRunner {
   }
 
   applyControl(partial = {}) {
+    if (partial.enabled === false) this.#pauseRequested = true;
     const keys = [
       "enabled",
       "crop", "eveningCrop", "eveningStartMinutes", "doubleBeforeHarvest",
@@ -129,6 +134,7 @@ export class FarmRunner {
 
   async runOnce(reason = "定时检查") {
     if (!this.cfg.enabled) return 60_000;
+    this.#pauseRequested = false;
     this.lastRunFailed = false;
     try {
       const delay = await this.#run(reason);
@@ -161,8 +167,11 @@ export class FarmRunner {
     const farm = this.#farmFromResponse(payload);
     const summary = this.#analyzeFarm(farm);
     this.lastSummary = summary;
+    if (this.#paused) return 60_000;
     let access = await this.#getAccess();
+    if (this.#paused) return 60_000;
     await this.#maybeFestivalDaily(summary);
+    if (this.#paused) return 60_000;
     this.#syncEveningPlan(summary);
 
     let acted = false;
@@ -209,6 +218,7 @@ export class FarmRunner {
             this.logger.info("farm", `双倍收获成功 ${doubled} 块，费用 ${Math.max(0, doubled) * DOUBLE_COST}，等待 ${wait.seconds} 秒后收菜`);
             return wait.until - Date.now() + randomDelay(200, 900);
           }
+          if (this.#paused) return 60_000;
           // Keep this batch on the harvest path if the harvest request needs a retry.
           this.store.update((state) => { state.farm.doubleHarvestWait = { seconds: 0, until: now }; });
         }
@@ -236,6 +246,7 @@ export class FarmRunner {
         this.logger.warn("farm", `净收益：以下作物缺少固定价值，未完整计入：${batch.unknownCrops.join("、")}`);
       }
       this.logger.info("farm", `翻地收菜完成，收获 ${harvested} 块 · 收益 ${harvestIncome} · 种子 ${seedExpenses} · 今日净收益 ${this.#dailyNetProfit()}`);
+      if (this.#paused) return 60_000;
       const freshPayload = await this.#request("GET", "/farm", {}, "收菜后核验");
       const freshFarm = this.#farmFromResponse(freshPayload);
       const freshSummary = this.#analyzeFarm(freshFarm);
@@ -244,11 +255,13 @@ export class FarmRunner {
       delay = this.#nextDelay(freshSummary);
     }
 
+    if (this.#paused) return 60_000;
     if (this.state.harvestWait) this.store.update((state) => { state.farm.harvestWait = null; });
     if (this.state.doubleHarvestWait) this.store.update((state) => { state.farm.doubleHarvestWait = null; });
 
     if (this.lastSummary.withered > 0) {
       await this.#removeWithered(currentFarm, this.lastSummary);
+      if (this.#paused) return 60_000;
       currentFarm = this.#farmFromResponse(await this.#request("GET", "/farm", {}, "清理后核验"));
       const remaining = this.#analyzeFarm(currentFarm);
       if (remaining.withered < this.lastSummary.withered) {
@@ -267,6 +280,7 @@ export class FarmRunner {
       const emptySummary = this.lastSummary;
       if (emptySummary.empty > 0) {
         await sleep(randomDelay(350, 1800));
+        if (this.#paused) return 60_000;
         if (this.cfg.christmasPlanEnabled) {
           const plan = this.#christmasPlan(emptyFarm, emptySummary, access);
           if (!plan) throw new Error("圣诞定制计划未生成，已阻止普通补种");
@@ -291,7 +305,7 @@ export class FarmRunner {
           acted = true;
           this.store.update((state) => {
             state.farm.stats.plants += planted;
-            if (useEvening) {
+            if (useEvening && (!this.#paused || planted >= emptySummary.empty)) {
               state.farm.evening.lastPlantedDate = state.farm.evening.pendingDate;
               state.farm.evening.pendingDate = "";
               state.farm.evening.pendingMatureAt = 0;
@@ -667,6 +681,7 @@ export class FarmRunner {
     }
     let count = 0;
     for (const [index, item] of targets.entries()) {
+      if (this.#paused) break;
       try {
         await this.#request("POST", `/farm/slots/${item.slotIndex}/item`, this.#actionBody("use-item", { itemId: "double_exp" }), "逐地块双倍");
         count += 1;
@@ -683,6 +698,7 @@ export class FarmRunner {
   async #removeWithered(farm, summary) {
     const targets = this.#slotsByState(farm, "withered", summary.serverNow);
     for (const [index, item] of targets.entries()) {
+      if (this.#paused) break;
       try {
         await this.#request("POST", `/farm/slots/${item.slotIndex}/remove`, this.#actionBody("remove"), "清理枯萎");
       } catch (error) {
@@ -713,6 +729,7 @@ export class FarmRunner {
     let income = 0;
     let incomeKnown = false;
     for (const item of targets) {
+      if (this.#paused) break;
       const alreadyExplored = item.slot?.alreadyExploredByVisitor === true
         || item.slot?.already_explored_by_visitor === true;
       if (canExplore && !alreadyExplored) {
@@ -724,6 +741,7 @@ export class FarmRunner {
           if (!/已翻|已经.*翻|不能翻|无需翻|没有.*翻|already.*explor/i.test(errorMessage(error))) throw error;
         }
       }
+      if (this.#paused) break;
       const payload = await this.#request("POST", `/farm/slots/${item.slotIndex}/harvest`, this.#actionBody("harvest"), "收获");
       const gained = this.#harvestIncomeFromResponse(payload);
       if (Number.isFinite(gained)) {
@@ -750,6 +768,7 @@ export class FarmRunner {
     const targets = this.#slotsByState(farm, "empty", summary.serverNow);
     let count = 0;
     for (const item of targets) {
+      if (this.#paused) break;
       await this.#request("POST", `/farm/slots/${item.slotIndex}/plant`, this.#actionBody("plant", { cropId: crop.id }), "逐地块补种");
       count += 1;
       await sleep(randomInt(250, 900));
@@ -790,6 +809,7 @@ export class FarmRunner {
         const item = plan.emptySlots[index];
         let lastError;
         for (const cropId of crop.candidates || [crop.id]) {
+          if (this.#paused) return index;
           try {
             await this.#request("POST", `/farm/slots/${item.slotIndex}/plant`, this.#actionBody("plant", { cropId }), "圣诞补种");
             lastError = null;
@@ -818,7 +838,7 @@ export class FarmRunner {
   }
 
   async #accelerateAfterPlant(farm, access, plantedCount) {
-    if (!(plantedCount > 0 && this.cfg.accelerateAfterPlant)) return 0;
+    if (this.#paused || !(plantedCount > 0 && this.cfg.accelerateAfterPlant)) return 0;
     if (access?.isPremium) {
       try {
         const payload = await this.#request("POST", "/farm/actions/accelerate-all", this.#actionBody("accelerate-all"), "批量加速");
@@ -837,6 +857,7 @@ export class FarmRunner {
         }
       }
     }
+    if (this.#paused) return 0;
     const freshPayload = await this.#request("GET", "/farm", {}, "加速前刷新");
     const freshFarm = this.#farmFromResponse(freshPayload);
     const summary = this.#analyzeFarm(freshFarm);
@@ -845,6 +866,7 @@ export class FarmRunner {
       .filter((item) => !this.#isSlotAccelerated(item.slot));
     let count = 0;
     for (const item of targets) {
+      if (this.#paused) break;
       try {
         await this.#request("POST", `/farm/slots/${item.slotIndex}/item`, this.#actionBody("use-item", { itemId: ACCELERATE_ITEM_ID }), "逐地块加速");
         count += 1;
@@ -883,14 +905,16 @@ export class FarmRunner {
     const date = new Date(timestamp);
     const beijing = new Date(date.getTime() + 8 * 60 * 60_000);
     const minutes = beijing.getUTCHours() * 60 + beijing.getUTCMinutes();
-    return minutes >= Number(this.cfg.eveningStartMinutes || 1200) && minutes < 1440 && timestamp >= serverNow - 24 * 60 * 60_000;
+    return minutes >= Number(this.cfg.eveningStartMinutes ?? 1200) && minutes < 1440 && timestamp >= serverNow - 24 * 60 * 60_000;
   }
 
   #syncEveningPlan(summary) {
     this.store.update((state) => {
       const plan = state.farm.evening;
       const today = chinaDateKey(summary.serverNow);
-      if (plan.pendingDate && plan.pendingDate < today) {
+      if (plan.pendingDate && (plan.pendingDate < today ||
+          !this.#isEveningMature(plan.pendingMatureAt, summary.serverNow) ||
+          chinaDateKey(plan.pendingMatureAt) !== plan.pendingDate)) {
         plan.pendingDate = "";
         plan.pendingMatureAt = 0;
       }
@@ -908,7 +932,8 @@ export class FarmRunner {
   #shouldUseEveningCrop(summary) {
     const plan = this.state.evening || {};
     const today = chinaDateKey(summary.serverNow);
-    return plan.pendingDate === today && plan.lastPlantedDate !== today;
+    return plan.pendingDate === today && plan.lastPlantedDate !== today &&
+      plan.pendingMatureAt <= summary.serverNow && this.#isEveningMature(plan.pendingMatureAt, summary.serverNow);
   }
 
   #errorBackoff(streak, retryAfterMs = 0) {

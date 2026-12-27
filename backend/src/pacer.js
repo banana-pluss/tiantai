@@ -2,6 +2,26 @@
 // 写请求共用每分钟额度与限频冷却（站点按 IP 限频，多账号必须共享）。
 import { sleep } from "./utils.js";
 
+// Held writes count against the same budget as all other jobs. Start the
+// rolling minute when each request is actually sent, not when it is reserved.
+const heldWrites = new WeakMap();
+export function reserveWrites(pacer, count) {
+  if (!pacer.canWrite(count)) return null;
+  heldWrites.set(pacer, (heldWrites.get(pacer) || 0) + count);
+  return {
+    take() {
+      if (!count) throw Error("预留写入额度已用完");
+      --count;
+      heldWrites.set(pacer, heldWrites.get(pacer) - 1);
+      pacer.takeWrite();
+    },
+    release() {
+      heldWrites.set(pacer, heldWrites.get(pacer) - count);
+      count = 0;
+    },
+  };
+}
+
 export class Pacer {
   constructor({ readGapMs = 2000, maxWritesPerMinute = 8, cooldownStartMs = 5000, cooldownMaxMs = 60000 } = {}) {
     this.readGapMs = Math.max(0, Number(readGapMs) || 0);
@@ -35,7 +55,7 @@ export class Pacer {
 
   canWrite(count = 1) {
     this.#trim();
-    return Date.now() >= this.cooldownUntil && this.writeStamps.length + count <= this.maxWritesPerMinute;
+    return Date.now() >= this.cooldownUntil && this.writeStamps.length + (heldWrites.get(this) || 0) + count <= this.maxWritesPerMinute;
   }
 
   takeWrite() {

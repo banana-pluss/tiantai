@@ -685,6 +685,25 @@ export class Dashboard {
         await this.handleAdmin(request, response, url, user, token);
         return;
       }
+      if (url.pathname === "/api/tower") {
+        const service=this.accountManager.tower;
+        if(method==="GET"){
+          this.json(response,200,{rows:this.userAccounts(user).map(service.view)});
+          return;
+        }
+        if(method!=="POST"||this.preview){
+          this.json(response,this.preview?403:405,{error:this.preview?"只读预览":"method not allowed"});
+          return;
+        }
+        const body=await readJsonBody(request);
+        const id=url.searchParams.get("account");
+        const acct=id&&this.findAccountFor(user,id);
+        if(!acct){this.json(response,404,{error:"账号不存在"});return;}
+        if(!["configure","refresh","run","resolve"].includes(body.action))throw Error("无效的斗神塔操作");
+        await service.operate(acct,body.action,body);
+        this.json(response,200,{ok:true,row:service.view(acct)});
+        return;
+      }
       if (url.pathname === "/api/gang-boss") {
         const service = this.accountManager.gangBoss;
         if (method === "GET") {
@@ -871,6 +890,16 @@ export class Dashboard {
           return;
         }
         const control = url.pathname === "/api/farm/control" ? acct.farmControl : acct.territoryControl;
+        if (url.pathname === "/api/territory/control" && body.action === "acknowledge-attack") {
+          if (this.preview) {
+            this.json(response, 403, {error:"只读预览"});
+            return;
+          }
+          if (!accountId || body.confirm !== true || !acct.territory) throw Error("请先选择账号并核对本场结果");
+          await acct.territory.acknowledgeAttack(body.attackId);
+          this.json(response, 200, {ok:true, account:acct.id, control:control.get()});
+          return;
+        }
         if (!control?.save) {
           this.json(response, 404, { ok: false, error: "control not available" });
           return;
