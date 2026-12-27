@@ -26,15 +26,15 @@ export function statusDelta(view, params) {
   return {...view,tags,unchanged};
 }
 
-function accountIssues(payload,metrics) {
+function accountIssues(payload,metrics,state) {
   if (payload.mode==="disabled") return [];
   const issues=new Set();
   if (payload.mode==="waiting-bootstrap") issues.add("待登录");
   if (payload.mode==="error") issues.add(payload.modeText||"启动失败");
   if (Date.parse(payload.tokenExpiresAt)<=Date.now()) issues.add("登录已到期");
   if (metrics?.lastIssue) issues.add(metrics.lastIssue);
-  if (payload.mode==="ready" && payload.farm?.errorStreak>0) issues.add("农场任务异常");
-  if (payload.mode==="ready" && payload.territory?.errorStreak>0) issues.add("抢地盘任务异常");
+  if (payload.mode==="ready" && state.farm?.errorStreak>0) issues.add("农场任务异常");
+  if (payload.mode==="ready" && state.territory?.errorStreak>0) issues.add("抢地盘任务异常");
   for (const j of payload.jobs||[]) {
     const name=j.name==="farm"?"农场":"抢地盘";
     if (j.startedAt && Date.now()-j.startedAt>180000) issues.add(name+"运行超 3 分钟");
@@ -282,10 +282,8 @@ export class Dashboard {
     this.send(response, status, JSON.stringify(value), "application/json; charset=utf-8", headers);
   }
 
-  accountPayload(acct, { includeDuel = true, page = "" } = {}) {
+  #accountBase(acct) {
     const base = typeof acct.getStatus === "function" ? acct.getStatus() : { mode: acct.mode, modeText: acct.modeText, jobs: [] };
-    const state = acct.store?.state || {};
-    const memory = process.memoryUsage();
     return {
       ...base,
       account: acct.id,
@@ -295,12 +293,25 @@ export class Dashboard {
       enabled: acct.enabled !== false,
       username: acct.username || "",
       tokenExpiresAt: acct.tokenExpiresAt || "",
+    };
+  }
+
+  accountPayload(acct, { includeDuel = true, page = "" } = {}) {
+    const view = {
+      ...this.#accountBase(acct),
       service: "tiantai",
       pid: process.pid,
       uptimeSec: Math.round(process.uptime()),
-      memoryMB: Math.round(memory.rss / 1024 / 1024),
+      memoryMB: Math.round(process.memoryUsage.rss() / 1024 / 1024),
       serverTime: Date.now(),
       logCount: this.logger?.count?.({ account: acct.id }) || 0,
+      duel: includeDuel && this.accountManager?.duel?.view ? this.accountManager.duel.view(acct.id) : null,
+      notificationControl: (!page || page==="notify") && acct.notificationControl?.get ? acct.notificationControl.get() : null,
+    };
+    if (page && page !== "farm" && page !== "territory") return view;
+    const state = acct.store?.state || {};
+    return {
+      ...view,
       farm: {
         errorStreak: Number(state.farm?.errorStreak) || 0,
         stats: state.farm?.stats || {},
@@ -327,14 +338,11 @@ export class Dashboard {
         results: (!page || page==="territory") && Array.isArray(state.territory?.results) ? state.territory.results.slice(0, 30) : [],
       },
       territoryControl: acct.territoryControl?.get ? acct.territoryControl.get() : null,
-      duel: includeDuel && this.accountManager?.duel?.view ? this.accountManager.duel.view(acct.id) : null,
       farmControl: acct.farmControl?.get ? acct.farmControl.get() : null,
-      notificationControl: (!page || page==="notify") && acct.notificationControl?.get ? acct.notificationControl.get() : null,
     };
   }
 
   overviewPayload(user, page = "") {
-    const memory = process.memoryUsage();
     const owned = this.userAccounts(user);
     return {
       service: "tiantai",
@@ -342,7 +350,7 @@ export class Dashboard {
       backup: managesAllAccounts(user) ? this.accountManager?.backupStatus : undefined,
       pid: process.pid,
       uptimeSec: Math.round(process.uptime()),
-      memoryMB: Math.round(memory.rss / 1024 / 1024),
+      memoryMB: Math.round(process.memoryUsage.rss() / 1024 / 1024),
       serverTime: Date.now(),
       logCount: this.logger?.count?.({ accounts: owned.map((acct) => acct.id), includeGlobal: user.role === "admin" }) || 0,
       defaultAccountId: owned[0]?.id || "",
@@ -368,9 +376,11 @@ export class Dashboard {
         }
         const sign = this.accountManager?.activity?.view(acct);
         const boss = this.accountManager?.gangBoss?.view(acct);
-        const payload = this.accountPayload(acct, { includeDuel: false, page:"overview" });
+        // The overview already has process and log totals. Avoid scanning the log ring per account.
+        const payload = this.#accountBase(acct);
+        const state = acct.store?.state || {};
         const metrics=acct.api?.getMetrics?.();
-        const territory = payload.territoryControl;
+        const territory = acct.territoryControl?.get?.();
         const tj = (payload.jobs || []).find((job) => job.name === "territory");
         const holdings = tj?.detail?.holdings;
         const held = payload.mode === "ready" && holdings && !holdings.stale && holdings.plots[0];
@@ -386,13 +396,13 @@ export class Dashboard {
           mode: payload.mode,
           modeText: payload.modeText,
           ...this.ownerView(user, acct),
-          farmEnabled: payload.farmControl ? payload.farmControl.enabled !== false : true,
-          farmStats: payload.farm.stats || {},
-          profit: payload.farm.profit,
+          farmEnabled: acct.farmControl?.get?.()?.enabled !== false,
+          farmStats: state.farm?.stats || {},
+          profit: state.farm?.profit || null,
           metrics,
-          issues: accountIssues(payload,metrics),
-          landIncome: payload.territory.income,
-          territoryStats: payload.territory.stats || {},
+          issues: accountIssues(payload,metrics,state),
+          landIncome: landStats(state.territory || {}),
+          territoryStats: state.territory?.stats || {},
           territoryHoldings: payload.mode === "ready" ? holdings ?? null : null,
           attacksRemaining: payload.mode === "ready" ? tj?.detail?.attacksRemaining ?? null : null,
           territoryHeld: held ? [held.mapName, held.slotName].filter(Boolean).join(" · ") : "",
@@ -905,12 +915,6 @@ export class Dashboard {
           const view = this.accountPayload(acct,{page,includeDuel:!page||page==="territory"});
           if (page==="territory" && view.farmControl) delete view.farmControl.crops;
           if (page==="farm") view.duel=this.accountManager?.duel?.getControl?.(acct.id) || null;
-          if (page && page!=="farm" && page!=="territory") {
-            delete view.territoryControl;
-            delete view.farmControl;
-            delete view.farm;
-            delete view.territory;
-          }
           if (page==="territory") {
             const day=url.searchParams.get("reportDay");
             if (day) view.territory.results=reportsForDay(acct.store?.state?.territory,day);
