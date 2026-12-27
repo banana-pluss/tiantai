@@ -59,7 +59,11 @@ export function registerSigningKey(){throw Error("offline");}
                 for n in range(21):
                     req('/api/accounts/add',dict(username='mock'+str(n),password='offline'))
                 req('/api/tower?account=acc1',dict(action='configure',enabled=False,time='07:35'))
+                req('/api/signin?account=acc1',dict(action='tournamentOn'))
             assert len(req('/api/accounts')['accounts'])==21
+            signins=req('/api/signin')['rows']
+            assert [s['id'] for s in signins if s['tournaments']['enabled']]==['acc1']
+            assert all(not s['enabled'] and len(s['tournaments']['items'])==4 for s in signins)
             towers={row['id']:row for row in req('/api/tower')['rows']}
             assert len(towers)==21 and not any(row['enabled'] for row in towers.values())
             assert all('floor' not in row and not row['managed'] and not row['autoToken'] for row in towers.values())
@@ -74,4 +78,4 @@ export function registerSigningKey(){throw Error("offline");}
         finally:
             proc.terminate()
             proc.wait(10)
-    print("PASS empty accounts, admin setup, 21 mock accounts, restart and tower settings persistence")
+    print("PASS empty accounts, admin setup, 21 mock accounts, restart and tower/tournament settings persistence")

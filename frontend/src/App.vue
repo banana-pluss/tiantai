@@ -169,7 +169,7 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
      <div v-if="detail&&single&&detail.mode!=='ready'" class="warning">{{detail.mode==='waiting-bootstrap'?'该账号尚未登录，点击「续登」启动任务。':detail.modeText||mode(detail.mode)}}</div>
      <Overview v-if="page==='overview'" @open="openGame" @remove="removeGame"/>
      <Access v-else-if="page==='users'||page==='network'" :key="page+selected"/>
-     <Signin v-else-if="page==='signin'" :key="selected"/>
+     <Signin v-else-if="page==='signin'"/>
      <GangBoss v-else-if="page==='boss'" :key="selected"/>
      <Tower v-else-if="page==='tower'" :key="selected"/>
      <Dungeon v-else-if="page==='dungeon'"/>

@@ -39,7 +39,10 @@ export interface Duel {enabled:boolean;leadMinutes:number;status:string;rows:Due
 export interface BattleStep {at:number;rank?:number|null;status:string;detail:string}
 export interface BattleReport extends BattleStep {key?:string;mapName:string;slotName:string;final:boolean;tone:string;steps?:BattleStep[]}
 export interface Detail extends Base {account:string;name:string;ownerId?:string;ownerName?:string;ownerNetwork?:Network;mode:string;modeText:string;jobs:Job[];farmControl:Farm;territoryControl:Territory;notificationControl:Notify;farm:{stats:Numbers;profit:Numbers|null;yesterdayProfit:Numbers|null};territory:{stats:Numbers;reportDay?:string;income?:LandIncome;results:BattleReport[]};duel?:Duel|null}
-export interface Sign {id:string;name:string;enabled:boolean;busy:boolean;ready:boolean;title:string;progress:string;signed:boolean;last:number;message:string;next:number}
+export interface Sign {
+ id:string;name:string;enabled:boolean;busy:boolean;ready:boolean;title:string;progress:string;signed:boolean;last:number;message:string;next:number
+ tournaments:{enabled:boolean;next:number;message:string;items:{id:string;name:string;done:boolean;message:string;last:number}[]}
+}
 export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'tower'|'lukeRaid'|'dungeon'|'furnace'|'network'|'logs'|'users'|'notify'
 export const me=ref<User>(),overview=shallowRef<Overview>(),detail=shallowRef<Detail>(),page=ref<Page>('overview'),selected=ref(''),online=ref(''),egress=ref<Network[]>([])
 export const accounts=computed(()=>overview.value?.accounts||[])

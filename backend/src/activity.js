@@ -1,10 +1,13 @@
 import { chinaDateKey, isRateLimitError, isSecurityVerificationError } from "./utils.js";
 import { saveSection } from "./store.js";
+import { Pacer } from "./pacer.js";
+import { nextTournamentCheck, runTournaments, tournamentView } from "./tournaments.js";
 
 // Persist the request ID before submission so a lost reply can be reconciled on restart.
-export function activityService(accounts, users) {
+export function activityService(accounts, users, {now=Date.now,timer=true,pacer=new Pacer()}={}) {
   const busy = new Set(), storageRetry = new WeakMap();
-  const day = () => chinaDateKey();
+  const day = () => chinaDateKey(now());
+  let running=false, stopped=false;
   function saved(a) {
     const s = a.store.get("activity");
     return s?.identity === a.username ? s : {identity:a.username, enabled:false};
@@ -23,16 +26,19 @@ export function activityService(accounts, users) {
       id:a.id, name:a.name, enabled:!!s.enabled, busy:busy.has(a), ready:!!available(a),
       title:s.title || "", progress:s.progress || "", signed:s.done === day(),
       last:s.last || 0, message:s.last && chinaDateKey(s.last) === day() ? s.message : "今日尚未查询",
-      next:s.enabled ? Math.max(s.next || 0, Date.parse(day()+"T00:10:00+08:00")) : 0
+      next:s.enabled ? Math.max(s.next || 0, Date.parse(day()+"T00:10:00+08:00")) : 0,
+      tournaments:tournamentView(s.tournaments,now())
     };
   }
   function nextDay() {
     return Date.parse(day()+"T00:10:00+08:00") + 86400000;
   }
-  function due(a) {
+  function dueAction(a) {
+    if (!available(a)||busy.has(a)||storageRetry.get(a)>now())return;
     const s = saved(a);
-    return s.enabled && available(a) && !busy.has(a) && s.done !== day() && !(storageRetry.get(a)>Date.now())
-      && Date.now() >= Math.max(s.next || 0, Date.parse(day()+"T00:10:00+08:00"));
+    if(s.enabled&&s.done!==day()&&now()>=Math.max(s.next||0,Date.parse(day()+"T00:10:00+08:00")))return "auto";
+    const next=nextTournamentCheck(s.tournaments,now());
+    if(next&&next<=now()&&pacer.canWrite())return "tournamentAuto";
   }
   async function status(a) {
     const r = await a.api.get("/qpet/signin/status", {}, {label:"活动签到查询"});
@@ -47,6 +53,7 @@ export function activityService(accounts, users) {
         x.totalSigned+" / "+x.totalDays+" 天" : ""};
   }
   async function operate(a, action) {
+    if(stopped||service.paused)throw Error("签到服务已暂停");
     if (a.changing || a.savingExit) throw Error("正在更新账号，请稍后再试");
     if (busy.has(a)) throw Error("正在处理该账号，请稍后刷新");
     busy.add(a);
@@ -56,9 +63,22 @@ export function activityService(accounts, users) {
         await save(a, {enabled:action === "on"});
         return;
       }
+      if(action==="tournamentOn"||action==="tournamentOff"){
+        const enabled=action==="tournamentOn";
+        if(enabled&&!available(a))throw Error("请先启用账号并登录游戏");
+        await save(a,{tournaments:{...saved(a).tournaments,enabled}});
+        return;
+      }
       if (!available(a)) throw Error("请先启用账号并登录游戏");
-      const today = day(), identity = a.username;
-      const valid = () => available(a) && identity === a.username && day() === today;
+      const today = day(), identity = a.username, api = a.api;
+      const valid = () => !stopped&&!service.paused&&available(a) && identity === a.username && api===a.api && day() === today;
+      if(action==="tournamentRun"||action==="tournamentAuto"){
+        const state=saved(a).tournaments,manual=action==="tournamentRun";
+        if(!manual&&!state?.enabled)return;
+        await runTournaments(a,{state,save:tournaments=>save(a,{tournaments}),valid,now,pacer,manual});
+        return;
+      }
+      if(!["run","refresh","auto"].includes(action))throw Error("无效的签到操作");
       let x, submitted = false;
       try {
         x = await status(a);
@@ -72,7 +92,7 @@ export function activityService(accounts, users) {
         else {
           const s = saved(a), key = JSON.stringify([today,x.id ?? x.name]);
           const clientRequestId = s.key === key && s.requestId ? s.requestId :
-            "qpet-signin:"+Date.now()+":"+Math.random().toString(36).slice(2,10);
+            "qpet-signin:"+now()+":"+Math.random().toString(36).slice(2,10);
           await save(a, {key,requestId:clientRequestId});
           if (!valid()) return;
           submitted = true;
@@ -88,8 +108,8 @@ export function activityService(accounts, users) {
         }
         if (!valid()) return;
         const next = done ? nextDay() : action === "refresh" && x?.isActive && x?.canSignin ?
-          Date.now() : Math.min(nextDay(), Date.now()+2*3600000);
-        await save(a, {...summary(x),done:done ? today : "",last:Date.now(),message,next,
+          now() : Math.min(nextDay(), now()+2*3600000);
+        await save(a, {...summary(x),done:done ? today : "",last:now(),message,next,
           failures:0,...(done ? {requestId:"",key:""} : {})});
         a.logger.info("signin",message);
       } catch (err) {
@@ -100,28 +120,33 @@ export function activityService(accounts, users) {
         const message = auth ? "请在官网完成验证或重新登录" : limited ? "网站限流，稍后再试" :
           submitted ? "提交结果未确认，请刷新核对" : "查询失败，请检查登录和网络";
         const wait = Math.max(Number(err.retryAfterMs)||0, limited ? 3600000 : 15*60000);
-        await save(a,{last:Date.now(),message,failures,next:auth || failures>=4 ?
-          Math.max(nextDay(),Date.now()+wait) : Date.now()+wait});
+        await save(a,{last:now(),message,failures,next:auth || failures>=4 ?
+          Math.max(nextDay(),now()+wait) : now()+wait});
         a.logger.warn("signin",message);
       }
     } finally { busy.delete(a); }
   }
-  let running = false;
-  const timer = setInterval(async () => {
-    if (running || service.paused) return;
-    const a = accounts.find(due);
+  async function tick() {
+    if (running || stopped || service.paused) return;
+    let action;
+    const a = accounts.find(account => {
+      action=dueAction(account);
+      return !!action;
+    });
     if (!a) return;
     running = true;
-    try { await operate(a,"auto"); }
+    try { await operate(a,action); }
     catch {
-      storageRetry.set(a,Date.now()+3600000);
+      storageRetry.set(a,now()+3600000);
       a.logger.error("signin","签到状态保存失败，请检查磁盘");
     }
     finally { running = false; }
-  }, 5000);
-  timer.unref();
-  const service = {view,operate,busy,paused:false,async stop() {
-    clearInterval(timer);
+  }
+  const handle=timer?setInterval(tick,5000):null;
+  handle?.unref();
+  const service = {view,operate,busy,tick,paused:false,async stop() {
+    stopped=true;
+    clearInterval(handle);
     while (busy.size) await new Promise(resolve => setTimeout(resolve, 50));
   }};
   return service;

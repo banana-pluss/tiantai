@@ -812,8 +812,8 @@ export class Dashboard {
           this.json(response,200,{rows:this.userAccounts(user).map(service.view)});
           return;
         }
-        if (method !== "POST") {
-          this.json(response,405,{error:"method not allowed"});
+        if (method !== "POST" || this.preview) {
+          this.json(response,this.preview?403:405,{error:this.preview?"只读预览":"method not allowed"});
           return;
         }
         const {action} = await readJsonBody(request);
@@ -823,7 +823,8 @@ export class Dashboard {
           this.json(response,404,{error:"账号不存在"});
           return;
         }
-        if (!["on","off","refresh","run"].includes(action)) throw Error("无效的签到操作");
+        if (!["on","off","refresh","run","tournamentOn","tournamentOff","tournamentRun"].includes(action))
+          throw Error("无效的签到操作");
         await service.operate(a,action);
         this.json(response,200,{ok:true,row:service.view(a)});
         return;

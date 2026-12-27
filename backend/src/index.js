@@ -555,7 +555,7 @@ async function main() {
     return acct;
   }
 
-  const activity = activityService(accounts,users);
+  const activity = activityService(accounts,users,{pacer,timer:config.previewOnly!==true});
   const reservations=new Set();
   const available=user=>accounts.filter(a=>mayManageAccount(user,a));
   const linked=raidAccounts({users,available,apiBase:globalApiBase,reservations});
