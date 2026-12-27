@@ -1,7 +1,7 @@
 import {setTimeout as sleep} from "node:timers/promises";
 
 const same=(a,b)=>a!=null&&b!=null&&String(a)===String(b);
-export const accepted=p=>p?.success!==false&&p?.ok!==false&&!p?.error;
+export const accepted=p=>[p?.success,p?.ok].every(v=>v===undefined||v===true||v===1)&&!p?.error;
 export const matchesRoom=(p,id)=>same(p?.gameRoomId??p?.lobbyRoomId??p?.roomId??p?.room?.id,id);
 
 // A leave acknowledgement proves only this character left. Another socket
@@ -11,7 +11,7 @@ export async function leaveMember(socket,member,roomId,{closed=()=>false,now=Dat
   if(!roomId||!member.userId||!socket?.connected)throw Error(reason);
   let result;
   const left=p=>{
-    const userId=p?.userId??p?.playerId;
+    const userId=p?.userId??p?.playerId??p?.player?.userId??p?.player?.id;
     if(!matchesRoom(p,roomId)||(userId!=null&&!same(userId,member.userId)))return;
     result??=accepted(p)?"left":"failed";
   };

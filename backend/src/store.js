@@ -59,6 +59,22 @@ function defaultState() {
   };
 }
 
+// Preserve the last confirmed plan or pending attempt if persistence fails.
+// Other sections can change while the write is queued, so never revert the whole store.
+export async function saveSection(store, key, next) {
+  const previous = store.get(key);
+  store.update(state => { state[key] = next; });
+  try { await store.flush(); }
+  catch (error) {
+    store.update(state => {
+      if (state[key] !== next) return;
+      if (previous === undefined) delete state[key];
+      else state[key] = previous;
+    });
+    throw error;
+  }
+}
+
 export class Store {
   constructor(file, logger, { interval = 30_000, pressure = diskPressure } = {}) {
     this.file = file;

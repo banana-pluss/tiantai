@@ -18,13 +18,15 @@ test("daily limits and ticket cost",()=>{
   assert.throws(()=>quota(dungeon(null),"gold"),/剩余/);
 });
 
-async function fixture(profiles){
+async function fixture(profiles,beforeWrite){
   let time=Date.parse("2026-12-23T08:59:00+08:00"),db={},left=2,runs=0,fail=false,stale=false;
   const u={id:"a",enabled:true};
   const accounts=["a","b","c","d"].map((id,i)=>({id,name:id,username:id,owner:"a",mode:"ready",enabled:true,
     signer:{token:"test-secret"},api:{network:{},get:async path=>path==="/user/profile"?(profiles?profiles(id):{data:{id:i+1}}):path==="/qpet/character"?{stamina:100}:dungeon(left+i)}}));
   const config={timer:false,now:()=>time,users:{findById:()=>u},networkForOwner:()=>({}),available:user=>user===u?accounts:[],
-    storage:{globalDoc:()=>({readDocument:async()=>structuredClone(db),writeDocument:async x=>{db=structuredClone(x);}})},
+    storage:{globalDoc:()=>({readDocument:async()=>structuredClone(db),writeDocument:async x=>{
+      beforeWrite?.(x);db=structuredClone(x);
+    }})},
     login:async()=>({user:{id:10},token:"test-secret"}),read:async()=>dungeon(left),
     makeApi:()=>({get:async path=>path==="/user/profile"&&profiles?profiles("extra"):{stamina:100}}),
     delay:async()=>{},room:async({save,members})=>{
@@ -99,6 +101,27 @@ test("uncertain room survives restart and prevents automatic retry",async()=>{
   f.fail=false;f.stale=true;await f.tick();
   assert.equal(f.runs,2);assert.match(f.view().history[0].stage,/未减少/);
   assert.equal(f.view().review,true);
+});
+test("failed final room writes never leave the dungeon locked without a review action",async()=>{
+  let offline=true;
+  const f=await fixture(undefined,x=>{
+    if(offline&&["done","review"].includes(x.a.history[0]?.state))throw Error("disk");
+  });
+  await f.op("save",{teams:[team,team]});
+  f.time="2026-12-23T09:00:00";
+  await f.tick();
+  const row=f.view().history[0];
+  assert.equal(f.view().active,false);
+  assert.equal(f.view().review,true);
+  assert.equal(row.results.length,2);
+  assert.match(row.stage,/保存/);
+  assert.equal(f.db.a.history[0].state,"running");
+  await f.tick();
+  assert.equal(f.view().history.length,1);
+  offline=false;
+  await f.op("review",{confirm:true,runId:row.id});
+  assert.equal(f.db.a.history[0].state,"archived");
+  assert.equal(f.runs,2);
 });
 test("legacy exit warnings require review after restart, but archiving releases the schedule",async()=>{
   const f=await fixture();
@@ -725,6 +748,8 @@ test("failed, unscoped, mismatched and disconnected exits block both scheduled a
     (s,p)=>s.emit("game_left_room",{...p,success:false}),
     (s,p)=>s.emit("game_room_closed",{...p,error:"rejected"}),
     (s,p)=>s.emit("game_left_room",{...p,userId:999}),
+    (s,p)=>s.emit("game_left_room",{roomId:p.roomId,player:{id:999}}),
+    (s,p)=>s.emit("game_left_room",{...p,success:0}),
     (s,p)=>s.emit("game_left_room",{userId:p.userId}),
     (s,p)=>s.emit("game_room_disbanded",{roomId:"another"}),
     ()=>{}

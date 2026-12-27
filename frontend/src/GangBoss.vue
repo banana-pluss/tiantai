@@ -1,24 +1,14 @@
 <script setup lang="ts">
-import {ref,computed,onMounted,onBeforeUnmount} from 'vue'
+import {useAccountRows} from './useAccountRows'
 import {RefreshCw,Swords,Moon,Clock3,BookOpen} from 'lucide-vue-next'
-import {accounts,selected,preview,request,run,busy,query,fmt,message,confirmAction} from './core'
+import {accounts,preview,request,run,busy,query,fmt,confirmAction} from './core'
 
 type Boss={id:string;name:string;unlocked:boolean;canChallenge:boolean;free:boolean}
 type Failure={stage:string;detail:string;httpStatus:number;at:number}
 type Row={id:string;name:string;enabled:boolean;useBooks:boolean;ready:boolean;busy:boolean;resting:boolean;
  needsReview:boolean;message:string;last:number;next:number;contribution:number|null;limit:number|null;books:number|null;inventoryBooks?:number|null;bosses:Boss[];
  bookTarget?:{id:string;name:string;level:number}|null;failure?:Failure|null;checkFailure?:Failure|null;checking?:boolean;nextCheck?:number}
-const list=ref<Row[]>([]),error=ref(''),loading=ref(true)
-const rows=computed(()=>list.value.filter(r=>!selected.value||r.id===selected.value))
-let timer:number,version=0
-async function load(){
- const v=++version
- try{
-  const r=await request<{rows:Row[]}>('gang-boss')
-  if(v===version){list.value=r.rows;error.value=''}
- }catch(e){if(v===version)error.value=message(e)}
- finally{if(v===version)loading.value=false}
-}
+const {rows,error,loading,load}=useAccountRows<Row>('gang-boss')
 const pending=(r:Row)=>r.busy||busy.value.has('boss-'+r.id)
 function act(r:Row,action:string,extra:Record<string,unknown>={}){
  run('boss-'+r.id,async()=>{
@@ -30,8 +20,6 @@ function act(r:Row,action:string,extra:Record<string,unknown>={}){
   }finally{await load()}
  })
 }
-onMounted(()=>{void load();timer=window.setInterval(()=>{if(!document.hidden)void load()},10000)})
-onBeforeUnmount(()=>{version++;clearInterval(timer)})
 </script>
 <template>
 <section class="panel">

@@ -307,14 +307,18 @@ async function main() {
     acct.username = secrets.username || acct.username || "";
     acct.gameUserId = secrets.gameUserId;
     acct.tokenExpiresAt = secrets.expiresAt || "";
-    try {
-      checkGameAccount(accounts.filter(other => other.mode === "ready"), acct, acct.username, acct.gameUserId);
-    } catch (error) {
-      acct.mode = "error";
-      acct.modeText = "：" + errorMessage(error);
-      acct.logger.warn("main", acct.modeText);
-      return;
+    function acceptRole(role) {
+      try {
+        checkGameAccount(accounts.filter(other => other.mode === "ready"), acct, acct.username, role);
+        return true;
+      } catch (error) {
+        acct.mode = "error";
+        acct.modeText = "：" + errorMessage(error);
+        acct.logger.warn("main", acct.modeText);
+        return false;
+      }
     }
+    if (!acceptRole(acct.gameUserId)) return;
 
     if (secrets.username && secrets.password) {
       const exp = Date.parse(secrets.expiresAt || "");
@@ -324,7 +328,8 @@ async function main() {
           const apiBase = acct.runtime.apiBase || globalApiBase;
           const login = await passwordLogin(apiBase, secrets.username, secrets.password, network);
           const gameUserId = loginRole(login);
-          checkGameAccount(accounts, acct, acct.username, gameUserId);
+          // An identity conflict must never fall back to the previous session.
+          if (!acceptRole(gameUserId)) return;
           const keys = await registerSigningKey(apiBase, login.token, "", network);
           secrets = { ...secrets, gameUserId, token: login.token, ...keys, expiresAt: login.expiresAt || secrets.expiresAt, updatedAt: Date.now() };
           await writeJsonAtomic(acct.secretsPath, secrets, 0o600);
@@ -616,6 +621,8 @@ async function main() {
     const acct=accountManager.ownedBy(user,id);
     const job=additions.then(async()=>{
       if(!acct||accountManager.ownedBy(user,id)!==acct)throw Error("账号不存在或已变更");
+      if(acct.savingExit||dungeon.busy(acct)||activity.busy.has(acct)||gangBoss.busy.has(acct)||tower.busy.has(acct))
+        throw Error("账号正在保存或执行任务，请稍后再试");
       acct.changing=true;
       try{return await action();}
       finally{acct.changing=false;}
@@ -719,8 +726,6 @@ async function main() {
     async reloginOne(user, accountId, input = {}) {
       const acct = this.ownedBy(user, accountId);
       if (!acct) throw new Error(`账号不存在: ${accountId || ""}`);
-      if (dungeon.busy(acct)) throw Error("组队任务中，请稍后再试");
-      if (activity.busy.has(acct) || gangBoss.busy.has(acct)||tower.busy.has(acct)) throw Error("正在执行签到、帮派 Boss 或斗神塔，请稍后再试");
       const existing = (await readJson(acct.secretsPath, null)) || {};
       const username = String(input.username || "").trim() || existing.username || acct.username || "";
       checkGameAccount(accounts, acct, username, acct.gameUserId);
@@ -753,7 +758,7 @@ async function main() {
     },
     gameNetwork,
     async setLocalExit(acct, exit) {
-      if (acct.legacy || acct.savingExit) throw Error("旧版单账号或正在保存，暂不能更改");
+      if (acct.legacy || acct.savingExit || acct.changing) throw Error("旧版单账号或正在保存，暂不能更改");
       if (dungeon.busy(acct)) throw Error("组队任务中，请稍后再试");
       if (activity.busy.has(acct) || gangBoss.busy.has(acct)||tower.busy.has(acct)) throw Error("签到、帮派 Boss 或斗神塔执行中，请稍后重试");
       acct.savingExit = true;
@@ -828,8 +833,6 @@ async function main() {
     async removeOne(user, accountId) {
       const acct = this.ownedBy(user, accountId);
       if (!acct) throw new Error(`账号不存在: ${accountId || ""}`);
-      if (dungeon.busy(acct)) throw Error("组队任务中，请稍后再试");
-      if (activity.busy.has(acct) || gangBoss.busy.has(acct)||tower.busy.has(acct)) throw Error("正在执行签到、帮派 Boss 或斗神塔，请稍后再试");
       if (acct.legacy) throw new Error("旧单账号布局不支持从面板移除");
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       await acct.store.flush();

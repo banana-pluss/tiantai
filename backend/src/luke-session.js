@@ -14,7 +14,7 @@ export function raidSession({ members, run, connect, update, report, finish, now
   const mode = difficulty === "easy" ? "简单" : "困难";
   const host = members.find(m => m.team === "light" && m.captain);
   let rewards = rewardTracker(members);
-  let resultTimer, finalMap, ending = false;
+  let resultTimer, finalMap, confirmedResult, ending = false;
   const sockets = new Map();
   const timers = new Set();
   const playback = new Set();
@@ -41,6 +41,7 @@ export function raidSession({ members, run, connect, update, report, finish, now
   function close() {
     closed = true;
     clearTimeout(resultTimer);
+    confirmedResult = null;
     waiting?.reject(Error("攻坚连接已结束"));
     clearInterval(poll);
     clearTimeout(scheduled);
@@ -252,7 +253,10 @@ export function raidSession({ members, run, connect, update, report, finish, now
         finalMap = null;
         ending = true;
         clearTimeout(resultTimer);
-        resultTimer = setTimeout(() => settle(outcome,p),1000);
+        // Wait for teammate rewards, but let shutdown drain a confirmed result
+        // immediately. A terminal map without raid_complete remains unconfirmed.
+        confirmedResult = () => settle(outcome,p);
+        resultTimer = setTimeout(confirmedResult,1000);
       }
     });
     if (!isHost) return;
@@ -484,6 +488,8 @@ export function raidSession({ members, run, connect, update, report, finish, now
   }
   return {
     start, sync, pause, close, leave, party,
+    flushResult() { confirmedResult?.(); },
+    get settling() { return !!confirmedResult; },
     get canLeave() { return canLeave(); },
     get canSync() { return started && !ending && !exitRequested && connected(); },
     get created() { return createSent; },

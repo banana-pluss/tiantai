@@ -81,6 +81,19 @@ test("reserved settlement survives concurrent jobs; an empty plot releases unuse
   assert.ok(empty.runner.pacer.canWrite()&&empty.runner.writeBudget.canWrite());
 });
 
+test("storage outage before a write cannot leave an unsubmitted battle or round waiting for review",async()=>{
+  for(const slot of [direct(1),lottery(1)]){
+    const f=fixture({slots:[slot]});
+    f.store.flush=async()=>{throw Error("storage unavailable");};
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,[]);
+    assert.deepEqual(f.state.pendingRounds,{});
+    assert.equal(f.runner.getControl().attackReview,null);
+    assert.ok(f.runner.pacer.canWrite(8)&&f.runner.writeBudget.canWrite(8));
+    assert.match(f.runner.getStatus().error,/storage unavailable/);
+  }
+});
+
 test("uncertain responses stay pending across restart and require exact acknowledgement",async()=>{
   for(const options of [
     {settle:()=>{throw Error("timeout");}},
@@ -130,6 +143,27 @@ test("stop after gaining territory, spending last attempt or pausing mid-prepare
   assert.deepEqual(keep.writes,["prepare","settle","prepare","settle"]);
 });
 
+test("a lower server quota takes precedence over a stale overview",async()=>{
+  for(const f of [
+    fixture({settle:()=>({data:{result:"lose",attacksRemaining:0}})}),
+    fixture({prepare:()=>({result:"lose",attacks_remaining:"0"})}),
+    fixture({prepare:()=>({battleToken:"ephemeral",attacksLeft:0})}),
+  ]){
+    await f.runner.runOnce();
+    assert.equal(f.writes.filter(op=>op==="prepare").length,1);
+    assert.equal(f.runner.getStatus().attacksRemaining,0);
+    assert.equal(f.state.pendingAttack,undefined);
+    assert.deepEqual(f.runner.duelTargets(),[]);
+  }
+});
+
+test("an overview read across midnight cannot pause the following day",async()=>{
+  const f=fixture({remaining:0,personal:()=>{f.advance(86_400_000);return {mine:[]};}});
+  await f.runner.runOnce();
+  assert.equal(f.runner.getStatus().attacksRemaining,null);
+  assert.equal(f.state.attacksRemainingDate,undefined);
+});
+
 test("unknown holdings or invalid quota cannot authorize a new attack",async()=>{
   for(const options of [{personal:()=>{throw Error("timeout");}},{personal:{}},{personal:{success:false,mine:[]}},
      {remaining:null},{remaining:true},{remaining:""},{remaining:-1},{remaining:1.5}]){
@@ -159,6 +193,56 @@ test("refill plans must fit both the number of requests and remaining daily dose
   assert.deepEqual(grouped.uses,[["stamina_small",2]]);
 });
 
+test("potion use and re-registration reserve both budgets before consuming inventory",async()=>{
+  const options={slots:[lottery(1)],target:20,supply:{stamina_small:{quantity:1,dailyRemaining:1}}};
+  for(const limits of [{limit:1},{limit:2},{config:{maxWritesPerMinute:2}}]){
+    const f=fixture({...options,...limits});
+    await f.runner.runOnce();
+    assert.deepEqual(f.uses,[]);
+    assert.deepEqual(f.writes,["register"]);
+    assert.deepEqual(f.state.pendingRounds,{});
+    assert.deepEqual(f.saves.at(-1).pendingRounds,{});
+  }
+  const enough=fixture({...options,limit:3,config:{maxWritesPerMinute:3}});
+  const use=enough.runner.api.post;
+  enough.runner.api.post=async(...args)=>{
+    assert.equal(enough.runner.pacer.canWrite(),false);
+    assert.equal(enough.runner.writeBudget.canWrite(),false);
+    await use(...args);
+  };
+  await enough.runner.runOnce();
+  assert.deepEqual(enough.writes,["register","register"]);
+  assert.deepEqual(enough.uses,[["stamina_small",1]]);
+});
+
+test("lost registration reply stays pending before and after a restart, including a refill retry",async()=>{
+  for(const target of [0,20]){
+    const slots=[lottery(1)];
+    const f=fixture({slots,target,supply:{stamina_small:{quantity:1,dailyRemaining:1}}});
+    const request=f.runner.api.request;
+    f.runner.api.request=async(...args)=>{
+      assert.ok(f.saves.at(-1).pendingRounds.r1);
+      await request(...args);
+      throw Error("network timeout");
+    };
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,target?["register","register"]:["register"]);
+    assert.equal(f.state.results[0].final,false);
+    const {pendingRounds}=f.saves.at(-1);
+    assert.equal(pendingRounds.r1.slotId,1);
+    const next=fixture({slots,pendingRounds,round:()=>({registration:{status:"lose",roundId:"r1"}})});
+    await next.runner.runOnce();
+    assert.deepEqual(next.writes,[]);
+    assert.ok(next.state.pendingRounds.r1);
+    pendingRounds.r1.at-=5000;
+    next.advance(5100);
+    await next.runner.runOnce();
+    assert.deepEqual(next.state.pendingRounds,{});
+    assert.equal(next.state.results[0].final,true);
+    assert.deepEqual(next.writes,[]);
+  }
+});
+
 test("numeric pending rounds rotate; malformed and mismatched results remain pending",async()=>{
   const pendingRounds={};
   for(let n=1;n<=5;n++)pendingRounds[n]={at:Date.now()-5000,slotId:n,slotName:"p"+n};
@@ -182,10 +266,16 @@ test("numeric pending rounds rotate; malformed and mismatched results remain pen
 
 test("late lottery settlement from yesterday must not block today's plot",async()=>{
   const yesterday=Date.now()-86_400_000;
-  const pendingRounds={past:{slotName:"same",slotId:3,at:yesterday},known:{slotId:4,at:Date.now()-5000,day:chinaDateKey(yesterday)}};
+  const pendingRounds={past:{mapName:"a",slotName:"same",slotId:3,at:yesterday},known:{slotId:4,at:Date.now()-5000,day:chinaDateKey(yesterday)}};
   const f=fixture({pendingRounds,remaining:0,round:()=>({registration:{status:"lose"}})});
+  f.state.results.push({key:"a|same",at:Date.now(),mapName:"a",slotName:"same",roundId:"today",status:"报名成功"});
   await f.runner.runOnce();
   assert.deepEqual(f.state.pendingRounds,{});
   assert.deepEqual(f.state.attackedSlots,[]);
-  assert.equal(f.state.results.length,2);
+  assert.equal(f.state.results.length,3);
+  assert.equal(f.state.results[0].roundId,"today");
+  assert.equal(f.state.results[0].status,"报名成功");
+  const past=f.state.results.find(r=>r.roundId==="past");
+  assert.equal(past.day,chinaDateKey(yesterday));
+  assert.equal(past.at,yesterday);
 });

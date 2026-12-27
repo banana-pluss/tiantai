@@ -1,4 +1,5 @@
 import { chinaDateKey, isRateLimitError, isSecurityVerificationError } from "./utils.js";
+import { saveSection } from "./store.js";
 
 // Persist the request ID before submission so a lost reply can be reconciled on restart.
 export function activityService(accounts, users) {
@@ -8,14 +9,12 @@ export function activityService(accounts, users) {
     const s = a.store.get("activity");
     return s?.identity === a.username ? s : {identity:a.username, enabled:false};
   }
-  async function save(a, delta) {
-    const next = {...saved(a), ...delta};
-    a.store.update(state => { state.activity = next; });
-    await a.store.flush();
+  function save(a, delta) {
+    return saveSection(a.store, "activity", {...saved(a), ...delta});
   }
   function available(a) {
     const owner = a.owner && users.findById(a.owner);
-    return accounts.includes(a) && a.mode === "ready" && a.enabled !== false && a.api && a.username
+    return accounts.includes(a) && !a.changing && !a.savingExit && a.mode === "ready" && a.enabled !== false && a.api && a.username
       && (!a.owner || (owner && owner.enabled !== false));
   }
   function view(a) {
@@ -48,6 +47,7 @@ export function activityService(accounts, users) {
         x.totalSigned+" / "+x.totalDays+" 天" : ""};
   }
   async function operate(a, action) {
+    if (a.changing || a.savingExit) throw Error("正在更新账号，请稍后再试");
     if (busy.has(a)) throw Error("正在处理该账号，请稍后刷新");
     busy.add(a);
     try {

@@ -1,11 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {EventEmitter} from "node:events";
+import {mkdtemp,readFile,writeFile,rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {setImmediate as turn} from "node:timers/promises";
 import {lukeRaidService} from "../src/luke-raid.js";
 import {roster,validateTeam} from "../src/luke-roster.js";
 
 const user={id:"u",enabled:true};
-async function fixture(reply={},beforeSave){
+async function fixture(reply={},beforeSave,{dataFile,lukeRecovery}={}){
   const members=["light","dark"].map((team,i)=>({
     id:team,userId:i+1,username:team,displayName:team,team,captain:true
   }));
@@ -14,7 +18,7 @@ async function fixture(reply={},beforeSave){
   let db={users:{u:{members,free,presets:[old],history:[],attempts:[]}}},room;
   const created=[],sockets=[],starts=[];
   const init=()=>lukeRaidService({
-    users:{findById:()=>user},storage:{globalDoc:()=>({
+    dataFile,users:{findById:()=>user},storage:{lukeRecovery,globalDoc:()=>({
       readDocument:async()=>structuredClone(db),writeDocument:async value=>{
         beforeSave?.(value.users.u);
         db=structuredClone(value);
@@ -372,6 +376,119 @@ for(const mode of ["transient","review","offline","shutdown"]){
     assert.equal(f.sockets.length,2);
   });
 }
+
+test("Luke shutdown saves a confirmed result exactly once during the teammate reward delay",async t=>{
+  let writes=0;
+  const f=await fixture({},state=>{if(state.results)writes++;});
+  const {run:{id:runId}}=await f.act("start");
+  await f.act("stop",{runId});
+  t.mock.timers.enable({apis:["setTimeout"]});
+  f.sockets[0].emit("raid_complete",{roomId:"R",playerResults:[{userId:1,lukeEnergy:3}]});
+  f.sockets[1].emit("raid_complete",{roomId:"R",playerResults:[{userId:2,beansEarned:15}]});
+  await assert.rejects(f.act("acknowledge-ended",{runId}),/已收到官网结算/);
+  await f.service.stopAll();
+  await f.service.stopAll();
+  t.mock.timers.tick(3000);
+  await turn();
+  assert.equal(writes,1);
+  const restored=await f.init();
+  t.after(()=>restored.stopAll());
+  const view=restored.view(user);
+  assert.equal(view.run.phase,"complete");
+  assert.equal(view.results[0].id,runId);
+  assert.equal(view.results[0].rows[0].energy,3);
+  assert.equal(view.results[0].rows[1].beans,15);
+  assert.equal(f.starts.length,1);
+  assert.equal(f.db().users.u.attempts.length,1);
+});
+
+test("Luke shutdown never fabricates a missing result",async t=>{
+  const f=await fixture();
+  await f.act("start");
+  f.sockets[0].emit("raid_complete",{roomId:"different",playerResults:[]});
+  await f.service.stopAll();
+  const restored=await f.init();
+  t.after(()=>restored.stopAll());
+  const view=restored.view(user);
+  assert.equal(view.run.phase,"paused");
+  assert.equal(view.results.length,0);
+  assert.equal(f.starts.length,1);
+});
+
+test("pending Luke result retries only document storage until it recovers",async t=>{
+  let writes=0;
+  const f=await fixture({},state=>{
+    if(state.results && ++writes<5)throw Error("offline");
+  });
+  t.after(()=>f.service.stopAll());
+  const {run:{id:runId}}=await f.act("start");
+  t.mock.timers.enable({apis:["setTimeout"]});
+  f.sockets[0].emit("raid_complete",{roomId:"R",playerResults:[{userId:2,beansEarned:20}]});
+  t.mock.timers.tick(1000);
+  await turn();
+  assert.equal(writes,3);
+  assert.match(f.service.view(user).run.message,/自动重试/);
+  t.mock.timers.tick(5000);
+  await turn();
+  assert.equal(writes,4);
+  assert.equal(f.db().users.u.run.phase,"running");
+  t.mock.timers.tick(10000);
+  await turn();
+  assert.equal(writes,5);
+  assert.equal(f.db().users.u.results[0].rows[1].beans,20);
+  assert.equal(f.db().users.u.run.phase,"paused");
+  t.mock.timers.tick(120000);
+  await turn();
+  assert.equal(writes,5);
+  const saved=await f.act("acknowledge-ended",{runId});
+  assert.equal(saved.run.phase,"complete");
+  assert.equal(f.starts.length,1);
+});
+
+test("Luke restores settlement after a full outage and ignores a stale copy once confirmed",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"luke-settlement-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const dataFile=join(dir,"luke-raid.json");
+  let offline=true,record;
+  // Simulate a dataset-specific codec without persisting real account details.
+  const lukeRecovery={
+    dataset:"fixture",
+    encode(value){record=structuredClone(value);return "opaque";},
+    decode(raw){assert.equal(raw,"opaque");return structuredClone(record);}
+  };
+  const f=await fixture({},state=>{
+    if(offline && state.results)throw Error("offline");
+  },{dataFile,lukeRecovery});
+  const {run:{id:runId}}=await f.act("start");
+  f.sockets[0].emit("raid_complete",{roomId:"R",playerResults:[{userId:1,beansEarned:14}]});
+  await t.waitFor(()=>assert.match(f.service.view(user).run.message,/本地结算副本/),{timeout:3000});
+  await f.service.stopAll();
+  const file=dataFile+".pending-fixture";
+  const raw=await readFile(file,"utf8");
+  assert.equal(JSON.parse(raw),"opaque");
+  assert.doesNotMatch(JSON.stringify(record),/light|dark|userId|username|token|password|roomName/);
+  assert.equal(f.db().users.u.run.phase,"running");
+  const restored=await f.init();
+  t.after(()=>restored.stopAll());
+  const view=restored.view(user);
+  assert.equal(view.run.phase,"paused");
+  assert.equal(view.results[0].id,runId);
+  assert.equal(view.results[0].rows[0].beans,14);
+  assert.equal(view.results[0].rows[0].name,"light");
+  await assert.rejects(restored.operate(user,"start"),/运行/);
+  await assert.rejects(restored.operate(user,"acknowledge-no-room",{runId}),/不能解除/);
+  offline=false;
+  await restored.operate(user,"acknowledge-ended",{runId});
+  await restored.stopAll();
+  await assert.rejects(readFile(file),{code:"ENOENT"});
+  await writeFile(file,raw);
+  const after=await f.init();
+  t.after(()=>after.stopAll());
+  assert.equal(after.view(user).run.phase,"complete");
+  assert.equal(after.view(user).results.length,1);
+  assert.equal(f.starts.length,1);
+  assert.equal(f.created.length,1);
+});
 
 test("silent host times out and keeps the attempt pending for review",async t=>{
   const f=await fixture();

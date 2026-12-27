@@ -1,17 +1,9 @@
 <script setup lang="ts">
-import {ref,computed,onMounted,onBeforeUnmount} from 'vue'
+import {useAccountRows} from './useAccountRows'
 import {RefreshCw,CalendarCheck} from 'lucide-vue-next'
 import {ElMessage} from 'element-plus'
-import {type Sign,request,fmt,query,accounts,selected,run,busy,message,preview} from './core'
-const list=ref<Sign[]>([]),error=ref(''),wait=ref(true)
-let timer:number,rev=0
-const rows=computed(()=>list.value.filter(r=>!selected.value||r.id===selected.value))
-async function load(){
- const n=++rev
- try{const r=await request<{rows:Sign[]}>('signin')
- if(n===rev){list.value=r.rows;error.value=''}}
- catch(e){error.value=message(e)}finally{wait.value=false}
-}
+import {type Sign,request,fmt,query,accounts,run,busy,preview} from './core'
+const {rows,error,loading:wait,load}=useAccountRows<Sign>('signin')
 function action(id:string,action:string){
  run('sign'+id,async()=>{
  try{
@@ -21,8 +13,6 @@ function action(id:string,action:string){
  })
 }
 const pending=(r:Sign)=>busy.value.has('sign'+r.id)||r.busy
-onMounted(()=>{load();timer=window.setInterval(()=>{if(!document.hidden)load()},10000)})
-onBeforeUnmount(()=>clearInterval(timer))
 </script>
 <template>
 <section class="panel"><div class="head"><h2><CalendarCheck/>活动签到 <sup>{{rows.filter(r=>r.signed).length}} / {{rows.length}}</sup></h2><el-button @click="load"><RefreshCw/>刷新列表</el-button></div>

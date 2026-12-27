@@ -20,7 +20,7 @@ export function rewardsFor(members, data) {
 // One instance per game room. Listen on the designated bidder only. A full
 // auction snapshot can repeat current and closed lots after every sync.
 export function auctionBook({members, now, save, send, autoBid=true, bidderIndex=0}) {
-  const lots = new Map();
+  const lots = new Map(), winners = new Map();
   let current = "", finished = false, expected = 0, queue = Promise.resolve();
   const bidder = autoBid ? members[bidderIndex] : null;
   let lastSaved;
@@ -39,12 +39,29 @@ export function auctionBook({members, now, save, send, autoBid=true, bidderIndex
     });
     return lots.get(key);
   }
+  function dividendsFor(s){
+    return members.map((m,memberIndex) => {
+      const value = Array.isArray(s.dividends)
+        ? s.dividends.find(d => id(d?.userId) === id(m.userId))?.amount
+        : s.dividends?.[m.userId];
+      return {name:m.name,memberIndex,amount:number(value)};
+    }).filter(d => d.amount !== null);
+  }
   function close(item) {
     const row = get(item?.lot);
     if (!row) return;
     const s = item.settlement;
     if (current === row.lotId) current = "";
-    if (row.settled) return;
+    if (row.settled) {
+      // The full snapshot can include dividends omitted from the initial sale.
+      // Only supplement missing recipients on the exact same sale.
+      if(s?.sold===true && winners.get(row.lotId)===id(s.winnerId) && row.price===s.amount){
+        for(const d of dividendsFor(s)){
+          if(!row.dividends.some(old=>old.memberIndex===d.memberIndex))row.dividends.push(d);
+        }
+      }
+      return;
+    }
     row.closed = true;
     row.closedAt = now();
     if (!s || (typeof s.sold!=="boolean" && s.reason!=="no_bid") ||
@@ -58,12 +75,8 @@ export function auctionBook({members, now, save, send, autoBid=true, bidderIndex
     row.won = !!bidder && s.sold === true && id(s.winnerId) === id(bidder.userId);
     row.status = s.sold ? (row.won ? "竞拍成功" : "他人成交") :
       s.reason === "no_bid" ? "流拍" : "未成交";
-    row.dividends = members.map((m,memberIndex) => {
-      const value = Array.isArray(s.dividends)
-        ? s.dividends.find(d => id(d.userId) === id(m.userId))?.amount
-        : s.dividends?.[m.userId];
-      return {name:m.name,memberIndex,amount:number(value)};
-    }).filter(d => d.amount !== null);
+    if(s.sold)winners.set(row.lotId,id(s.winnerId));
+    row.dividends=dividendsFor(s);
   }
   function record(event,p={},allowBid=true) {
     // A finish broadcast can overtake the last settlement on another socket.
@@ -79,7 +92,10 @@ export function auctionBook({members, now, save, send, autoBid=true, bidderIndex
       const row = lots.get(id(p.lotId) || current);
       if (row?.reserved && !row.closed) row.status = "出价异常，等待结算";
     }
-    if (event === "finished" || p.status === "finished") finished = true;
+    if (event === "finished" || p.status === "finished") {
+      if(p.currentLot)get(p.currentLot);
+      finished=true;
+    }
     // An incremental bid update can identify only the lot, without resending its metadata.
     const changedId = p.lotId ?? current;
     const lot = p.currentLot ?? (event==="update" && p.currentBid!=null && changedId ? {lotId:changedId} : undefined);

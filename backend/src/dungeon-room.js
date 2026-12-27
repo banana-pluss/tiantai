@@ -385,7 +385,7 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
     const failed=[],waiting=new Set();
     let disbanded=false;
     const matches=p=>same(p?.gameRoomId??p?.lobbyRoomId??p?.roomId??p?.room?.id,room?.id);
-    const accepted=p=>p?.success!==false&&p?.ok!==false&&!p?.error;
+    const accepted=p=>[p?.success,p?.ok].every(v=>v===undefined||v===true||v===1)&&!p?.error;
     const closedRoom=p=>{
       if(!matches(p)||!accepted(p))return;
       disbanded=true;
@@ -410,7 +410,7 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
             resolve(ok);
           };
           const ack=p=>{
-            const who=p?.userId??p?.playerId;
+            const who=p?.userId??p?.playerId??p?.player?.userId??p?.player?.id;
             if(matches(p)&&(who==null||same(who,initial[i].userId)))finish(accepted(p));
           };
           const rejected=p=>{if(matches(p))finish(false);};

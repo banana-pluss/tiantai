@@ -14,8 +14,15 @@ with tempfile.TemporaryDirectory() as temp:
 import {generateKeyPairSync} from "node:crypto";
 export {checkGameAccount,loginRole} from "./account-login-original.js";
 const privateKeyJwk=generateKeyPairSync("ec",{namedCurve:"P-256"}).privateKey.export({format:"jwk"});
-export async function loginAndBind(base,username){return {username,token:"offline",privateKeyJwk};}
-export function passwordLogin(){throw Error("offline");}
+export async function loginAndBind(base,username){
+  const gameUserId=username==="mock0"?11:username==="mock2"?12:undefined;
+  const renewal=["mock1","mock2","mock3"].includes(username)?{password:"offline",expiresAt:"2020-01-01"}:{};
+  return {username,gameUserId,token:"offline",privateKeyJwk,...renewal};
+}
+export function passwordLogin(base,username){
+  if(username==="mock3")throw Error("offline");
+  return {user:{id:username==="mock1"?11:99}};
+}
 export function registerSigningKey(){throw Error("offline");}
 ''')
     (cwd/"src/scheduler.js").write_text("export class Scheduler{add(){} async start(){} stop(){} getStatus(){return []}}")
@@ -57,6 +64,12 @@ export function registerSigningKey(){throw Error("offline");}
             assert len(towers)==21 and not any(row['enabled'] for row in towers.values())
             assert towers['acc1']['floor']==37 and towers['acc1']['time']=='07:35'
             assert towers['acc2']['floor']==1 and towers['acc2']['time']=='08:00'
+            if count:
+                # The old token must never override a duplicate or changed role on renewal.
+                assert towers['acc1']['ready']
+                assert not towers['acc2']['ready'], 'duplicate login was allowed to start'
+                assert not towers['acc3']['ready'], 'mismatched role was allowed to start'
+                assert towers['acc4']['ready'], 'ordinary network failure lost the original session'
         finally:
             proc.terminate()
             proc.wait(10)

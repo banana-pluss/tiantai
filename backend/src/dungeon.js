@@ -166,7 +166,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
     let m,payload,profile;
     if(key.startsWith("game:")){
       const a=available(user).find(x=>"game:"+x.id===key);
-      check(a?.api&&a.mode==="ready"&&a.enabled!==false&&a.signer?.token,"游戏账号已移除、停用或登录失效");
+      check(a?.api&&!a.changing&&!a.savingExit&&a.mode==="ready"&&a.enabled!==false&&a.signer?.token,"游戏账号不可用、正在更新或登录失效");
       check(!a.owner||users.findById(a.owner)?.enabled,"账号属主已停用");
       const api=a.api,network=api.network;
       const token=a.signer.token;
@@ -369,8 +369,22 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
       try{
         // Leave the persisted task running until all exits are known. A
         // restart during cleanup must enter review, never run another team.
-        const leaveWarning=await session?.close();
-        await save(leaveWarning?{...final,state:"review",leaveWarning}:final);
+        let leaveWarning;
+        try{leaveWarning=await session?.close();}
+        catch{leaveWarning="退房未确认，请在官网检查原房间";}
+        const outcome=leaveWarning?{...final,state:"review",leaveWarning}:final;
+        try{await save(outcome);}
+        catch{
+          // The durable running record becomes review at startup. Also expose
+          // the review action now, without replaying the fight or the exit.
+          const review={...outcome,state:"review",stage:"结束记录保存异常，请核对官网。"+outcome.stage};
+          try{await save(review);}
+          catch(error){
+            const last=get(id).history[0];
+            if(last?.id===job.id)Object.assign(last,review);
+            throw error;
+          }
+        }
       }
       finally{held.forEach(x=>locks.delete(x));}
     }

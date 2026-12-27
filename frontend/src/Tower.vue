@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import {computed,onBeforeUnmount,onMounted,ref} from 'vue'
+import {computed,onBeforeUnmount,ref} from 'vue'
+import {useAccountRows} from './useAccountRows'
 import {ElMessage} from 'element-plus'
 import {Layers,RefreshCw} from 'lucide-vue-next'
-import {accounts,busy,confirmAction,fmt,message,preview,query,request,run,selected} from './core'
+import {accounts,busy,confirmAction,fmt,preview,query,request,run} from './core'
 
 type TowerRow={
  id:string;name:string;enabled:boolean;ready:boolean;busy:boolean;floor:number;time:string
@@ -11,27 +12,12 @@ type TowerRow={
  pending:{id:string;floor:number;at:number;before:number}|null
  lastBattle:{at:number;floor:number;won:boolean;exp:number|null}|null
 }
-const list=ref<TowerRow[]>([]),error=ref(''),loading=ref(true)
-const rows=computed(()=>list.value.filter(a=>!selected.value||a.id===selected.value))
+const {rows,error,loading,load}=useAccountRows<TowerRow>('tower',5000)
 const dialog=ref(false),draft=ref({id:'',floor:1,time:'08:00',enabled:false})
 const editing=computed(()=>rows.value.find(r=>r.id===draft.value.id))
 const working=(r:TowerRow)=>busy.value.has('tower:'+r.id)||r.busy
-let disposed=false,timer:number,version=0
-async function load(){
- const epoch=++version
- try{
-  const data=await request<{rows:TowerRow[]}>('tower')
-  if(!disposed&&epoch===version){list.value=data.rows;error.value=''}
- }catch(e){if(epoch===version)error.value=message(e)}
- finally{loading.value=false}
-}
-async function poll(){
- if(disposed)return
- if(!document.hidden)await load()
- if(!disposed)timer=window.setTimeout(poll,5000)
-}
-onMounted(()=>void poll())
-onBeforeUnmount(()=>{disposed=true;version++;clearTimeout(timer)})
+let disposed=false
+onBeforeUnmount(()=>{disposed=true})
 function edit(r:TowerRow){
  draft.value={id:r.id,floor:r.floor,time:r.time,enabled:r.enabled}
  dialog.value=true

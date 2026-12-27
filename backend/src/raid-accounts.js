@@ -9,7 +9,7 @@ export function raidAccounts({users,available,apiBase,reservations}){
   function eligible(id){
     const user=users.findById(id);
     if(!user?.enabled)return [];
-    return available(user).filter(a=>a.mode==="ready"&&a.enabled!==false&&a.api&&a.signer?.token&&
+    return available(user).filter(a=>!a.changing&&!a.savingExit&&a.mode==="ready"&&a.enabled!==false&&a.api&&a.signer?.token&&
       (!a.owner||users.findById(a.owner)?.enabled));
   }
   function choices(id,members){

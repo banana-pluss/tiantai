@@ -37,8 +37,39 @@ function schedule(options, blocked) {
     await service.tick();
     time = start + 5000;
   }
-  return { accounts, queries, challenges, tick, service };
+  return { accounts, queries, challenges, tick, service, setTime:ms=>{time=ms;} };
 }
+
+test("failed Boss settings and settlement saves cannot enable books or release a pending fight", async () => {
+  const f = schedule([{ free:true, enabled:false }]);
+  const [a]=f.accounts;
+  let fail=true;
+  a.store.flush=async()=>{if(fail){fail=false;throw Error("offline");}};
+  await assert.rejects(f.service.operate(a,"configure",{enabled:true,useBooks:true}));
+  assert.equal(f.service.view(a).enabled,false);
+  assert.equal(f.service.view(a).useBooks,false);
+  await f.tick();
+  assert.deepEqual(f.queries,[]);
+  await f.service.operate(a,"configure",{enabled:true,useBooks:false});
+  a.store.flush=async()=>{
+    if(f.challenges.length===2&&!a.store.get("gangBoss").pending)throw Error("offline");
+  };
+  await f.tick();
+  assert.ok(f.service.view(a).needsReview);
+  await f.tick();
+  assert.deepEqual(f.challenges,[[0,"prepare"],[0,"settle"]]);
+});
+
+test("a pending write that finishes after the stop boundary must not start a fight",async()=>{
+  const f=schedule([{free:true}]);
+  const [a]=f.accounts;
+  const cutoff=Date.parse("2026-12-21T21:59:00+08:00");
+  f.setTime(cutoff-500);
+  a.store.flush=async()=>{if(a.store.get("gangBoss").pending)f.setTime(cutoff);};
+  await f.tick();
+  assert.equal(f.service.view(a).needsReview,false);
+  assert.deepEqual(f.challenges,[]);
+});
 
 test("both manual and scheduled boss runs wait for a tower battle on the same account", async () => {
   let inTower = true;

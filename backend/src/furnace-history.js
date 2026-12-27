@@ -38,22 +38,34 @@ function requestRooms(socket,member){
 }
 
 function eligibleHost({run,hosts},room){
-  if(!room||room.id!==run.roomId||room.gameType!=="lost_furnace"||room.status!=="waiting"||
+  const difficulty=room?.furnaceDifficulty??room?.difficulty;
+  if(!room||String(room.id)!==String(run.roomId)||room.gameType!=="lost_furnace"||room.status!=="waiting"||
     room.currentPlayers!==1||room.hasPassword!==true||room.furnaceMode!=="challenge"||
-    room.furnacePractice||room.furnaceAssistMode||room.currentSpectators>0||
-    (run.roomName&&room.name!==run.roomName))return;
+    room.furnacePractice||room.practice||room.furnaceAssistMode||room.assistMode||room.currentSpectators>0||
+    (difficulty!=null&&difficulty!=="hard")||
+    (run.roomName?room.name!==run.roomName:!/^天台熔炉-\d{6}$/.test(room.name)))return;
   return hosts.find(m=>String(m.userId)===String(room.hostId));
+}
+
+function roomsById(list){
+  const live=new Map();
+  for(const room of list){
+    if(room?.id==null)continue;
+    const key=String(room.id);
+    live.set(key,live.has(key)?null:room);
+  }
+  return live;
 }
 
 export async function scanHistory(records,socket,member){
   const list=await requestRooms(socket,member);
-  const live=new Map(list.map(r=>[r.id,r]));
+  const live=roomsById(list);
   const rooms=[];
   let blocked=0;
   for(const record of records){
     const {id:runId,roomId,team}=record.run;
-    const room=live.get(roomId);
-    if(!room)continue;
+    if(!live.has(String(roomId)))continue;
+    const room=live.get(String(roomId));
     const host=eligibleHost(record,room);
     if(!host){blocked++;continue;}
     rooms.push({runId,roomId,team,name:room.name,memberId:host.id,host:host.name});
@@ -61,18 +73,19 @@ export async function scanHistory(records,socket,member){
   return {rooms,blocked};
 }
 
-export async function leaveHistory(record,socket,member,guard){
+export async function leaveHistory(record,socket,member,guard,expectedName){
   const {roomId}=record.run;
   const list=await requestRooms(socket,member);
-  const live=list.find(r=>r.id===roomId);
-  if(eligibleHost(record,live)?.id!==member.id)throw Error("房主、人数或房间状态已变化，未执行退房");
+  const live=roomsById(list).get(String(roomId));
+  if(eligibleHost(record,live)?.id!==member.id||live.name!==expectedName)
+    throw Error("房名、房主、人数或房间状态已变化，未执行退房");
   guard();
   if(await leaveMember(socket,member,roomId))return {roomClosed:true,message:"原房间已解散"};
   // A personal receipt can precede removal from the lobby list.
   await sleep(1500);
   if(socket.connected){
     const after=await requestRooms(socket,member).catch(()=>null);
-    if(after&&!after.some(r=>r.id===roomId))return {message:"房主已退房，大厅已无此房间"};
+    if(after&&!roomsById(after).has(String(roomId)))return {message:"房主已退房，大厅已无此房间"};
   }
   return {message:"房主已退房，房间关闭未确认，请重新核对"};
 }

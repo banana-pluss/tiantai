@@ -129,9 +129,9 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     check(input.revision===s.revision,"账号或分队已变化，请刷新");
     const last=roomChecks.get(id);
     const cleanup=action==="leave-old-room";
-    let target,member;
+    let target,member,selected;
     if(cleanup){
-      const selected=last?.rooms.find(r=>r.runId===input.runId&&r.roomId===input.roomId&&r.memberId===input.memberId);
+      selected=last?.rooms.find(r=>r.runId===input.runId&&r.roomId===input.roomId&&r.memberId===input.memberId);
       check(input.confirm===true&&selected,"请先核对并确认要退出的历史房间");
       target=records.find(r=>r.run.id===selected.runId&&r.run.roomId===selected.roomId);
       member=target?.hosts.find(m=>m.id===selected.memberId);
@@ -170,7 +170,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         roomChecks.set(id,{...result,at:now()});
         return;
       }
-      const result=await leaveHistory(target,socket,m,guard);
+      const result=await leaveHistory(target,socket,m,guard,selected.name);
       const at=now();
       await update(id,d=>{
         const row=d.history.find(r=>r.id===target.run.id&&r.roomId===target.run.roomId);
@@ -263,7 +263,16 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
             entries.set(members[2].id,entry);
             patch.fighterRemainingAfter=entry.remaining??null;
           }
-          await save(patch);
+          try{await save(patch);}
+          catch(error){
+            // No room session will remain to control. Keep the review button
+            // usable until storage recovers, just as on restart.
+            const last=get(id).history[0];
+            if(last?.id===run.id&&last.state==="running")Object.assign(last,patch,{
+              state:"review",stage:"结束记录保存失败，请核对官网房间和出价。"+patch.stage
+            });
+            throw error;
+          }
         }
         return;
       } finally {

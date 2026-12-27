@@ -1,6 +1,7 @@
 import { freeRoom, controlRoom } from "./free-room.js";
 import { connectLobby } from "./game-lobby.js";
 import crypto from "node:crypto";
+import {unlink} from "node:fs/promises";
 import { io } from "./luke-socket-client.js";
 import { passwordLogin } from "./account-login.js";
 import { errorMessage, readJson, writeJsonAtomic } from "./utils.js";
@@ -74,31 +75,114 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
   const readPool = (user,member) => JSON.stringify(["luke",user.id,member.id]);
   const pending = (user, pool) => pool.members.some(m=>reads.has(roleKey(user,m)));
   const progress = new Map();
-  let unsavedResult = false;
+  const codec = storage?.lukeRecovery;
+  const recoveryFile = dataFile && (!doc || codec) && dataFile + ".pending" + (codec ? "-" + codec.dataset : "");
+  const recovering = new Map();
+  let unsavedResult = false, retryTimer, retryDelay=5000, backedUp=false;
+  async function backup() {
+    if (!recoveryFile) return;
+    const records=[...recovering.values()];
+    try {
+      await writeJsonAtomic(recoveryFile,codec ? codec.encode(records) : records,0o600);
+      backedUp=true;
+    } catch {
+      backedUp=false;
+      logger?.warn?.("lukeRaid","未能写入本地结算副本，继续尝试保存主记录");
+    }
+  }
+  async function clearBackup() {
+    recovering.clear();
+    if (!backedUp) return;
+    backedUp=false;
+    try { await unlink(recoveryFile); }
+    catch(e) { if(e.code!=="ENOENT")logger?.warn?.("lukeRaid","清理本地结算副本失败，重启时将复核原记录"); }
+  }
   const save = async next => {
     if (doc) await doc.writeDocument(next);
     else await writeJsonAtomic(dataFile,next,0o600);
     root = next;
     unsavedResult = false;
+    clearTimeout(retryTimer);
+    retryTimer=undefined;
+    retryDelay=5000;
+    await clearBackup();
   };
+  // Retry the latest document inside the same queue as manual edits. Never
+  // reapply a stale snapshot or send another game command.
+  function retrySave() {
+    if (stopped || retryTimer) return;
+    retryTimer=setTimeout(()=>{
+      retryTimer=undefined;
+      updateQueue=updateQueue.then(async()=>{
+        if (!unsavedResult || stopped) return;
+        if (!backedUp) await backup();
+        await save(root);
+      }).catch(()=>{
+        retryDelay=Math.min(60000,retryDelay*2);
+        retrySave();
+      });
+    },retryDelay);
+    retryTimer.unref();
+  }
+  function review(run) {
+    const {phase,message}=run;
+    Object.assign(run,{
+      phase:"paused",pendingSettlement:{phase,message},
+      message:"本场已结算，结果已暂存。请核对官网后点击「官网已结束，归档记录」确认。"
+    });
+  }
+  // Only the result and the random run identifier are needed. Rebuild
+  // participant names from the already persisted, ordered roster on restart.
+  async function restore() {
+    if (!recoveryFile) return;
+    try {
+      const raw=await readJson(recoveryFile);
+      if (raw==null) return;
+      const records=codec ? codec.decode(raw) : raw;
+      if (!Array.isArray(records)) throw Error("invalid recovery data");
+      backedUp=true;
+      for (const state of Object.values(root.users)) {
+        const run=state.run;
+        if (!run?.startSent || run.pendingSettlement || ["complete","failed","stopped"].includes(run.phase)) continue;
+        const record=records.find(r=>r?.id===run.id);
+        if (!record || !["complete","failed"].includes(record.phase) ||
+            !Array.isArray(record.rows) || record.rows.length!==run.members?.length) continue;
+        const {id,phase,at}=record;
+        const rows=record.rows.map((row,i)=>{
+          const m=run.members[i];
+          return {...row,id:m.id,name:m.name,team:m.team};
+        });
+        const {roomName,difficulty,useAntuen,mode,teamName}=run;
+        const result={id,phase,at,roomName,difficulty,useAntuen,mode,teamName,rows};
+        state.results=[result,...(state.results||[]).filter(r=>r.id!==id)].slice(0,10);
+        Object.assign(run,{phase,message:phase==="complete"?"光暗核心攻坚已通关":"攻坚失败",
+          completedAt:at,updatedAt:now(),error:null,pendingActions:{}});
+        review(run);
+        recovering.set(id,record);
+      }
+      if (!recovering.size) await clearBackup();
+    } catch {
+      logger?.error?.("lukeRaid","本地结算副本无法读取，请在官网核对未结束的攻坚");
+    }
+  }
   // Retry only the same document, inside the write queue. The server has
   // already settled the raid, so a retry must never reconnect or replay it.
   async function saveResult(next, current) {
+    const {id,phase,at,rows}=current.results[0];
+    recovering.set(id,{id,phase,at,rows:rows.map(({id,name,team,...reward})=>reward)});
+    await backup();
     try { await save(next); return; }
     catch (e) { logger?.warn?.("lukeRaid","结算保存失败，重试写入："+errorMessage(e)); }
     try { await save(next); return; }
     catch (e) { logger?.error?.("lukeRaid","结算保存失败，转为待核对："+errorMessage(e)); }
-    const {phase,message}=current.run;
-    Object.assign(current.run,{
-      phase:"paused",pendingSettlement:{phase,message},
-      message:"本场已结算，结果已暂存。请核对官网后点击「官网已结束，归档记录」重试保存。"
-    });
+    review(current.run);
     try { await save(next); }
     catch (e) {
       // Keep the review lock and the original result visible even if storage
       // is completely offline. The next successful document write includes it.
       root=next;
       unsavedResult=true;
+      retrySave();
       logger?.error?.("lukeRaid","待核对结果写入失败："+errorMessage(e));
     }
   }
@@ -150,8 +234,10 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
   function userView(user, knownRunId) {
     const state = ownState(root, user.id);
     const run = state.run && {...state.run,...progress.get(state.run.id)};
-    if (unsavedResult && run?.pendingSettlement) {
-      run.message="存储写入失败，结果可能仅保留在内存。请勿重启，核对官网后点击「官网已结束，归档记录」重试保存。";
+    if (unsavedResult && run?.pendingSettlement && recovering.has(run.id)) {
+      run.message=backedUp ?
+        "存储写入失败，已有本地结算副本，正在自动重试保存。请核对官网后归档。" :
+        "存储写入失败，结果仅保留在内存，正在自动重试保存。请勿重启，核对官网后归档。";
     }
     const live = {
       party:active.get(run?.id)?.party?.view(),
@@ -181,7 +267,8 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     else root = await readJson(dataFile, { users: {} });
     if (!root || typeof root !== "object" || Array.isArray(root)) root = { users: {} };
     if (!root.users || typeof root.users !== "object" || Array.isArray(root.users)) root.users = {};
-    let recovered = false;
+    await restore();
+    let recovered = recovering.size>0;
     // Older entries had no game IDs. Only the matching run snapshot identifies participants.
     for (const state of Object.values(root.users)) {
       for (const entry of state.attempts || []) {
@@ -198,7 +285,15 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
         recovered = true;
       }
     }
-    if (recovered) await save(next);
+    if (recovered) {
+      try { await save(next); }
+      catch(error) {
+        if (!recovering.size) throw error;
+        root=next;
+        unsavedResult=true;
+        retrySave();
+      }
+    }
     return service;
   }
   function quota(member) {
@@ -590,6 +685,7 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
     } else if (action === "resume" && run.phase === "paused" && session?.canSync) {
       await session.sync(true);
     } else if (run.phase === "paused" && ["acknowledge-ended","acknowledge-no-room"].includes(action)) {
+      if (session?.settling) throw Error("已收到官网结算，请等待保存完成");
       const undo = action === "acknowledge-no-room";
       if (undo && (run.pendingSettlement || (run.startSent !== false && (run.roomId || run.startSent)))) throw Error("已提交开战或结果未知，不能解除次数");
       if (!input.runId) throw Error("请刷新页面后再确认本次房间");
@@ -651,7 +747,11 @@ export function lukeRaidService({ users, storage = null, dataFile, apiBase, netw
   }
   async function stopAll() {
     stopped = true;
-    for (const runId of [...active.keys()]) release(runId);
+    clearTimeout(retryTimer);
+    for (const [runId,session] of active) {
+      session.flushResult();
+      release(runId);
+    }
     updateQueue = updateQueue.then(async()=>{
       if(unsavedResult)await save(root);
     }).catch(e=>logger?.error?.("lukeRaid","停服前未能保存结算，请核对官网："+errorMessage(e)));

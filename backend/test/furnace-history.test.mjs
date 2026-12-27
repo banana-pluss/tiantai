@@ -138,3 +138,37 @@ test('free groups require the original room name and a managed participant; curr
   assert.deepEqual(records.map(r=>r.run.id),['old']);
   assert.deepEqual(records[0].hosts.map(m=>m.id),['u1','u4']);
 });
+
+test('a recycled fixed room number or changed name after scanning cannot authorize an exit',async t=>{
+  const {scan,cleanup,recordings}=await fixture(t,{history:[{...run,roomName:room.name}]});
+  recordings.list=[{...room,name:'天台熔炉-987654'}];
+  assert.equal((await scan()).roomCheck.rooms.length,0);
+  recordings.list=[room];
+  assert.equal((await scan()).roomCheck.rooms.length,1);
+  recordings.list=[{...room,name:'天台熔炉-987654'}];
+  await assert.rejects(cleanup(),/状态已变化/);
+  assert.deepEqual(recordings.leaves,[]);
+});
+
+test('legacy fixed rooms require unchanged generated names on both reads and unambiguous IDs',async t=>{
+  const {scan,cleanup,recordings}=await fixture(t);
+  for(const entry of [{name:'unrelated'},{name:undefined},{difficulty:'easy'},{practice:true},{assistMode:true}]){
+    recordings.list=[{...room,...entry}];
+    assert.equal((await scan()).roomCheck.rooms.length,0);
+  }
+  recordings.list=[room,room];
+  assert.equal((await scan()).roomCheck.rooms.length,0);
+  recordings.list=[room];
+  assert.equal((await scan()).roomCheck.rooms.length,1);
+  recordings.list=[{...room,name:'天台熔炉-987654'}];
+  await assert.rejects(cleanup(),/状态已变化/);
+  assert.deepEqual(recordings.leaves,[]);
+});
+
+test('numeric lobby IDs can be matched to stored strings with a second independent check',async t=>{
+  const {scan,cleanup,recordings}=await fixture(t,{history:[{...run,roomId:'12345',roomName:room.name}]});
+  recordings.list=[{...room,id:12345}];
+  assert.equal((await scan()).roomCheck.rooms.length,1);
+  await cleanup({...leave,roomId:'12345'});
+  assert.deepEqual(recordings.leaves,[{roomId:'12345',userId:2}]);
+});

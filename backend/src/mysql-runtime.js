@@ -124,6 +124,12 @@ export async function openRuntime(mysql,baseDir) {
   }
   return {
     config,document,globalDoc,history,
+    // A local pending settlement belongs to this dataset and cannot replace a settings record.
+    lukeRecovery:{
+      dataset,
+      encode:rows=>seal("lukeRaid-recovery",rows).toString("base64"),
+      decode:value=>unseal("lukeRaid-recovery",Buffer.from(value,"base64"))
+    },
     async log(line,rotate) {
       if(!rotate) return append(pool,0,line);
       await transaction(pool,async conn=>{

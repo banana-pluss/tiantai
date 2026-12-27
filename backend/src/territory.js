@@ -59,6 +59,11 @@ function personalHoldings(rows, maps, checkedAt) {
 
 const roundOutcomes = new Set(["not_selected", "not_fought", "cancelled", "skipped", "win_void", "win", "lose", "occupy"]);
 const rejected = value => value?.success === false || value?.ok === false || !!value?.error;
+function remainingCount(payload) {
+  const raw = findByKeys(payload, ["attacksRemaining", "attacks_remaining", "attacksLeft"]);
+  const count = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+  return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+}
 
 export class TerritoryRunner {
   constructor({ api, store, config, logger, pacer = null, notifier = null }) {
@@ -440,7 +445,7 @@ export class TerritoryRunner {
         writes += 1;
         if (outcome.ok) registered += 1;
         if (this.state.pendingAttack) break;
-        if (outcome.consumed) overview.attacksRemaining = Math.max(0, overview.attacksRemaining - 1);
+        if (outcome.remaining != null) overview.attacksRemaining = outcome.remaining;
         if (outcome.occupied && this.cfg.skipAttackWhenHasTerritory !== false) break;
         if (!overview.attacksRemaining) break;
         if (outcome.windowClosed || this.#cooldownLeft() > 0 || this.windowClosedPauseUntil > this.nowMs()) break;
@@ -538,6 +543,7 @@ export class TerritoryRunner {
   }
 
   async #fetchOverview() {
+    const day = chinaDateKey(this.nowMs());
     // 与原版 fetchOverview 一致：三个接口各自 TTL（10s / 15s / 10s），不是共用一个 8s 缓存
     const specs = [
       ["maps", "/qpet/territory/maps", "territory maps", Math.max(1000, Number(this.cfg.mapsTtlMs ?? 10000))],
@@ -562,10 +568,11 @@ export class TerritoryRunner {
     const rows = personalRows(myRes);
     const mine = rows ?? [];
     const logs = findByKeys(logsRes, ["logs", "records"]) || [];
-    const attacksRemainingRaw = findByKeys(mapsRes, ["attacksRemaining", "attacks_remaining", "attacksLeft"]);
-    const attacksRemaining = typeof attacksRemainingRaw === "number" ||
-      (typeof attacksRemainingRaw === "string" && /^\d+$/.test(attacksRemainingRaw))
-      ? Number(attacksRemainingRaw) : NaN;
+    if (day !== chinaDateKey(this.nowMs())) {
+      // Never turn yesterday's last zero into an all-day pause after midnight.
+      this.#invalidateOverview();
+      return {ok:false};
+    }
     let logIdFloor = 0;
     for (const row of Array.isArray(logs) ? logs : []) logIdFloor = Math.max(logIdFloor, Number(row?.id) || 0);
     const overview = {
@@ -573,7 +580,7 @@ export class TerritoryRunner {
       maps: Array.isArray(maps) ? maps : [],
       mine: Array.isArray(mine) ? mine : [],
       logs: Array.isArray(logs) ? logs : [],
-      attacksRemaining: Number.isSafeInteger(attacksRemaining) && attacksRemaining >= 0 ? attacksRemaining : NaN,
+      attacksRemaining: remainingCount(mapsRes) ?? NaN,
       logIdFloor,
     };
     this.holdings = personalHoldings(rows, overview.maps, this.endpointCache.my.at);
@@ -745,6 +752,20 @@ export class TerritoryRunner {
     return { needed: 0 };
   }
 
+  #reserveBudget(count) {
+    const account = reserveWrites(this.writeBudget, count);
+    if (!account) return null;
+    const global = reserveWrites(this.pacer, count);
+    if (!global) {
+      account.release();
+      return null;
+    }
+    return {
+      take() { account.take(); global.take(); },
+      release() { account.release(); global.release(); },
+    };
+  }
+
   /** 写请求统一通道：预算 + 冷却 + 写间隔（对齐原版 apiWrite） */
   async #apiWrite(path, body, label, slug, reserved) {
     const wait = Math.max(0, this.lastWriteAt + Math.max(0, Number(this.cfg.writeGapMs ?? 2000)) - Date.now());
@@ -757,7 +778,7 @@ export class TerritoryRunner {
       return { ok: false, reason: `限频冷却中 ${Math.ceil(this.#cooldownLeft() / 1000)}s` };
     }
     if (reserved) {
-      for (const slot of reserved) slot.take();
+      reserved.take();
     } else {
       if (!this.writeBudget.canWrite() || !this.pacer.canWrite()) {
         return { ok: false, reason: `本分钟写请求已达上限（${this.cfg.maxWritesPerMinute}）` };
@@ -773,9 +794,6 @@ export class TerritoryRunner {
       const msg = errorMessage(error);
       if (isRateLimitError(error)) {
         this.#noteRateLimit(msg);
-      } else if (/体力不足|体力不够/.test(msg)) {
-        // 只有「未真正发出有效请求」的体力不足才退还额度
-        this.writeBudget.refundWrite();
       }
       return { ok: false, reason: msg, error };
     }
@@ -843,13 +861,14 @@ export class TerritoryRunner {
   }
 
   /** 补体力到 target（对齐原版 driverRefillStamina） */
-  async #refillStamina(target, slug) {
+  async #refillStamina(target, slug, retry) {
     if (!this.#canBegin(slug) || this.cfg.supplyEnabled === false) return { ok: false, reason: "已暂停报名或补充体力" };
     if (refilling.has(this.api)) return { ok:false, reason:"正在补充体力" };
     refilling.add(this.api);
+    let budget;
     try {
       const before = await this.#readStamina(true);
-      if (Number.isFinite(before.value) && before.value >= target) return { ok: true, stamina: before.value };
+      if (before.value >= target) return { ok: true, result: await retry() };
       const list = await this.#fetchSupply();
       if (list === null) return { ok: false, reason: "补给接口不可用" };
       const plan = this.#planSupply(list, before.value, target, before.max);
@@ -857,6 +876,9 @@ export class TerritoryRunner {
         const stock = list.map((e) => `${e.name}×${e.quantity}`).join("、") || "空";
         return { ok: false, reason: `库存、每日额度或补给次数不足（${stock}）` };
       }
+      // Don't spend items when the follow-up registration would be blocked.
+      budget = this.#reserveBudget(plan.length + 1);
+      if (!budget) return { ok: false, reason: "写入额度不足以完成补给和报名" };
       let after = before.value;
       for (const row of plan) {
         const wait = Math.max(0, 400 - (Date.now() - this.staminaUseAt));
@@ -866,6 +888,7 @@ export class TerritoryRunner {
           return { ok: false, reason: "补给条件已变化或次数已达上限" };
         this.supplyAttempts++;
         this.staminaUseAt = Date.now();
+        budget.take();
         await this.api.post("/qpet/inventory/use", {
           itemType: "consumable",
           itemId: row.itemId,
@@ -878,166 +901,110 @@ export class TerritoryRunner {
         if (Number.isFinite(fresh.value)) after = fresh.value;
         if (after >= target) break;
       }
-      if (after >= target) return { ok: true, stamina: after };
+      if (after >= target) return { ok: true, result: await retry(budget) };
       return { ok: false, reason: `补完仍不足 ${after}/${target}`, stamina: after };
     } catch (error) {
       return { ok: false, reason: errorMessage(error) };
-    } finally { refilling.delete(this.api); }
+    } finally { budget?.release(); refilling.delete(this.api); }
   }
 
   async #register(slot, detail, mapName, slug) {
     const roundId = String(slot.contest.id);
     if (Object.hasOwn(this.state.pendingRounds, roundId)) return { ok: false, skipped: true };
-    const roundKey = String(roundId);
-    const lastAt = Number(this.state.lastRegisterAtByRound[roundKey] || 0);
-    if (lastAt > this.nowMs() - 8000) {
-      this.logger.debug("territory", `同轮已报名，跳过重复 register：${this.#slotName(slot)} round=${roundKey}`);
-      return { ok: false, skipped: true };
-    }
+    const lastAt = Number(this.state.lastRegisterAtByRound[roundId] || 0);
+    if (lastAt > this.nowMs() - 8000) return { ok: false, skipped: true };
+    const slotName = this.#slotName(slot);
+    const body = { mapId: detail.id || slug, slotId: this.#slotId(slot), roundId: slot.contest.id };
+    const attempt = { ...body, roundId, slotName, mapName, at:Date.now(), day:chinaDateKey(this.nowMs()) };
     this.store.update((state) => {
       const recent = state.territory.lastRegisterAtByRound;
       const now = this.nowMs();
-      // This map guards an eight-second retry window, not settlement history.
       for (const key of Object.keys(recent)) if (recent[key] <= now - 8000) delete recent[key];
-      recent[roundKey] = now;
+      recent[roundId] = now;
+      // Keep the actual round, not just its short-lived duplicate guard, across a restart.
+      state.territory.pendingRounds[roundId] = attempt;
     });
-    await this.store.flush();
-    const body = { mapId: detail.id || slug, slotId: this.#slotId(slot), roundId: slot.contest.id };
-    const attempt = {
-      roundId,
-      slotId: this.#slotId(slot),
-      slotName: this.#slotName(slot),
-      mapName,
-      mapId: detail.id || slug,
-      at: Date.now(),
-      day: chinaDateKey(this.nowMs()),
-    };
-    this.logger.debug("territory", `register ${this.#slotName(slot)} round=${roundId} 窗口=${new Date(Number(slot.contest.opensAt) || 0).toLocaleTimeString()}~${new Date(Number(slot.contest.closesAt) || 0).toLocaleTimeString()} now=${new Date(this.nowMs()).toLocaleTimeString()}`);
-    const res = await this.#apiWrite("/qpet/territory/register", body, `报名 ${this.#slotName(slot)}`, slug);
-    if (res.skipped) return res;
-    if (res.ok) {
-      const body0 = res.data || {};
-      const inner = body0.data || body0;
-      const reg = inner.registration || inner;
-      this.#markPendingRound(attempt);
-      const cls = this.#classifyRegistration(reg?.status ? reg : { status: "registered" });
-      this.logger.info("territory", `${this.#slotName(slot)} 报名已提交（${cls.text}）· 第${reg?.rank ? reg.rank : "?"}名`);
-      this.#recordResult({
-        mapName,
-        slotName: this.#slotName(slot),
-        status: cls.text,
-        detail: String(reg?.message || ""),
-        tone: "neutral",
-        final: false,
-        rank: Number.isInteger(Number(reg?.rank)) && Number(reg?.rank) > 0 ? Number(reg.rank) : null,
-        roundId,
-      });
-      this.store.update((state) => { state.territory.stats.registers += 1; });
-      await this.store.flush();
-      return { ok: true };
-    }
-    if (res.reason && !res.reason.startsWith("限频冷却中") && !res.reason.startsWith("本分钟写请求已达上限")) {
-      // 窗口关闭 = 缓存的 roundId 已过期 → 单格退避 + 全局 10s 停火 + 强制作废旧详情
-      if (/本轮未开放|报名已截止|已结束|未开放/.test(String(res.reason || ""))) {
-        const nextAt = Number(slot.contest.opensAt) || 0;
-        const wait = nextAt > this.nowMs() ? Math.min(nextAt - this.nowMs() + 1000, 60000) : 60000;
-        this.#blockSlot(slot, wait);
-        this.windowClosedPauseUntil = this.nowMs() + 10000;
-        this.writeBudget.refundWrite();
-        this.state.lastFetchAt[String(slug)] = 0;
-        this.lastDetail.delete(String(slug));
-        this.logger.warn("territory", `${this.#slotName(slot)} 报名窗口已关闭（旧轮次），退避 ${Math.round(wait / 1000)}s，本拍停止报名`);
-        this.#recordResult({
-          mapName,
-          slotName: this.#slotName(slot),
-          status: "报名窗口已关闭",
-          detail: String(res.reason || ""),
-          tone: "warning",
-          final: true,
-          roundId,
-        });
-        return { ok: false, windowClosed: true };
-      }
-      // 体力不足 → 补体力 → 重试一次
-      const shortage = this.#staminaShortage(res.reason);
-      if (shortage) {
-        const need = shortage.needed || 20;
-        this.logger.warn("territory", `${this.#slotName(slot)} 体力不足（需 ${need}），尝试补充体力…`);
-        const refilled = await this.#refillStamina(need, slug);
-        if (refilled.ok) {
-          this.logger.info("territory", `${this.#slotName(slot)} 补体力完成（${refilled.stamina}/${need}，接口），本拍重试报名`);
-          const retry = await this.#apiWrite("/qpet/territory/register", body, `报名 ${this.#slotName(slot)}`, slug);
-          if (retry.ok) {
-            const rb = retry.data || {};
-            const ri = rb.data || rb;
-            const rreg = ri.registration || ri;
-            this.#markPendingRound(attempt);
-            const rcls = this.#classifyRegistration(rreg?.status ? rreg : { status: "registered" });
-            this.logger.info("territory", `${this.#slotName(slot)} 补体力后报名成功（${rcls.text}）`);
-            this.#recordResult({
-              mapName,
-              slotName: this.#slotName(slot),
-              status: rcls.text,
-              detail: String(rreg?.message || ""),
-              tone: "neutral",
-              final: false,
-              rank: Number.isInteger(Number(rreg?.rank)) && Number(rreg?.rank) > 0 ? Number(rreg.rank) : null,
-              roundId,
-            });
-            this.store.update((state) => { state.territory.stats.registers += 1; });
-            await this.store.flush();
-            return { ok: true };
-          }
-          if (this.#staminaShortage(retry.reason)) this.skips.stamina++;
-          this.logger.warn("territory", `${this.#slotName(slot)} 补体力后报名仍失败：${retry.reason || "未知原因"}`);
-          this.#recordResult({ mapName, slotName: this.#slotName(slot), status: "报名失败", detail: String(retry.reason || ""), tone: "warning", final: true, roundId });
-          return { ok: false };
-        }
-        this.logger.warn("territory", `${this.#slotName(slot)} 接口补给未成功：${refilled.reason || "未知原因"}`);
-      }
-      if (this.#staminaShortage(res.reason)) this.skips.stamina++;
-      this.logger.warn("territory", `${this.#slotName(slot)} 报名失败：${res.reason || "未知原因"}`);
-      this.#recordResult({ mapName, slotName: this.#slotName(slot), status: "报名失败", detail: String(res.reason || ""), tone: "warning", final: true, roundId });
-      return { ok: false };
-    }
-    this.logger.debug("territory", `register 未发出 ${this.#slotName(slot)}：${res.reason || "未知原因"}`);
-    return { ok: false, skipped: true };
-  }
+    const clear = () => this.store.update(state => { delete state.territory.pendingRounds[roundId]; });
+    try { await this.store.flush(); }
+    catch (error) { clear(); throw error; }
 
-  #markPendingRound(attempt) {
-    this.store.update((state) => {
-      state.territory.pendingRounds[attempt.roundId] = {
-        roundId: attempt.roundId,
-        slotId: attempt.slotId,
-        slotName: attempt.slotName,
-        mapName: attempt.mapName,
-        mapId: attempt.mapId,
-        at: attempt.at,
-        day: attempt.day,
-      };
-    });
+    const submit = reserved => this.#apiWrite("/qpet/territory/register", body, `报名 ${slotName}`, slug, reserved);
+    let res = await submit();
+    const shortage = !res.ok && this.#staminaShortage(res.reason);
+    if (shortage) {
+      const need = shortage.needed || 20;
+      this.logger.warn("territory", `${slotName} 体力不足（需 ${need}），尝试补充体力…`);
+      const refilled = await this.#refillStamina(need, slug, submit);
+      if (refilled.ok) res = refilled.result;
+      else this.logger.warn("territory", `${slotName} 接口补给未成功：${refilled.reason}`);
+    }
+    if (res.ok) {
+      const inner = res.data?.data?.data ?? res.data?.data ?? res.data;
+      const reg = inner?.registration ?? inner;
+      const cls = this.#classifyRegistration(reg, "registered");
+      this.logger.info("territory", `${slotName} 报名已提交（${cls.text}）· 第${reg?.rank || "?"}名`);
+      this.#recordResult({
+        ...attempt, status:cls.text, detail:String(reg?.message || ""), tone:"neutral", final:false,
+        rank:Number.isInteger(Number(reg?.rank)) && Number(reg.rank) > 0 ? Number(reg.rank) : null,
+      });
+      const remaining = remainingCount(res.data);
+      this.store.update((state) => {
+        state.territory.stats.registers += 1;
+        if (this.lastOverview?.day !== chinaDateKey(this.nowMs())) return;
+        if (remaining != null && remaining < this.lastOverview.attacksRemaining) {
+          state.territory.attacksRemaining = this.lastOverview.attacksRemaining = remaining;
+          this.endpointCache.maps.ok = false;
+        }
+      });
+      await this.store.flush();
+      return { ok:true, remaining:this.lastOverview?.attacksRemaining };
+    }
+    if (this.#staminaShortage(res.reason)) this.skips.stamina++;
+    const windowClosed = /本轮未开放|报名已截止|已结束|未开放/.test(res.reason || "");
+    const status = res.error?.status;
+    const definite = status > 0 && status < 500 && status !== 408;
+    if (res.error && !definite && !windowClosed && !this.#staminaShortage(res.reason)) {
+      this.logger.warn("territory", `${slotName} 报名回执未确认，等待查询轮次结果`);
+      this.#recordResult({ ...attempt, status:"报名待确认", detail:"未收到明确回执，将查询抽签结果", tone:"warning", final:false });
+      await this.store.flush();
+      return { ok:false };
+    }
+    clear();
+    if (windowClosed) {
+      const nextAt = Number(slot.contest.opensAt) || 0;
+      const wait = nextAt > this.nowMs() ? Math.min(nextAt - this.nowMs() + 1000, 60000) : 60000;
+      this.#blockSlot(slot, wait);
+      this.windowClosedPauseUntil = this.nowMs() + 10000;
+      this.state.lastFetchAt[String(slug)] = 0;
+      this.lastDetail.delete(String(slug));
+    }
+    if (res.error) {
+      this.logger.warn("territory", `${slotName} 报名失败：${res.reason}`);
+      this.#recordResult({ ...attempt, status:windowClosed?"报名窗口已关闭":"报名失败", detail:res.reason, tone:"warning", final:true });
+    }
+    await this.store.flush();
+    return { ok:false, skipped:!res.error, windowClosed };
   }
 
   async #attack(slot, detail, mapName, slug) {
     // Acquire both slots in each budget before prepare. Even an apparently
     // empty plot can acquire a defender between the scan and the write.
-    const account = reserveWrites(this.writeBudget, 2);
-    if (!account) return { ok: false, skipped: true };
-    const global = reserveWrites(this.pacer, 2);
-    if (!global) {
-      account.release();
-      return { ok: false, skipped: true };
-    }
-    const reserved = [account, global];
+    const reserved = this.#reserveBudget(2);
+    if (!reserved) return { ok: false, skipped: true };
     const slotName = this.#slotName(slot), slotId = this.#slotId(slot);
     const body = { mapId: detail.id || slug, slotId };
-    const pending = { id: randomUUID(), at: Date.now(), mapName, slotName, slotId };
+    const pending = { id: randomUUID(), at: Date.now(), day:chinaDateKey(this.nowMs()), mapName, slotName, slotId };
     this.attacking = true;
     try {
       // A crash after submission must not cause a second prepare on restart.
       // No battle token is needed to review the result on the game site.
       this.store.update(state => { state.territory.pendingAttack = pending; });
-      await this.store.flush();
+      try { await this.store.flush(); }
+      catch (error) {
+        // No prepare was sent. A storage outage must not create a phantom battle.
+        this.store.update(state => { delete state.territory.pendingAttack; });
+        throw error;
+      }
       const res = await this.#apiWrite("/qpet/territory/prepare", body, `攻打 ${slotName}`, slug, reserved);
       if (!res.ok) {
         const status = res.error?.status;
@@ -1057,7 +1024,7 @@ export class TerritoryRunner {
         return await this.#unconfirmedAttack(pending, "开战回执未确认");
       const p = res.data?.data?.data ?? res.data?.data ?? res.data;
       const battleToken = p?.battleToken || p?.battle_token || p?.token;
-      let classification;
+      let classification, reported = remainingCount(res.data);
       if (p?.isEmpty === true) {
         classification = { consumed:false, occupied:true, text:"成功占领空地，不消耗攻击次数", tone:"success" };
       } else {
@@ -1066,6 +1033,7 @@ export class TerritoryRunner {
           : res;
         classification = result.ok && this.#classifyBattle(result.data);
         if (!classification) return await this.#unconfirmedAttack(pending, "战斗结算未确认");
+        reported = remainingCount(result.data) ?? reported;
       }
       const { consumed, occupied } = classification;
       this.store.update(state => {
@@ -1075,20 +1043,18 @@ export class TerritoryRunner {
         if (battleToken && !p.isEmpty) territory.stats.settles += 1;
         if (this.lastOverview?.day !== chinaDateKey(this.nowMs())) return;
         territory.attackedSlots.push(slotName, `slot:${slotId}`);
-        if (consumed) {
-          this.lastOverview.attacksRemaining--;
-          territory.attacksRemaining = this.lastOverview.attacksRemaining;
-        }
+        // The overview can predate a simultaneous game action or lottery settlement.
+        const estimate = this.lastOverview.attacksRemaining - Number(consumed);
+        this.lastOverview.attacksRemaining = territory.attacksRemaining = Math.min(estimate, reported ?? estimate);
         if (occupied) this.lastOverview.mineList.push({ mapName, slotName });
       });
       this.endpointCache.maps.ok = this.endpointCache.my.ok = false;
       this.logger.info("territory", `${slotName} 攻打完成（${classification.text}）`);
-      this.#recordResult({ mapName, slotName, status:classification.text, detail:classification.detail, tone:classification.tone, final:true });
+      this.#recordResult({ ...pending, status:classification.text, detail:classification.detail, tone:classification.tone, final:true });
       await this.store.flush();
-      return { ok:true, consumed, occupied };
+      return { ok:true, remaining:this.lastOverview?.attacksRemaining, occupied };
     } finally {
-      account.release();
-      global.release();
+      reserved.release();
       this.attacking = false;
     }
   }
@@ -1132,20 +1098,24 @@ export class TerritoryRunner {
     return table[status] || { text: `状态 ${status || "空"}`, tone: "neutral", consumed: false };
   }
 
-  /** 记录最近战报（按 区域+格子 覆盖，保留 3 天、最多 200 条），供面板地盘页展示 */
-  #recordResult({ mapName = "", slotName = "", status = "", detail = "", tone = "neutral", final = false, rank = null, roundId = "" } = {}) {
+  /** 同一游戏日的同一地块合并进度，保留 3 天、最多 200 条。 */
+  #recordResult({ mapName = "", slotName = "", status = "", detail = "", tone = "neutral", final = false, rank = null, roundId = "",
+    day = chinaDateKey(this.nowMs()), at:startedAt } = {}) {
     const map = String(mapName || "");
     const slot = String(slotName || "");
-    const at = Date.now();
+    const received = Date.now();
+    const at = day !== chinaDateKey(this.nowMs()) && Number(startedAt) > 0 ? Number(startedAt) : received;
     this.store.update((state) => {
       const list = Array.isArray(state.territory.results) ? state.territory.results.filter((item) => item && item.key) : [];
-      const key = `${map}|${slot}`;
-      const prev = list.find((item) => item.key === key);
+      const legacyKey = `${map}|${slot}`;
+      const key = `${day}|${legacyKey}`;
+      const prev = list.find(item => item.key === key || (item.key === legacyKey && item.at && chinaDateKey(item.at) === day));
       const steps = Array.isArray(prev?.steps) ? prev.steps.slice(-23) : [];
       const statusText = String(status || prev?.status || "");
-      steps.push({ at, status: statusText, detail: String(detail || ""), rank: Number.isInteger(rank) ? rank : null });
+      steps.push({ at:received, status: statusText, detail: String(detail || ""), rank: Number.isInteger(rank) ? rank : null });
       const entry = {
         key,
+        day,
         mapName: map,
         slotName: slot,
         at,
@@ -1158,9 +1128,9 @@ export class TerritoryRunner {
         steps,
       };
       appendReport(state.territory,entry);
-      const next = list.filter((item) => item.key !== key);
+      const next = list.filter((item) => item !== prev);
       next.push(entry);
-      const cutoff = at - 3 * 24 * 3600 * 1000;
+      const cutoff = received - 3 * 24 * 3600 * 1000;
       state.territory.results = next
         .filter((item) => Number(item.at) >= cutoff)
         .sort((a, b) => Number(b.at) - Number(a.at))
@@ -1218,6 +1188,8 @@ export class TerritoryRunner {
         this.roundPolls.delete(roundId);
         if (currentDay && (classification.consumed || status === "occupy")) this.#invalidateOverview();
         this.#recordResult({
+          day: day || chinaDateKey(this.nowMs()),
+          at: info.at,
           mapName: info.mapName || info.mapId || "",
           slotName: info.slotName || "",
           status: classification.text,

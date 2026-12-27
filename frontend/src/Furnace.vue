@@ -205,7 +205,9 @@ function leaveOldRoom(r:OldRoom){
   </div>
  </div>
  <div v-if="tab>=3" class="stack">
-  <div class="bar"><el-date-picker v-model="day" type="date" value-format="YYYY-MM-DD" placeholder="开局日期（北京）"/>
+  <div class="bar">
+   <label class="date-filter">开局日期（北京）<input v-model="day" type="date" class="field"/></label>
+   <el-button v-if="day" text @click="day=''">清除日期</el-button>
    <el-input v-model="filter" placeholder="队名、角色或房间号" clearable/></div>
   <template v-if="tab===3">
    <h3><Gavel/>竞拍明细 · {{auctions.length}} 件</h3>
@@ -264,6 +266,8 @@ nav{border-bottom:1px solid var(--line,#e6e8f1);padding-bottom:0}
 nav button{width:auto;margin:0;border-radius:0;font:inherit;cursor:pointer;background:none;border:none;color:inherit;padding:10px 12px;border-bottom:3px solid transparent}
 nav .chosen{color:var(--primary,#6957db);border-color:currentColor;font-weight:650}
 .bar .el-input,.bar .el-select{width:min(100%,208px)}
+.date-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.date-filter .field{width:150px}
 .bar .el-button{margin:0}
 .scroll{overflow:auto;max-height:600px}
 table{border-collapse:collapse;width:100%;text-align:left;font-size:14px;white-space:nowrap}

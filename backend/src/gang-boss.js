@@ -1,5 +1,7 @@
 import { chinaDateKey, isRateLimitError, isSecurityVerificationError, errorMessage } from "./utils.js";
 import { prepareBossEngine } from "./boss-engine.js";
+import { reserveWrites } from "./pacer.js";
+import { saveSection } from "./store.js";
 import { randomUUID } from "node:crypto";
 
 const root = "/qpet/social/gang/boss";
@@ -24,13 +26,12 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
     const s=a.store.get("gangBoss");
     return s?.identity===a.username?s:{identity:a.username,enabled:false,useBooks:false};
   };
-  async function save(a,delta) {
-    a.store.update(state=>{state.gangBoss={...saved(a),...delta};});
-    await a.store.flush();
+  function save(a,delta) {
+    return saveSection(a.store,"gangBoss",{...saved(a),...delta});
   }
   function ready(a) {
     const owner=a.owner&&users.findById(a.owner);
-    return !stopped&&accounts.includes(a)&&a.mode==="ready"&&a.enabled!==false&&a.api&&a.username&&
+    return !stopped&&accounts.includes(a)&&!a.changing&&!a.savingExit&&a.mode==="ready"&&a.enabled!==false&&a.api&&a.username&&
       (!a.owner||(owner&&owner.enabled!==false));
   }
   function view(a) {
@@ -134,10 +135,11 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
     }
   }
   async function operate(a,action,body={}) {
+    if (a.changing||a.savingExit) throw Error("正在更新账号，请稍后再试");
     if (busy.has(a)) throw Error("正在处理帮派 Boss，请稍后再试");
     if ((action==="auto"||action==="run")&&blocked(a)) throw Error("正在处理斗神塔，请稍后再试");
     busy.add(a);
-    let stage='准备操作', writeStage='';
+    let stage='准备操作', writeStage='', budget;
     try {
       if (action==="configure") {
         if(typeof body.enabled!=="boolean"||typeof body.useBooks!=="boolean") throw Error("请提交完整的自动挑战设置");
@@ -192,7 +194,9 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
           const clientRequestId='tiantai-gang-book:'+randomUUID();
           await save(a,{pending:{kind:'book',requestId:clientRequestId,date:chinaDateKey(now()),beforeCredits:d.challengeBookCount,
             beforeInventory:count,submittedAt:now()},failure:null,checkFailure:null,nextCheck:now()+minute,last:now(),message:'正在使用背包帮派挑战书 ×1'});
-          if(!allowed()){await save(a,{pending:null});return;}
+          if(!allowed()||now()>=window.end-minute){
+            await save(a,{pending:null,nextCheck:0,next:window.next,message:"尚未使用挑战书，本轮已暂停"});return;
+          }
           if(!pacer.canWrite()){await save(a,{pending:null,next:now()+minute,message:"写入额度不足，稍后再试"});return;}
           pacer.takeWrite();
           stage='使用背包帮派挑战书';writeStage='book';
@@ -222,13 +226,15 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       stage='加载战斗计算模块';
       const simulate=await engine();
       if(!allowed()||now()>=bossWindow(now()).end-minute)return;
-      if(!pacer.canWrite(2)){await save(a,{next:now()+minute});return;}
-      pacer.takeWrite();
-      pacer.takeWrite();
+      budget=reserveWrites(pacer,2);
+      if(!budget){await save(a,{next:now()+minute});return;}
       // No automatic re-submission after a lost response. This may spend challenge books.
       await save(a,{pending:{boss:String(target.id),date:chinaDateKey(now())},message:"正在挑战 "+target.name,last:now()});
-      if(!allowed()) {await save(a,{pending:null});return;}
+      if(!allowed()||now()>=window.end-minute||pacer.leftMs?.()>0) {
+        await save(a,{pending:null,next:now()+minute,message:"本轮暂缓，尚未发起挑战"});return;
+      }
       stage='准备 Boss 挑战';
+      budget.take();
       const r=await a.api.post(root+"/prepare",{bossId:target.id},{label:"准备帮派 Boss 挑战",retries:0});
       if(r?.success!==true||typeof r.data?.battleToken!=="string"||!r.data.battleToken)
         throw Error("准备挑战结果未确认");
@@ -237,6 +243,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
       // Check again after both the network wait and the worker calculation.
       if(!allowed())throw Error("已到停打时间，挑战待核对");
       stage='提交 Boss 结算';
+      budget.take();
       const result=await a.api.post(root+"/settle",{battleToken:r.data.battleToken,atkWon},
         {label:"帮派 Boss 结算",retries:0});
       if(result?.success!==true||typeof result.data?.won!=="boolean")throw Error("结算结果未确认");
@@ -264,7 +271,7 @@ export function gangBossService(accounts,users,pacer,{now=Date.now,engine=prepar
         next:now()+Math.max(Number(error.retryAfterMs)||0,auth||failures>=4?2*hour:15*minute)});
       a.logger.warn("gangBoss",message+' · '+stage+' · '+(info.httpStatus?'HTTP '+info.httpStatus+' · ':'')+info.detail);
       throw Error(message);
-    } finally {busy.delete(a);}
+    } finally {budget?.release();busy.delete(a);}
   }
   // Share the queue with read-only book checks. Start after the last pick to rotate ties.
   function nextDue(time) {

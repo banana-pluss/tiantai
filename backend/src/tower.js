@@ -2,6 +2,7 @@ import {randomUUID} from "node:crypto";
 import {chinaDateKey, isRateLimitError, isSecurityVerificationError} from "./utils.js";
 import {prepareTowerEngine} from "./boss-engine.js";
 import {reserveWrites} from "./pacer.js";
+import {saveSection} from "./store.js";
 
 const root="/qpet/tower";
 const minute=60000;
@@ -39,19 +40,8 @@ export function towerService(accounts,users,pacer,{now=Date.now,engine=prepareTo
     return !!(accounts.includes(a)&&!a.changing&&!a.savingExit&&a.mode==="ready"&&a.enabled!==false&&a.api&&a.username&&
       (!a.owner||(owner&&owner.enabled!==false)));
   }
-  async function save(a,patch){
-    const previous=a.store.get("tower"),next={...saved(a),...patch};
-    a.store.update(state=>{state.tower=next;});
-    try{await a.store.flush();}
-    catch(error){
-      // Keep the last durable pending record if saving the settlement failed.
-      a.store.update(state=>{
-        if(state.tower!==next)return;
-        if(previous===undefined)delete state.tower;
-        else state.tower=previous;
-      });
-      throw error;
-    }
+  function save(a,patch){
+    return saveSection(a.store,"tower",{...saved(a),...patch});
   }
   function dueAt(a,s,ts){
     const today=chinaDateKey(ts),start=startOf(today,s.time);

@@ -68,7 +68,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
   const game = {playerPositions:{},doorStatus:{},clearedRooms:[],followState:{}};
   let room, fault, started=false, prepared=false, boss=false, complete, auctionDone=false;
   let leaving=false, roomClosed=false;
-  let target, battle, result, joinedCount=0;
+  let target, battle, result, joinedCount=0, pendingJoin, pendingCreation=false;
   const pendingAuction=[];
   const book = auctionBook({members, now, bidderIndex:observer, autoBid:party?party.bid===true:true,
     save:lots => save({lots}),
@@ -123,9 +123,10 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     if (live && !book.finished && event==="update" && p.currentLot && !Object.hasOwn(p,"currentBid")) emit(observer,"furnace_auction_sync");
   }
   function attach(socket,i) {
-    function on(event,fn) {
+    function on(event,fn,lateSettlement=false) {
       socket.on(event,(p={})=>{
-        if (leaving || roomClosed || signal.aborted || fault || (detached && members[i]===fighter)) return;
+        if (leaving || signal.aborted || fault || (detached && members[i]===fighter)) return;
+        if (roomClosed && !(lateSettlement && book.finished && book.incomplete)) return;
         const id = p?.gameRoomId ?? p?.lobbyRoomId ?? (/^R\d+$/.test(p?.roomId) ? null : p?.roomId);
         if (room && id && !same(id,room.id)) return;
         try { fn(p); } catch (e) { fail(e); }
@@ -146,13 +147,15 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
       on(event,()=>fail(members[i].name+" · "+event+"，请核对官网"));
     if (i===observer) {
       for (const [event,kind] of Object.entries({started:"started",bid_update:"update",lot_closed:"closed",finished:"finished",error:"error"}))
-        on("furnace_auction_"+event,p=>{if(boss) auction(kind,p);});
+        on("furnace_auction_"+event,p=>{
+          // The bidder's socket can outrun the host's final battle confirmation.
+          if(boss || target==="R8") auction(kind,p);
+        },kind==="closed"||kind==="finished");
     }
     if (i!==0) return;
     party?.observe(socket,()=>room);
     if(party)for(const event of ["game_host_changed","game_room_closed","game_room_disbanded","game_you_were_kicked"])
       on(event,()=>{if(!started&&room)fail("房间已关闭或房主变化，请重新组队");});
-    on("game_room_created",p=>{if(!room && p.room?.id && accepted(p)){room=p.room;joinedCount=1;}});
     on("game_room_updated",p=>{
       if (same(room?.id,p.room?.id)) {
         room={...room,...p.room};
@@ -234,12 +237,19 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
       attach(s,i);
     }
     const password = party?.password??randomBytes(10).toString("base64url");
-    await save({stage:"创建困难挑战密码房",creating:true});
+    const roomName=party?.name??("天台熔炉-"+now().toString().slice(-6));
+    await save({stage:"创建困难挑战密码房",creating:true,roomName});
+    guard();
+    pendingCreation=true;
+    sockets[0].once("game_room_created",p=>{
+      if(p?.room?.id&&accepted(p)){room=p.room;joinedCount=1;}
+    });
     emit(0,"game_create_room",{userId:leader.userId,username:leader.username,
-      roomName:party?.name??("天台熔炉-"+now().toString().slice(-6)),gameType:"lost_furnace",betAmount:0,
+      roomName,gameType:"lost_furnace",betAmount:0,
       maxPlayers:3,difficulty:"hard",furnaceMode:"challenge",roomPassword:password});
     await waitFor(()=>room,"建房结果未确认");
     await save({stage:"校验密码房和队员",roomId:room.id});
+    pendingCreation=false;
     checkMode(room);
     if(!party)checkRoom(room,[leader]);
     for (let i=1;i<members.length;i++) {
@@ -249,8 +259,11 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
         if (!accepted(p)||!same(p?.room?.id,room.id)) return fail("加入的房间不符");
         room={...room,...p.room};
         joinedCount=i+1;
+        pendingJoin=undefined;
         joined=true;
       });
+      guard();
+      pendingJoin=i;
       emit(i,"game_join_room",{userId:m.userId,username:m.username,experience:m.experience,roomPassword:password});
       await waitFor(()=>joined,"队员入房未确认");
       if(!party)checkRoom(room,members.slice(0,i+1));
@@ -369,11 +382,11 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     try {
       if(!book.finished) emit(observer,"furnace_auction_sync");
       await waitFor(()=>auctionDone,"拍卖结算超时",600000);
-      if (book.incomplete && !roomClosed) {
+      if (book.incomplete) {
         await save({stage:"拍卖已结束，正在核对成交明细"});
-        emit(observer,"furnace_auction_sync");
+        if (!roomClosed) emit(observer,"furnace_auction_sync");
         const deadline=now()+4000;
-        while(book.incomplete&&!roomClosed&&now()<deadline){guard();await delay(120);}
+        while(book.incomplete&&sockets[observer].connected&&now()<deadline){guard();await delay(120);}
       }
       await book.drain();
     } finally { clearInterval(auctionSync); }
@@ -381,6 +394,20 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
   async function leaveManaged(beforeStart=false) {
     if(!beforeStart)guard();
     leaving=true;
+    // A cancelled join may already have succeeded on the server. Give its
+    // receipt time to arrive before deciding which members must leave first.
+    if(beforeStart&&pendingJoin!=null){
+      const index=pendingJoin,deadline=now()+5000;
+      while(pendingJoin!=null&&!roomClosed&&sockets[index].connected&&now()<deadline)await delay(100);
+      requireState(roomClosed||pendingJoin==null,members[index].name+" 入房未确认，请核对原房间，房主暂不退房");
+    }
+    if(beforeStart&&!roomClosed){
+      checkMode(room);
+      const hosts=room.players?.filter(p=>p.isHost);
+      requireState(hosts?.length===1&&same(hosts[0].id??hosts[0].userId,leader.userId)&&
+        (!room.name||room.name===party.name)&&(!room.status||room.status==="waiting"),
+        "原房主、房名或等待状态未确认，请核对官网房间");
+    }
     if (!roomClosed&&!beforeStart) await save({stage:"结算完成，正在退出熔炉房间"});
     // Only managed players have sockets. The host leaves last, after the others
     // have acknowledged their exits. Never reconnect or send a leave for the fighter.
@@ -404,6 +431,13 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     return exit;
   } finally {
     try{
+      if(party&&pendingCreation){
+        // The create request can outlive cancellation. Capture its exact ID
+        // for review even if we cannot safely confirm that the host may leave.
+        const deadline=now()+5000;
+        while(!room&&sockets[0].connected&&now()<deadline)await delay(100);
+        if(room)await save({roomId:room.id});
+      }
       if(party&&room&&!started){
         await leaveManaged(true);
         await save({creating:false,roomClosed,managedLeft:true});
