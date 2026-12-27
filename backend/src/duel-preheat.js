@@ -42,12 +42,17 @@ export function isLotterySlot(detail, slot) {
   return detail.lottery !== false && Boolean(slot.contest?.id);
 }
 
+export function isOwnedSlot(slot) {
+  return slot?.isMine === true || slot?.is_mine === true || slot?.mine === true ||
+    slot?.occupier?.isMine === true || slot?.occupier?.is_mine === true;
+}
+
 // Use the same eligibility checks for the preheat queue and the actual territory tick.
 // Only preheat may look ahead to a future registration or attack window.
 export function eligibleSlot(slot, { cfg, now, attacked, preheat = false }) {
   if (!slot || !contributionOk(slot, cfg)) return false;
   if (slot.attackedTodayByMe || slot.attacked_today_by_me) return false;
-  if (slot.is_mine === true || slot.mine === true || slot.occupier?.isMine === true || slot.occupier?.is_mine === true) return false;
+  if (isOwnedSlot(slot)) return false;
   const slotId = slot.id ?? slot.slotId ?? slot.slot_id;
   const name = String(slot.name || slot.slotName || "");
   if (attacked.includes(name) || attacked.includes(`slot:${slotId}`)) return false;

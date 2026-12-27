@@ -143,6 +143,99 @@ test("stop after gaining territory, spending last attempt or pausing mid-prepare
   assert.deepEqual(keep.writes,["prepare","settle","prepare","settle"]);
 });
 
+const held={data:{mine:[{mapName:"a",slotName:"owned"}]}};
+test("a plot acquired during the scan blocks both new registration and direct prepare",async()=>{
+  for(const slot of [lottery(1),direct(1)]){
+    let checks=0;
+    const f=fixture({slots:[slot,lottery(2)],personal:()=>++checks===1?{mine:[]}:held});
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,[]);
+    assert.equal(checks,2);
+    assert.equal(f.runner.getStatus().holdings.plots[0].slotName,"owned");
+    assert.match(f.runner.lastSummary,/已有地盘/);
+    assert.equal(f.runner.skips.budget,0);
+    assert.equal(f.state.pendingAttack,undefined);
+    assert.deepEqual(f.state.pendingRounds,{});
+    assert.deepEqual(f.saves.at(-1).pendingRounds,{});
+    assert.ok(f.runner.pacer.canWrite(8)&&f.runner.writeBudget.canWrite(8));
+    await f.runner.runOnce();
+    assert.equal(checks,2,"reuse the positive personal read during patrol");
+  }
+});
+
+test("each queued registration checks ownership again, unless the guard is disabled",async()=>{
+  for(const enabled of [true,false]){
+    const f=fixture({config:{skipAttackWhenHasTerritory:enabled},slots:[lottery(1),lottery(2)],
+      personal:()=>f.writes.length?held:{mine:[]}});
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,enabled?["register"]:["register","register"]);
+    assert.deepEqual(Object.keys(f.state.pendingRounds),enabled?["r1"]:["r1","r2"]);
+    assert.equal(f.reads.filter(p=>p.endsWith("/my")).length,enabled?3:1);
+  }
+});
+
+test("an unconfirmed final personal read cancels the queue instead of using cached empty data",async()=>{
+  for(const read of [()=>{throw Error("timeout");},()=>({success:false,mine:[]}),()=>({mine:[{}]})]){
+    let checks=0;
+    const f=fixture({slots:[lottery(1),direct(2)],personal:()=>++checks===1?{mine:[]}:read()});
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,[]);
+    assert.equal(f.runner.getStatus().holdings,null);
+    assert.match(f.runner.lastSummary,/未确认/);
+    assert.deepEqual(f.state.pendingRounds,{});
+    assert.deepEqual(f.runner.duelTargets(),[]);
+  }
+});
+
+test("ownership is rechecked before spending supplies and before retrying registration",async()=>{
+  for(const afterUse of [false,true]){
+    const f=fixture({slots:[lottery(1)],target:20,supply:{stamina_small:{quantity:1}},
+      personal:()=>(afterUse?f.uses.length:f.writes.length)?held:{mine:[]}});
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,["register"]);
+    assert.equal(f.uses.length,Number(afterUse));
+    assert.deepEqual(f.state.pendingRounds,{});
+    assert.match(f.runner.lastSummary,/已有地盘/);
+  }
+});
+
+test("the extra personal read must not push a registration past closing time",async()=>{
+  let checks=0;
+  const slot=lottery(1);
+  const f=fixture({slots:[slot],personal:()=>{if(++checks===2)f.advance(6000);return {mine:[]};}});
+  slot.contest.closesAt=f.runner.nowMs()+5000;
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,[]);
+  assert.deepEqual(f.state.pendingRounds,{});
+});
+
+test("a winning pending round blocks new requests while the personal list catches up",async()=>{
+  const f=fixture({slots:[lottery(2)],pendingRounds:{r1:{slotId:1,at:Date.now()-5000,day:chinaDateKey()}},
+    round:()=>({registration:{status:"occupy"}})});
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,[]);
+  assert.deepEqual(f.state.pendingRounds,{});
+});
+
+test("fresh map ownership vetoes another plot even if the personal list is behind",async()=>{
+  for(const marker of [{isMine:true},{is_mine:true},{occupier:{isMine:true}}]){
+    const f=fixture({slots:[{...direct(1),...marker},lottery(2)]});
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,[]);
+    assert.match(f.runner.lastSummary,/已有地盘/);
+  }
+});
+
+test("a confirmed empty list after the sync delay allows patrol to resume",async()=>{
+  const f=fixture({slots:[lottery(2)],pendingRounds:{r1:{slotId:1,at:Date.now()-5000,day:chinaDateKey()}},
+    round:()=>({registration:{status:"win"}})});
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,[]);
+  f.advance(16000);
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,["register"]);
+});
+
 test("a lower server quota takes precedence over a stale overview",async()=>{
   for(const f of [
     fixture({settle:()=>({data:{result:"lose",attacksRemaining:0}})}),
