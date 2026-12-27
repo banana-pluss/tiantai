@@ -1,27 +1,49 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
-import {Search,Plus,ChevronRight,UsersRound,CirclePlay,Leaf,Swords,Cat,Flame,Sun,CalendarDays,ArrowUpRight} from 'lucide-vue-next'
-import {accounts,go,me,mode,preview,stats,fmt,theme,overview,type Account} from './core'
+import {Search,Plus,ChevronRight,UsersRound,CirclePlay,Leaf,Swords,Cat,Flame,Sun,CalendarDays,ArrowUpRight,LayoutGrid,Rows3,TriangleAlert,Flag,CalendarClock} from 'lucide-vue-next'
+import {accounts,go,me,mode,preview,stats,fmt,theme,overview,online,type Account} from './core'
 import {signState,useOverviewActivity} from './overviewActivity'
 import OverviewHealth from './OverviewHealth.vue'
 import AccountCard from './AccountCard.vue'
 import Scenery from './Scenery.vue'
 defineEmits<{open:[id?:string];remove:[id:string]}>()
 const search=ref(''),state=ref(''),page=ref(1),size=ref(12)
+const layoutKey='tiantai-compact-'+me.value?.id
+const compact=ref(false)
+try{compact.value=localStorage.getItem(layoutKey)==='1'}catch{}
+watch(compact,value=>{
+ try{localStorage.setItem(layoutKey,value?'1':'0')}catch{}
+})
 const {feed,logError,signed,percent}=useOverviewActivity()
 const desk=computed(()=>theme.value==='workbench'),pixel=computed(()=>theme.value==='pixel')
 const owner=ref(''),farm=ref(''),sign=ref('')
 const owners=computed(()=>Array.from(new Set(accounts.value.map(a=>a.ownerName||'未分配'))))
 const modes=['ready','waiting-bootstrap','disabled','error']
-function resetFilters(){owner.value=farm.value=sign.value=''}
-watch(desk,resetFilters)
-const results=computed(()=>accounts.value.filter(a=>
+const quick=ref<'all'|'issues'|'held'|'pending'>('all')
+function resetExtra(){owner.value=farm.value=sign.value=''}
+function resetFilters(){resetExtra();search.value=state.value='';quick.value='all'}
+watch(desk,resetExtra)
+const term=computed(()=>search.value.trim().toLowerCase())
+const filtered=computed(()=>accounts.value.filter(a=>
  (!state.value||a.mode===state.value)&&
  (!owner.value||(a.ownerName||'未分配')===owner.value)&&
  (!farm.value||!!a.farmEnabled===(farm.value==='on'))&&
  (!sign.value||signState(a)===sign.value)&&
- [a.name,a.id,a.username,a.ownerName].join(' ').toLowerCase().includes(search.value.trim().toLowerCase())))
-watch([search,state,owner,farm,sign,size],()=>page.value=1)
+ (!term.value||[a.name,a.id,a.username,a.ownerName].join(' ').toLowerCase().includes(term.value))))
+const groups=computed(()=>({
+ all:filtered.value,
+ issues:filtered.value.filter(a=>a.issues?.length),
+ held:filtered.value.filter(a=>!online.value&&a.mode==='ready'&&a.territoryHeld&&!a.territoryHoldings?.stale),
+ pending:filtered.value.filter(a=>signState(a)==='待签到')
+}))
+const shortcuts=[
+ {id:'all',title:'全部',icon:UsersRound},
+ {id:'issues',title:'需关注',icon:TriangleAlert},
+ {id:'held',title:'已占领',icon:Flag},
+ {id:'pending',title:'待签到',icon:CalendarClock}
+] as const
+const results=computed(()=>groups.value[quick.value])
+watch([search,state,owner,farm,sign,quick,size],()=>page.value=1)
 watch(()=>results.value.length,n=>page.value=Math.min(page.value,Math.max(1,Math.ceil(n/size.value))))
 const rows=computed(()=>results.value.slice((page.value-1)*size.value,page.value*size.value))
 const sum=(fn:(a:Account)=>number)=>accounts.value.reduce((s,a)=>s+Number(fn(a)||0),0)
@@ -50,7 +72,7 @@ function points(index:number){
 </script>
 <template>
 <div class="overview-top">
-<div v-if="!desk&&theme!=='night'" class="hero">
+<div v-if="!desk&&theme!=='night'&&(!compact||pixel)" class="hero">
  <Scenery v-if="theme==='classic'"/>
  <section><span><CalendarDays/>{{today}}</span>
  <h1 v-if="pixel">天台小农场</h1>
@@ -90,14 +112,25 @@ function points(index:number){
    <el-select v-if="me?.managesAll" v-model="owner" placeholder="所属用户" clearable><el-option v-for="o in owners" :key="o" :value="o"/></el-select>
    <el-select v-model="farm" placeholder="农场状态" clearable><el-option label="已开启" value="on"/><el-option label="已暂停" value="off"/></el-select>
    <el-select v-model="sign" placeholder="签到状态" clearable><el-option v-for="s in ['已签到','待签到','未查询','未就绪','处理中','查看详情','未知']" :key="s" :value="s"/></el-select>
-   <button class="link" @click="resetFilters();search=state=''">重置</button>
+   <button class="link" @click="resetFilters">重置</button>
   </template>
  </div>
- <div class="account-grid">
-  <AccountCard v-for="(a,i) in rows" :key="a.id" :account="a" :index="(page-1)*size+i"
+ <div class="tools" v-if="accounts.length">
+  <div class="quick" role="group" aria-label="快捷筛选">
+   <button v-for="s in shortcuts" :key="s.id" :data-filter="s.id" :aria-pressed="quick===s.id" @click="quick=s.id">
+    <component :is="s.icon"/>{{s.title}} <b>{{groups[s.id].length}}</b>
+   </button>
+  </div>
+  <div class="layout" role="group" aria-label="账号布局">
+   <button title="卡片视图" aria-label="卡片视图" :aria-pressed="!compact" @click="compact=false"><LayoutGrid/></button>
+   <button title="紧凑视图" aria-label="紧凑视图" :aria-pressed="compact" @click="compact=true"><Rows3/></button>
+  </div>
+ </div>
+ <div v-if="rows.length" class="account-grid" :class="{dense:compact}">
+  <AccountCard v-for="(a,i) in rows" :key="a.id" :account="a" :compact="compact" :index="(page-1)*size+i"
     @renew="$emit('open',a.id)" @remove="$emit('remove',a.id)"/>
  </div>
- <div v-if="!rows.length" class="empty"><Cat/>{{accounts.length?'没有符合条件的账号':'还没有添加游戏账号'}}</div>
+ <div v-else class="empty"><Cat/>{{accounts.length?'没有符合条件的账号':'还没有添加游戏账号'}}<button v-if="accounts.length" class="link" @click="resetFilters">清除筛选</button></div>
  <div class="pager"><span>共 {{results.length}} 个账号</span><el-pagination v-model:current-page="page" v-model:page-size="size" :total="results.length" :pager-count="5" :page-sizes="[12,24,48,96]" layout="sizes,prev,pager,next" background/></div>
 </section>
 <div v-if="theme==='night'" class="monitor">
@@ -128,13 +161,25 @@ function points(index:number){
 .raid-link div{display:flex;gap:16px;align-items:center;flex:1;flex-wrap:wrap}
 .raid-link>svg{color:var(--muted)}
 .game-list{min-width:0}
+.tools,.quick,.layout,.tools button{display:flex;align-items:center}
+.tools{justify-content:space-between;gap:8px;margin-bottom:13px;grid-column:1/-1;min-width:0}
+.quick{flex-wrap:wrap;gap:5px}
+.tools button{gap:6px;padding:8px 11px;color:var(--soft);font-size:13px;border-radius:9px;white-space:nowrap}
+.tools svg{width:16px;height:16px}
+.quick b{font-variant-numeric:tabular-nums}
+.layout{padding:3px;background:var(--surface,white);border:1px solid var(--line);border-radius:11px}
+.layout button{border-radius:7px;padding:6px 9px}
+.tools button:hover,.tools button[aria-pressed=true]{color:var(--brand);background:var(--light)}
+.tools button[aria-pressed=true]{font-weight:650}
+.account-grid.dense{container-type:inline-size;grid-template-columns:minmax(0,1fr);gap:7px}
 .game-list .pager,.game-list .state-tabs{padding-inline:0}
 .account-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,320px),1fr))}
-@media(min-width:961px){
+@media(min-width:1060px){
  .game-list:not(:has(.state-tabs)){display:grid;grid-template-columns:1fr auto;gap:16px;align-content:start}
  .game-list:not(:has(.state-tabs)) .head{display:contents}
  .game-list:not(:has(.state-tabs)) h2{grid-area:1/1;align-self:center;justify-self:start}
  .game-list:not(:has(.state-tabs)) .filters{grid-area:1/1;justify-self:end;margin:0}
+ .game-list:not(:has(.state-tabs)) .tools{margin-block:-3px}
  .game-list>:is(.account-grid,.empty,.pager){grid-column:1/-1}
  .game-list .pager{padding-top:0}
 }
@@ -150,5 +195,10 @@ function points(index:number){
  .raid-link>svg{display:none}
  .game-list .filters{margin:11px 0}
  .game-list .pager{margin-top:14px}
+ .quick{gap:4px}
+ .quick svg{display:none}
+ .quick button{font-size:12px;gap:4px;padding:8px 6px}
+ .layout button{padding:7px}
 }
+@media(max-width:410px){.quick{display:grid;grid-template-columns:1fr 1fr}.quick button{justify-content:space-between;padding-inline:10px}}
 </style>

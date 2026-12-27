@@ -293,6 +293,15 @@ ApiClient.prototype.request=async function(method,path,o){
      assert '已满' in pg.locator('[data-account=acc4] [data-feature=boss]').inner_text()
      assert '贡献 0 / 150' in pg.locator('[data-account=acc5] [data-feature=boss]').inner_text()
      screenshot('overview')
+     pg.click('[aria-label="紧凑视图"]')
+     pg.reload()
+     pg.wait_for_selector('.account-card.compact')
+     assert cards.nth(1).bounding_box()['y']>cards.first.bounding_box()['y']
+     pg.click('[data-filter="issues"]')
+     pg.fill('[aria-label="搜索账号"]','no-matching-account-999')
+     pg.click('.game-list .empty button')
+     assert cards.count()==12 and pg.locator('[data-filter="all"]').get_attribute('aria-pressed')=='true'
+     pg.click('[aria-label="卡片视图"]')
      pg.click('.pager .btn-next')
      pg.wait_for_selector('[data-account=acc14]')
      assert cards.count()==1
@@ -315,6 +324,11 @@ ApiClient.prototype.request=async function(method,path,o){
        pg.locator('.state-tabs button').nth(1).click()
        assert pg.locator('.account-card .status:not(.ready)').count()==0
        pg.get_by_text('重置',exact=True).click()
+      if theme in ('workbench','pixel'):
+       for width in (1360,1440,1831,1920):
+        pg.set_viewport_size({'width':width,'height':900})
+        assert pg.locator('nav').evaluate("n=>n.scrollWidth<=n.clientWidth+1 && n.getBoundingClientRect().right<document.querySelector('.sync').getBoundingClientRect().left"),(theme,width)
+       pg.set_viewport_size({'width':1400,'height':900})
       screenshot('theme-'+theme)
       pg.set_viewport_size({'width':390,'height':844})
       assert pg.evaluate("document.documentElement.scrollWidth<=innerWidth"),theme

@@ -5,7 +5,7 @@ import {fmt,go,me,mode,preview,theme,type Account} from './core'
 import {signState} from './overviewActivity'
 import Mascot from './Mascot.vue'
 
-const props=defineProps<{account:Account;index:number}>()
+const props=defineProps<{account:Account;index:number;compact?:boolean}>()
 defineEmits<{renew:[];remove:[]}>()
 const colors=['violet','mint','gold','blue','pink']
 const identity=computed(()=>{
@@ -36,13 +36,13 @@ const features=computed<Feature[]>(()=>{
 </script>
 
 <template>
-<article class="panel account-card" :data-account="account.id" :aria-label="account.name">
+<article class="panel account-card" :class="{compact}" :data-account="account.id" :aria-label="account.name">
  <div class="identity">
   <i :class="colors[index%colors.length]"><Cat v-if="theme==='classic'"/><Mascot v-else :index="index" :pixel="theme==='pixel'"/></i>
   <div class="account-name"><b :title="account.name">{{account.name}}</b><small :title="identity">{{identity}}</small></div>
   <el-popover placement="top" width="250">
    <template #reference><button class="status" :class="account.mode">{{mode(account.mode)}}</button></template>
-   <div class="stack">{{account.modeText?.replace(/^：/,'')||mode(account.mode)}}<small>登录到期 {{fmt(account.tokenExpiresAt)}}</small><small>{{account.territorySummary}}</small></div>
+   <div class="stack">{{account.modeText?.replace(/^：/,'')||mode(account.mode)}}<small class="danger" v-if="account.issues?.length">{{account.issues.join(' · ')}}</small><small>登录到期 {{fmt(account.tokenExpiresAt)}}</small><small>{{account.territorySummary}}</small></div>
   </el-popover>
   <el-popover trigger="click" width="160" placement="bottom-end">
    <template #reference><button class="icon-btn" title="更多操作" aria-label="更多操作"><MoreHorizontal/></button></template>
@@ -52,7 +52,7 @@ const features=computed<Feature[]>(()=>{
    </div>
   </el-popover>
  </div>
- <button class="exit-label" :title="account.exitSummary" @click="go('network',account.id)"><Globe2/>{{account.localExit?.label||('跟随默认 · '+(account.exitSummary||'未连接'))}}</button>
+ <button v-if="!compact" class="exit-label" :title="account.exitSummary" @click="go('network',account.id)"><Globe2/>{{account.localExit?.label||('跟随默认 · '+(account.exitSummary||'未连接'))}}</button>
  <div class="feature-list">
   <button v-for="f in features" :key="f.id" :data-feature="f.id" :title="f.tip||f.info" @click="go(f.id,account.id)">
    <i :class="f.tone"><component :is="f.icon"/></i>
@@ -62,9 +62,9 @@ const features=computed<Feature[]>(()=>{
  </div>
  <div class="shortcuts">
   <button :class="{enabled:account.notifyEnabled}" :title="account.notifyEnabled?'钉钉通知已开启':'钉钉通知'" @click="go('notify',account.id)"><Bell/>通知</button>
-  <button title="网络出口" @click="go('network',account.id)"><Globe2/>网络</button>
-  <button title="任务与日志" @click="go('logs',account.id)"><ScrollText/>日志</button>
-  <button class="link" :data-manage="account.id" @click="go('farm',account.id)">管理<ChevronRight/></button>
+  <button :title="account.exitSummary||'网络出口'" @click="go('network',account.id)"><Globe2/>网络</button>
+  <button :class="{danger:account.issues?.length}" :title="account.issues?.join(' · ')||'任务与日志'" @click="go('logs',account.id)"><ScrollText/>日志</button>
+  <button class="link" title="管理账号" :data-manage="account.id" @click="go('farm',account.id)">管理<ChevronRight/></button>
  </div>
 </article>
 </template>
@@ -99,5 +99,37 @@ const features=computed<Feature[]>(()=>{
 @media(max-width:370px){
  .feature-list button,.identity{gap:5px}
  .feature-list .info,.shortcuts button{font-size:12px}
+}
+.account-card.compact{display:grid;padding:12px 15px;gap:9px}
+.compact .identity i{width:34px;height:34px;border-radius:11px}
+.compact .account-name b{font-size:14px}
+.compact .feature-list{grid-template-columns:repeat(4,minmax(0,1fr));margin:0;gap:4px}
+.compact .feature-list button{display:grid;text-align:left;gap:3px;padding:6px;grid-template-columns:auto 1fr}
+.compact .feature-list i{background:none;width:17px;height:17px}
+.compact .feature-list span{grid-column:1/-1;font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis}
+.compact .feature-list .info{margin:0}
+.compact .shortcuts{padding-top:4px}
+@container(min-width:870px){
+ .account-card.compact{grid-template-columns:minmax(230px,1fr) minmax(390px,2fr) auto;align-items:center;gap:16px}
+ .compact .shortcuts{border:0;padding:0;margin:0}
+ .compact .feature-list button{grid-template-columns:auto auto 1fr;gap:4px;padding-inline:3px}
+ .compact .feature-list span:not(.info){grid-column:auto}
+}
+@container(min-width:870px) and (max-width:1100px){
+ .compact .shortcuts button:not(.link){font-size:0;gap:0;padding:7px}
+ .compact .feature-list b{font-size:12px}
+ .compact .feature-list button{gap:2px}
+}
+@container(min-width:870px) and (max-width:980px){
+ .compact .shortcuts .link{font-size:0;gap:0}
+ .compact .feature-list i{display:none}
+ .compact .feature-list button{grid-template-columns:auto 1fr}
+}
+@container(max-width:560px){
+ .compact .feature-list{grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 9px}
+ .compact .feature-list button{grid-template-columns:auto auto 1fr;padding:4px 0}
+ .compact .feature-list span:not(.info){grid-column:auto;text-align:right}
+ .compact .feature-list b{font-size:12px}
+ .compact .shortcuts button{padding-block:5px}
 }
 </style>
