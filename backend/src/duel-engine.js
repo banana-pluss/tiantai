@@ -46,10 +46,48 @@ async function loadEntry() {
 }
 
 let loading = null;
+// The service bounds concurrent work. Keep only a small number of idle workers
+// between bursts, and discard the isolate after an error or 32 simulations.
+const idle = new Set();
+function acquire(entry) {
+  const slot = idle.values().next().value;
+  if (slot) {
+    idle.delete(slot);
+    clearTimeout(slot.timer);
+    slot.worker.ref();
+    return slot;
+  }
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData:{duel:true,entry},execArgv:[],resourceLimits:{maxOldGenerationSizeMb:128},
+  });
+  const created = {worker,uses:0,timer:null,fail:null};
+  const failed = () => {
+    idle.delete(created);
+    clearTimeout(created.timer);
+    created.fail?.(Error("乐斗模拟计算退出"));
+  };
+  worker.on("error",failed);
+  worker.on("exit",failed);
+  return created;
+}
+function release(slot,reusable) {
+  slot.fail=null;
+  if (!reusable || ++slot.uses>=32 || idle.size>=2) {
+    void slot.worker.terminate().catch(()=>{});
+    return;
+  }
+  idle.add(slot);
+  slot.worker.unref();
+  slot.timer=setTimeout(()=>{
+    idle.delete(slot);
+    void slot.worker.terminate().catch(()=>{});
+  },15000);
+  slot.timer.unref();
+}
 
 /**
  * Prepare the pinned official duel calculator. Returns a function that runs `trials` fights for
- * one already-built battle input in a dedicated Worker and resolves to {wins, draws, trials, seed}.
+ * one already-built battle input in a reusable Worker and resolves to {wins, draws, trials, seed}.
  * `input` must be the territory battle context; this module never contacts the territory API.
  */
 export async function prepareDuelEngine({ trials = DUEL_TRIALS } = {}) {
@@ -66,17 +104,14 @@ export async function prepareDuelEngine({ trials = DUEL_TRIALS } = {}) {
       if (!Number.isInteger(seed) || seed < 0 || seed > 0xFFFFFFFF)
         return Promise.reject(Error("模拟种子不合法"));
       return new Promise((resolve, reject) => {
-        const worker = new Worker(new URL(import.meta.url), {
-          workerData: { duel: true, entry, input, seed, trials },
-          execArgv: [],
-          resourceLimits: { maxOldGenerationSizeMb: 128 },
-        });
+        const slot = acquire(entry);
+        const {worker} = slot;
         let settled = false;
         const finish = (fn, value) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          worker.terminate().catch(() => {});
+          release(slot,fn===resolve);
           fn(value);
         };
         const timer = setTimeout(() => finish(reject, Error("乐斗模拟计算超时")), 120000);
@@ -87,20 +122,21 @@ export async function prepareDuelEngine({ trials = DUEL_TRIALS } = {}) {
             return finish(reject, Error("乐斗模拟返回结果异常"));
           finish(resolve, { wins: reply.wins, draws: reply.draws, trials, seed });
         });
-        worker.once("error", () => finish(reject, Error("乐斗模拟计算失败")));
-        worker.once("exit", (code) => { if (code) finish(reject, Error("乐斗模拟计算退出")); });
+        slot.fail = error => finish(reject,error);
+        try { worker.postMessage({input,seed,trials}); }
+        catch(error) { finish(reject,error); }
       });
     },
   };
 }
 
 if (!isMainThread && workerData?.duel) {
-  try {
-    const { u } = await import(workerData.entry);
+  const { u } = await import(workerData.entry);
+  parentPort.on("message",({input,seed,trials})=>{
+   try {
     if (typeof u !== "function") throw Error("官网乐斗引擎导出异常");
     const { executeBattle } = u();
     if (typeof executeBattle !== "function") throw Error("官网乐斗引擎不可用");
-    const { input, seed, trials } = workerData;
     let wins = 0;
     let draws = 0;
     for (let i = 0; i < trials; i++) {
@@ -114,5 +150,6 @@ if (!isMainThread && workerData?.duel) {
     parentPort.postMessage({ ok: true, wins, draws, trials });
   } catch (error) {
     parentPort.postMessage({ ok: false, error: String(error?.message || error).slice(0, 160) });
-  }
+   }
+  });
 }

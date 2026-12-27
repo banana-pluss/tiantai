@@ -1,7 +1,8 @@
+import { appendReport, observeLand } from "./territory-history.js";
 import { Pacer } from "./pacer.js";
 import { refilling } from "./dungeon-stamina.js";
 import {
-  collectCandidates, eligibleSlot, filterByWinRate, isLotterySlot, normalizeDuelMinRate, occupantId, orderByWinRate,
+  collectCandidates, contributionOk, eligibleSlot, filterByWinRate, isLotterySlot, normalizeDuelMinRate, occupantId, orderByWinRate,
 } from "./duel-preheat.js";
 import {
   chinaDateKey,
@@ -82,10 +83,13 @@ class WriteBudget {
 }
 
 export class TerritoryRunner {
-  constructor({ api, store, config, logger, pacer = null }) {
+  constructor({ api, store, config, logger, pacer = null, notifier = null }) {
     this.api = api;
     this.store = store;
     this.logger = logger;
+    this.notifier = notifier;
+    this.skips = null;
+    this.missedRead = true;
     this.cfg = {
       enabled: true,
       maps: ALL_MAPS,
@@ -222,6 +226,13 @@ export class TerritoryRunner {
       return rates.get(id);
     };
     const eligible = groups.map(group => filterByWinRate(group, this.cfg, rateOf));
+    if (this.cfg.duelFilterEnabled) {
+      for (let i=0; i<groups.length; i++) {
+        const missing = groups[i].filter(item=>!Number.isFinite(rateOf(item))).length;
+        this.skips.missing += missing;
+        this.skips.rate += groups[i].length - eligible[i].length - missing;
+      }
+    }
     if (!this.cfg.smartOrder) return eligible.flatMap(group => orderByWinRate(group, rateOf));
     // Compare only maps fetched together. Missing yield follows complete scores,
     // then unknown rates. Stable ties retain the original inspection order.
@@ -373,6 +384,7 @@ export class TerritoryRunner {
       let checked = 0;
       let writes = 0;
 
+      if (detailResults.length) this.skips = {at:Date.now(),contribution:0,rate:0,missing:0,stamina:0,cooldown:0,budget:0};
       for (const { map, slug, detail } of detailResults) {
         if (!detail) continue;
         const slots = Array.isArray(detail.slots) ? detail.slots : [];
@@ -386,19 +398,20 @@ export class TerritoryRunner {
       }
       const queue = this.#attackQueue(groups);
       const filtered = this.cfg.autoRegister ? candidates - queue.length : 0;
-      for (const { slot, detail, map, slug } of queue) {
-        if (!this.cfg.autoRegister || writes >= this.cfg.maxWritesPerTick) break;
+      for (const [index, { slot, detail, map, slug }] of queue.entries()) {
+        if (writes >= this.cfg.maxWritesPerTick) { this.skips.budget += queue.length - index; break; }
+        if (!this.cfg.autoRegister) break;
         if (this.windowClosedPauseUntil > this.nowMs()) {
           this.logger.debug("territory", `报名窗口关闭冷却中，跳过本拍剩余报名（剩 ${Math.round((this.windowClosedPauseUntil - this.nowMs()) / 1000)}s）`);
           break;
         }
-        if (this.#slotBlocked(slot)) continue;
+        if (this.#slotBlocked(slot)) { this.skips.cooldown++; continue; }
         // Earlier writes can consume the remaining time in a lottery window.
         if (!eligibleSlot(slot, { cfg: this.cfg, now: this.nowMs(), attacked: this.state.attackedSlots || [] })) continue;
         const outcome = isLotterySlot(detail, slot)
           ? await this.#register(slot, detail, map, slug)
           : await this.#attack(slot, detail, map, slug);
-        if (outcome.skipped) continue;
+        if (outcome.skipped) { this.skips.budget++; continue; }
         writes += 1;
         if (outcome.ok) registered += 1;
         if (outcome.windowClosed || this.#cooldownLeft() > 0 || this.windowClosedPauseUntil > this.nowMs()) break;
@@ -531,6 +544,23 @@ export class TerritoryRunner {
       logIdFloor,
     };
     this.holdings = personalHoldings(rows, overview.maps, this.endpointCache.my.at);
+    if (!this.holdings) this.missedRead = true;
+    const observation = this.holdings && {...this.holdings, keys:rows.map(row=>{
+      const map=row.mapId ?? row.map_id ?? row.map?.id;
+      const slot=row.slotId ?? row.slot_id ?? row.slot?.id;
+      return map!=null && slot!=null ? JSON.stringify([String(map),String(slot)]) : "";
+    })};
+    const change = observeLand(this.state.land, observation, this.missedRead ? 0 : Math.max(60000, this.cfg.myTtlMs * 2 || 0));
+    if (change) {
+      this.missedRead = false;
+      this.store.update(state => { state.territory.land = change.next; });
+      if (change.lost.length) {
+        const places = change.lost.join("、");
+        this.logger.warn("territory", "巡检发现地盘丢失：" + places);
+        this.#recordResult({slotName:places, status:"地盘丢失",detail:"个人地盘列表中已无该地块，时间为巡检发现时间",tone:"warning",final:true});
+        void this.notifier?.landLoss?.(places);
+      }
+    }
     return overview;
   }
 
@@ -642,7 +672,13 @@ export class TerritoryRunner {
     if (overview.mine.length && this.cfg.skipAttackWhenHasTerritory !== false) return [];
     if (Number.isFinite(overview.attacksRemaining) && overview.attacksRemaining <= 0) return [];
     const gates = { cfg: this.cfg, now: this.nowMs(), attacked: this.state.attackedSlots || [] };
-    return slots.filter((slot) => eligibleSlot(slot, gates));
+    const withoutContribution = { ...gates, cfg: { ...this.cfg, contributionFilterEnabled:false } };
+    return slots.filter(slot => {
+      if (!eligibleSlot(slot, withoutContribution)) return false;
+      if (contributionOk(slot,this.cfg)) return true;
+      if (this.cfg.autoRegister) this.skips.contribution++;
+      return false;
+    });
   }
 
   #noteRateLimit(message = "") {
@@ -918,12 +954,14 @@ export class TerritoryRunner {
             await this.store.flush();
             return { ok: true };
           }
+          if (this.#staminaShortage(retry.reason)) this.skips.stamina++;
           this.logger.warn("territory", `${this.#slotName(slot)} 补体力后报名仍失败：${retry.reason || "未知原因"}`);
           this.#recordResult({ mapName, slotName: this.#slotName(slot), status: "报名失败", detail: String(retry.reason || ""), tone: "warning", final: true, roundId });
           return { ok: false };
         }
         this.logger.warn("territory", `${this.#slotName(slot)} 接口补给未成功：${refilled.reason || "未知原因"}`);
       }
+      if (this.#staminaShortage(res.reason)) this.skips.stamina++;
       this.logger.warn("territory", `${this.#slotName(slot)} 报名失败：${res.reason || "未知原因"}`);
       this.#recordResult({ mapName, slotName: this.#slotName(slot), status: "报名失败", detail: String(res.reason || ""), tone: "warning", final: true, roundId });
       return { ok: false };
@@ -950,6 +988,7 @@ export class TerritoryRunner {
     const res = await this.#apiWrite("/qpet/territory/prepare", body, `攻打 ${this.#slotName(slot)}`);
     if (!res.ok) {
       if (res.reason && !res.reason.startsWith("限频冷却中") && !res.reason.startsWith("本分钟写请求已达上限")) {
+        if (this.#staminaShortage(res.reason)) this.skips.stamina++;
         this.logger.warn("territory", `${this.#slotName(slot)} 攻打失败：${res.reason || "未知原因"}`);
         this.#recordResult({
           mapName,
@@ -1084,6 +1123,7 @@ export class TerritoryRunner {
         roundId: String(roundId || prev?.roundId || ""),
         steps,
       };
+      appendReport(state.territory,entry);
       const next = list.filter((item) => item.key !== key);
       next.push(entry);
       const cutoff = at - 3 * 24 * 3600 * 1000;
@@ -1146,6 +1186,7 @@ export class TerritoryRunner {
     const stale = !holdings || Date.now() - holdings.checkedAt > Math.max(60000, Number(this.cfg.myTtlMs || 15000) * 2);
     return {
       summary: this.lastSummary,
+      skips: this.skips && chinaDateKey(this.skips.at) === chinaDateKey() ? this.skips : null,
       holdings: holdings && { ...holdings, stale },
       attacksRemaining: Number.isFinite(this.state.attacksRemaining) &&
         this.state.attacksRemainingDate === chinaDateKey(this.nowMs()) ? this.state.attacksRemaining : null,

@@ -7,6 +7,7 @@ import { FarmRunner } from "./farm.js";
 import { Logger } from "./logger.js";
 import { Notifier } from "./notifier.js";
 import { NotifyProfileStore } from "./notify-profiles.js";
+import { scheduleBackups } from "./task-backup.js";
 import { Pacer } from "./pacer.js";
 import { Scheduler } from "./scheduler.js";
 import { Signer } from "./signer.js";
@@ -247,12 +248,12 @@ async function main() {
     const profile = cfg.profileId ? notifyProfiles.get(ownerKeyForAccount(acct), cfg.profileId) : null;
     if (profile) {
       return {
-        config: { enabled: cfg.enabled === true, label: profile.label || "", keyword: profile.keyword || "农场" },
+        config: { enabled: cfg.enabled === true, landLoss:cfg.landLoss === true, label: profile.label || "", keyword: profile.keyword || "农场" },
         secrets: { webhook: profile.webhook, secret: profile.secret || "" },
       };
     }
     return {
-      config: { enabled: cfg.enabled === true, label: cfg.label || "", keyword: cfg.keyword || "农场" },
+      config: { enabled: cfg.enabled === true, landLoss:cfg.landLoss === true, label: cfg.label || "", keyword: cfg.keyword || "农场" },
       secrets: baseSecrets,
     };
   }
@@ -333,7 +334,7 @@ async function main() {
       const notifier = new Notifier({ ...notifyArgs, logger: acct.logger, accountLabel: acct.name });
       acct.notifier = notifier;
       acct.farm = new FarmRunner({ api, store: acct.store, config: acct.runtime.farm, logger: acct.logger, notifier });
-      acct.territory = new TerritoryRunner({ api, store: acct.store, config: acct.runtime.territory, logger: acct.logger, pacer });
+      acct.territory = new TerritoryRunner({ api, notifier, store: acct.store, config: acct.runtime.territory, logger: acct.logger, pacer });
       if (duel) {
         acct.territory.setDuel(duel, acct.id);
         duel.registerTerritory(acct.id, acct.territory);
@@ -414,6 +415,7 @@ async function main() {
         const selected = cfg.profileId ? profiles.find((item) => item.id === cfg.profileId) || null : null;
         return {
           enabled: cfg.enabled === true,
+          landLoss: cfg.landLoss === true,
           profileId: selected ? selected.id : "",
           label: selected ? selected.label : (cfg.label || ""),
           keyword: selected ? selected.keyword : (cfg.keyword || "农场"),
@@ -423,6 +425,7 @@ async function main() {
       save: async (input = {}) => {
         const next = { ...(acct.runtime.notification || {}) };
         if (typeof input.enabled === "boolean") next.enabled = input.enabled;
+        if (typeof input.landLoss === "boolean") next.landLoss = input.landLoss;
         if (input.profileId !== undefined) {
           const id = String(input.profileId || "");
           if (id) {
@@ -693,7 +696,14 @@ async function main() {
       const apiBase = acct.runtime.apiBase || globalApiBase;
       const network = acct.doc?.localExit ? gameNetwork(acct) : networkForOwner(acct.owner || user.id);
       const secrets = await loginAndBind(apiBase, username, password, network);
-      if (existing.username && existing.username !== username) await duel.forgetAccount(acct.id);
+      if (existing.username && existing.username !== username) {
+        await duel.forgetAccount(acct.id);
+        acct.store.update(({territory}) => {
+          delete territory.land;
+          delete territory.history;
+          delete territory.results;
+        });
+      }
       const merged = { ...existing, ...secrets, updatedAt: Date.now(), createdAt: existing.createdAt || Date.now() };
       await writeJsonAtomic(acct.secretsPath, merged, 0o600);
       acct.username = username;
@@ -825,6 +835,8 @@ async function main() {
   });
   if (config.dashboard?.enabled !== false) await dashboard.start();
 
+  const backup = config.previewOnly ? null : scheduleBackups({baseDir,storage,accounts,duel},rootLogger);
+  accountManager.backupStatus = backup?.status;
   for (const acct of accounts) startAccount(acct);
 
   const shutdown = async (signal) => {
@@ -833,7 +845,7 @@ async function main() {
     rootLogger.info("main", `收到 ${signal}，正在停止…`);
     const draining = Promise.allSettled([
       ...accounts.map(acct => acct.scheduler?.stop()), dashboard.close(),
-      activity.stop(), gangBoss.stop(), dungeon.stopAll(), furnace.stopAll(), lukeRaid.stopAll(), duel.stop(),
+      backup?.stop(), activity.stop(), gangBoss.stop(), dungeon.stopAll(), furnace.stopAll(), lukeRaid.stopAll(), duel.stop(),
     ]);
     // Flush immediately, then capture anything completed by in-flight jobs.
     // Leave headroom within systemd's 30 second stop timeout.

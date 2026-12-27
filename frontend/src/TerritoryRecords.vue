@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import {computed,nextTick,reactive,ref,watch} from 'vue'
 import {ChartNoAxesColumn,ScrollText,ChevronDown,Search,Inbox,Info} from 'lucide-vue-next'
-import {preview,fmt,type BattleReport,type Duel,type DuelRow,type Territory} from './core'
+import {preview,fmt,reportDay,refresh,type BattleReport,type Duel,type DuelRow,type Territory} from './core'
 
 import {duelCategory,matchDuels,matchReports,rankDuels,rate,reportGroup,reportLabels} from './territoryRecords'
 
-const props=defineProps<{duel?:Duel|null;control:Territory;reports:BattleReport[];loading:boolean}>()
+const props=defineProps<{duel?:Duel|null;control:Territory;loadedDay?:string;reports:BattleReport[];loading:boolean}>()
 defineEmits<{toggle:[enabled:boolean]}>()
 const root=ref<HTMLElement>()
 const tab=ref<'duels'|'reports'>('duels')
@@ -16,12 +16,15 @@ async function showReports(){
  root.value?.scrollIntoView({block:'start'})
 }
 defineExpose({showReports})
+const reports=computed(()=>reportDay.value===(props.loadedDay||'')?props.reports:[])
+const dateKey=(offset:number)=>new Date(Date.now()+28800000-offset*86400000).toISOString().slice(0,10)
+watch(reportDay,()=>{battles.page=1;map.value='';expanded.value='';void refresh()})
 const duelRows=computed(()=>props.duel?.rows??[])
 const filtered=computed(()=>props.duel?.enabled&&props.control.duelFilterEnabled)
 const duelGroup=(row:DuelRow)=>duelCategory(row,filtered.value?props.control.duelMinRate:null)
 const expanded=ref('')
 const map=ref('')
-const maps=computed(()=>[...new Set(props.reports.map(r=>r.mapName).filter(Boolean))])
+const maps=computed(()=>[...new Set(reports.value.map(r=>r.mapName).filter(Boolean))])
 const order=ref('desc')
 const makeQuery=()=>({search:'',filter:'all',page:1,size:8})
 const duels=reactive(makeQuery()), battles=reactive(makeQuery())
@@ -38,7 +41,7 @@ function duelStatus(r:DuelRow){
 }
 const keyOf=(r:BattleReport)=>r.key||[r.mapName,r.slotName].join('|')
 const duelMatches=computed(()=>matchDuels(duelRows.value,duels.search))
-const reportMatches=computed(()=>matchReports(props.reports,map.value,battles.search))
+const reportMatches=computed(()=>matchReports(reports.value,map.value,battles.search))
 const options=computed(()=>{
  const labels= isDuel.value
   ? [['all','全部'],...(filtered.value?[['pass','已达标'],['below','未达标']]:[['ready','已就绪']]),['pending','计算中'],['failed','异常']]
@@ -80,7 +83,13 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
   </div>
   <el-switch v-if="isDuel" :model-value="!!duel?.enabled" :loading="loading" :disabled="preview||!duel"
    active-text="胜率预热与排序" aria-label="本账号启用胜率预热与排序" @change="$emit('toggle',!!$event)"/>
-  <small v-else>按地块显示最新进展 · 最多 30 条</small>
+  <small v-else>{{reportDay?'按事件显示 · 北京时间':'按地块显示最新进展 · 最多 30 条'}}</small>
+ </div>
+ <div v-if="!isDuel" class="dates">
+  <button class="chip" :class="{picked:!reportDay}" @click="reportDay=''">最近进展</button>
+  <button v-for="(name,i) in ['今天','昨天']" :key="i" class="chip" :class="{picked:reportDay===dateKey(i)}" @click="reportDay=dateKey(i)">{{name}}</button>
+  <input class="field" type="date" aria-label="战报日期" :min="dateKey(29)" :max="dateKey(0)" v-model="reportDay"/>
+  <small>历史保留近 30 天，最多 1500 条</small>
  </div>
  <div class="note" v-if="isDuel">
   <span v-if="filtered">最低胜率 <b>{{control.duelMinRate}}%</b>，未就绪或未达标的对手会被跳过</span>
@@ -109,6 +118,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
  <div v-if="!total" class="empty">
   <Inbox/>
   <template v-if="isDuel?duelRows.length:reports.length">没有符合条件的记录<button class="link" @click="clearQuery">清除筛选</button></template>
+  <template v-else-if="!isDuel&&reportDay!==(loadedDay||'')">正在读取历史战报…</template>
   <template v-else>{{isDuel?(duel?.enabled?'今日暂无已预热对手':'暂无胜率数据'):'暂无战报'}}</template>
  </div>
  <table v-else-if="isDuel" aria-label="乐斗胜率估算">
@@ -159,6 +169,8 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
 </section>
 </template>
 <style scoped>
+.dates{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:14px 0}
+.dates .field{width:auto;max-width:100%;min-width:0}
 .records{scroll-margin-top:86px;container-type:inline-size;font-variant-numeric:tabular-nums;--positive:color-mix(in srgb,#11ac7d 73%,var(--ink));--negative:color-mix(in srgb,#e45b42 77%,var(--ink));--tint:var(--wash,#f6f7fc);--base:var(--surface,#fff)}
 .top,.tabs,.tabs button,.note,.toolbar,.tools,.segments,.pages,.outcome,.tag,.meter{display:flex;align-items:center}
 .top,.toolbar,.pages{flex-wrap:wrap;gap:12px;justify-content:space-between}

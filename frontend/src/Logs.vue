@@ -8,7 +8,23 @@ const date=ref(sessionStorage.getItem(key)||''),dates=ref<{date:string;count:num
 const labels:Record<string,string>={farm:'农场',territory:'抢地盘',signin:'签到',gangBoss:'帮派 Boss',api:'接口',scheduler:'调度',main:'服务',other:'其他'}
 const category=(r:Row)=>Object.hasOwn(labels,r.scope)?r.scope:'other'
 const rows=ref<Row[]>([])
-const shown=computed(()=>rows.value.filter(r=>!scope.value||scope.value===category(r)).slice().reverse())
+const search=ref(''),warnings=ref(false),merge=ref(true)
+const matches=computed(()=>{
+ const term=search.value.trim().toLowerCase()
+ return rows.value.filter(r=>(!scope.value||scope.value===category(r))&&
+  (!warnings.value||['warn','error'].includes(r.level))&&
+  (!term||[r.message,r.scope,r.account,r.accountName].join(' ').toLowerCase().includes(term)))
+})
+const shown=computed(()=>{
+ const result:(Row&{count:number;first:string})[]=[]
+ for(const row of matches.value){
+  const last=result.at(-1)
+  if(merge.value&&last&&last.account===row.account&&last.scope===row.scope&&last.level===row.level&&last.message===row.message){
+   last.count++;last.time=row.time
+  }else result.push({...row,count:1,first:row.time})
+ }
+ return result.reverse()
+})
 let since=0,version=0,fetching=false,timer:number,datesTimer:number
 const id=selected.value
 async function fetchDates(){
@@ -39,7 +55,7 @@ onMounted(()=>{fetchDates();load();timer=window.setInterval(load,1500);datesTime
 onBeforeUnmount(()=>{clearInterval(timer);clearInterval(datesTimer)})
 function download(){
  const text=Object.entries(labels).filter(([k])=>!scope.value||scope.value===k).map(([k,title])=>{
- const lines=rows.value.filter(r=>category(r)===k).map(r=>[r.time,r.level,r.accountName||r.account,r.scope,r.message].join(' '))
+ const lines=matches.value.filter(r=>category(r)===k).map(r=>[r.time,r.level,r.accountName||r.account,r.scope,r.message].join(' '))
  return title+'（'+lines.length+' 条）\n'+lines.join('\n')
  }).join('\n\n')
  const a=document.createElement('a')
@@ -59,12 +75,18 @@ function download(){
 <div class="head"><h2><ScrollText/>运行日志</h2><div class="push"/><el-button @click="paused=!paused"><component :is="paused?Play:Pause"/>{{paused?'继续':'暂停'}}刷新</el-button><el-button @click="clear"><Trash2/>清屏</el-button><el-button @click="download"><Download/>导出</el-button></div>
 <div class="filters">
 <input v-model="date" type="date" class="field" aria-label="日志日期"/>
-<el-select v-model="level" placeholder="全部级别"><el-option value="" label="全部级别"/><el-option v-for="l in ['info','warn','error']" :value="l" :key="l"/></el-select>
+<el-select v-model="level" @change="warnings=false" placeholder="全部级别"><el-option value="" label="全部级别"/><el-option v-for="l in ['info','warn','error']" :value="l" :key="l"/></el-select>
 <button class="chip" :class="{picked:!date}" @click="date=''">全部日期</button>
 <button v-for="d in dates.slice(0,14)" :key="d.date" class="chip" :class="{picked:d.date===date}" @click="date=d.date">{{d.date.slice(5)}} · {{d.count}}</button>
 </div>
 <div class="filters"><button class="chip" :class="{picked:!scope}" @click="scope=''">全部 {{rows.length}}</button><button v-for="(title,k) in labels" :key="k" class="chip" :class="{picked:scope===k}" @click="scope=String(k)">{{title}} {{rows.filter(r=>category(r)===k).length}}</button></div>
-<div class="log" v-if="shown.length"><div v-for="r in shown" :key="r.id" :class="r.level"><time>{{r.time}}</time><b>{{r.accountName||r.account}} · {{r.scope}}</b><span>{{r.message}}</span></div></div>
+<div class="filters">
+ <el-input v-model="search" clearable placeholder="搜索日志、账号或模块" aria-label="搜索日志" style="max-width:300px"/>
+ <el-checkbox v-model="warnings" @change="level=''">只看异常</el-checkbox>
+ <el-checkbox v-model="merge">合并连续重复</el-checkbox>
+ <small>匹配 {{matches.length}} 条 · 显示 {{shown.length}} 条</small>
+</div>
+<div class="log" v-if="shown.length"><div v-for="r in shown" :key="r.id" :class="r.level"><time>{{r.time}}</time><b>{{r.accountName||r.account}} · {{r.scope}}</b><span>{{r.message}} <strong v-if="r.count>1" :title="r.first+' 至 '+r.time">× {{r.count}}</strong></span></div></div>
 <div v-else class="empty">{{error||'暂无日志'}}</div>
 </section>
 </template>

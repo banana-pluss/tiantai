@@ -47,12 +47,12 @@ export async function openRuntime(mysql,baseDir) {
       async readDocument(fallback) {
         const [[row]]=await pool.execute(`SELECT payload FROM ${settings} WHERE label=?`,[name]);
         // Older datasets acquire this optional record on the first theme change.
-        if (!row && (name==="themes" || name==="lukeRaid" || name==="furnace" || name==="dungeon" || name==="duel")) return fallback;
+        if (!row && (name==="themes" || name==="lukeRaid" || name==="furnace" || name==="dungeon" || name==="duel" || name==="taskBackups")) return fallback;
         ensure(row,"运行库缺少配置记录");
         return unseal(name,row.payload) ?? fallback;
       },
       async writeDocument(value) {
-        if (name==="themes" || name==="lukeRaid" || name==="furnace" || name==="dungeon" || name==="duel") {
+        if (name==="themes" || name==="lukeRaid" || name==="furnace" || name==="dungeon" || name==="duel" || name==="taskBackups") {
           const payload=seal(name,value);
           await pool.execute(`INSERT INTO ${settings} (label,payload) VALUES (?,?) ON DUPLICATE KEY UPDATE payload=?`,[name,payload,payload]);
           return;

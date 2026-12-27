@@ -1,6 +1,6 @@
 import { buildCanonicalParams, buildSignText, serializeParams } from "./signer.js";
 import { ApiError } from "./errors.js";
-import { parseTime, sleep, errorMessage, isRateLimitError } from "./utils.js";
+import { chinaDateKey, parseTime, sleep, errorMessage, isRateLimitError } from "./utils.js";
 import { normalizeNetwork, requestUrl } from "./net-client.js";
 
 function buildQuery(params) {
@@ -39,6 +39,12 @@ export class ApiClient {
     return Date.now() + Number(this.store.get("territory").clockOffsetMs || 0);
   }
 
+  getMetrics() {
+    const day=chinaDateKey();
+    if (this.metrics?.day!==day) this.metrics={day,requests:0,failed:0,limited:0,lastLimit:0,lastIssue:"",issueAt:0};
+    return this.metrics;
+  }
+
   observeServerNow(payload) {
     const serverNow = parseTime(payload?.data?.serverNow ?? payload?.serverNow);
     if (!Number.isFinite(serverNow) || serverNow <= 0) return;
@@ -75,6 +81,8 @@ export class ApiClient {
     let lastError;
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       const startedAt = Date.now();
+      const stats = this.getMetrics();
+      stats.requests++;
       try {
         const response = await requestUrl(url, {
           method: normalizedMethod,
@@ -102,11 +110,20 @@ export class ApiClient {
         if (normalizedMethod !== "GET" && normalizedMethod !== "HEAD") {
           this.logger.debug("api", `${label || path} 成功 · 写请求 ${normalizedMethod} ${path} · HTTP ${response.status} · ${Date.now() - startedAt}ms`);
         }
+        if (stats.issueAt<=startedAt) stats.lastIssue="";
         return payload;
       } catch (error) {
         lastError = error instanceof ApiError
           ? error
           : new ApiError(`网络请求失败: ${errorMessage(error)}`, { status: 0 });
+        stats.failed++;
+        if (isRateLimitError(lastError)) {
+          stats.limited++;
+          stats.lastLimit=Date.now();
+        } else if (lastError.status===401 || lastError.status===403 || !lastError.status || lastError.status>=500) {
+          stats.lastIssue=lastError.status===401?"登录失效":lastError.status===403?"访问受限":"网络异常";
+          stats.issueAt=Date.now();
+        }
         const retryable = !prebuiltHeaders && attempt < retries
           && (lastError.status === 0 || lastError.status >= 500)
           && !isRateLimitError(lastError);

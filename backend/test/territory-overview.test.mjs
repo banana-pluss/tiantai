@@ -73,6 +73,31 @@ test("a direct list of owned plots pauses writes and preheat just like a named l
   }
 });
 
+test("a failed read is not a loss and a confirmed loss makes one alert and one historical event",async t=>{
+  t.mock.timers.enable({apis:["Date"],now:Date.now()});
+  const payload={mine:[{slotId:1,mapId:"happy_town",coinsPerHour:120}]};
+  const {runner,state}=fixture(payload,5);
+  const alerts=[];
+  runner.notifier={landLoss:places=>alerts.push(places)};
+  runner.applyControl({autoRegister:false});
+  state.territory.lastFetchAt={};
+  runner.pacer.resetRateLimit=()=>{};
+  await runner.runOnce();
+  t.mock.timers.tick(16000);
+  payload.success=false;
+  await runner.runOnce();
+  assert.deepEqual(alerts,[]);
+  t.mock.timers.tick(16000);
+  payload.success=true;
+  payload.mine=[];
+  await runner.runOnce();
+  t.mock.timers.tick(16000);
+  await runner.runOnce();
+  assert.deepEqual(alerts,["开心小镇 · 地块 #1"]);
+  assert.equal(state.territory.history.length,1);
+  assert.equal(state.territory.history[0].status,"地盘丢失");
+});
+
 test("account shortcuts respect ownership, account state and stale personal data",async()=>{
   const {runner}=fixture({data:[{map_id:"happy_town",slotId:9}]});
   await runner.runOnce();

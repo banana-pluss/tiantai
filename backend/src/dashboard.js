@@ -1,5 +1,7 @@
 import { gameAccountLimit } from "./users.js";
 import http from "node:http";
+import { createHash } from "node:crypto";
+import { landStats, reportsForDay } from "./territory-history.js";
 import { gzipSync } from "node:zlib";
 import { errorMessage, readJson } from "./utils.js";
 import { SESSION_COOKIE, SessionStore, parseCookies } from "./sessions.js";
@@ -7,6 +9,40 @@ import { describeNetwork, probeEgress, requestUrl } from "./net-client.js";
 
 
 
+
+// Only the requesting browser keeps the previous body. Re-check authorization and
+// hash the current panel-safe data before omitting a section from a poll.
+export function statusDelta(view, params) {
+  const tags={}, unchanged=[];
+  for (const key of ["accounts","farmControl","territoryControl","duel","territory"]) {
+    if (!view[key]) continue;
+    const tag=createHash("sha256").update(JSON.stringify(view[key])).digest("hex").slice(0,24);
+    tags[key]=tag;
+    if (params.get(key+"Tag")===tag) {
+      delete view[key];
+      unchanged.push(key);
+    }
+  }
+  return {...view,tags,unchanged};
+}
+
+function accountIssues(payload,metrics) {
+  if (payload.mode==="disabled") return [];
+  const issues=new Set();
+  if (payload.mode==="waiting-bootstrap") issues.add("待登录");
+  if (payload.mode==="error") issues.add(payload.modeText||"启动失败");
+  if (Date.parse(payload.tokenExpiresAt)<=Date.now()) issues.add("登录已到期");
+  if (metrics?.lastIssue) issues.add(metrics.lastIssue);
+  if (payload.mode==="ready" && payload.farm?.errorStreak>0) issues.add("农场任务异常");
+  if (payload.mode==="ready" && payload.territory?.errorStreak>0) issues.add("抢地盘任务异常");
+  for (const j of payload.jobs||[]) {
+    const name=j.name==="farm"?"农场":"抢地盘";
+    if (j.startedAt && Date.now()-j.startedAt>180000) issues.add(name+"运行超 3 分钟");
+    if (j.nextAt && !j.startedAt && Date.now()-j.nextAt>180000) issues.add(name+"调度延迟");
+    if (j.lastError||j.detail?.error) issues.add(name+"任务异常");
+  }
+  return [...issues];
+}
 
 export function managesAllAccounts(user) {
   return Boolean(user?.id && user.enabled !== false && user.role === "admin" && user.username === "admin");
@@ -246,7 +282,7 @@ export class Dashboard {
     this.send(response, status, JSON.stringify(value), "application/json; charset=utf-8", headers);
   }
 
-  accountPayload(acct, { includeDuel = true } = {}) {
+  accountPayload(acct, { includeDuel = true, page = "" } = {}) {
     const base = typeof acct.getStatus === "function" ? acct.getStatus() : { mode: acct.mode, modeText: acct.modeText, jobs: [] };
     const state = acct.store?.state || {};
     const memory = process.memoryUsage();
@@ -287,20 +323,23 @@ export class Dashboard {
         attackedSlots: (state.territory?.attackedSlots || []).length,
         stats: state.territory?.stats || {},
         backoffUntil: Number(state.territory?.backoffUntil) || 0,
-        results: Array.isArray(state.territory?.results) ? state.territory.results.slice(0, 30) : [],
+        income: landStats(state.territory || {}),
+        results: (!page || page==="territory") && Array.isArray(state.territory?.results) ? state.territory.results.slice(0, 30) : [],
       },
       territoryControl: acct.territoryControl?.get ? acct.territoryControl.get() : null,
       duel: includeDuel && this.accountManager?.duel?.view ? this.accountManager.duel.view(acct.id) : null,
       farmControl: acct.farmControl?.get ? acct.farmControl.get() : null,
-      notificationControl: acct.notificationControl?.get ? acct.notificationControl.get() : null,
+      notificationControl: (!page || page==="notify") && acct.notificationControl?.get ? acct.notificationControl.get() : null,
     };
   }
 
-  overviewPayload(user) {
+  overviewPayload(user, page = "") {
     const memory = process.memoryUsage();
     const owned = this.userAccounts(user);
     return {
       service: "tiantai",
+      version: process.env.TIANTAI_WINDOWS_VERSION || "",
+      backup: managesAllAccounts(user) ? this.accountManager?.backupStatus : undefined,
       pid: process.pid,
       uptimeSec: Math.round(process.uptime()),
       memoryMB: Math.round(memory.rss / 1024 / 1024),
@@ -308,12 +347,29 @@ export class Dashboard {
       logCount: this.logger?.count?.({ accounts: owned.map((acct) => acct.id), includeGlobal: user.role === "admin" }) || 0,
       defaultAccountId: owned[0]?.id || "",
       // Team rosters belong to the panel user, independently of game account ownership.
-      furnace: this.accountManager?.furnace?.summary(user),
-      lukeRaid: this.accountManager?.lukeRaid?.summary(user),
+      furnace: !page||page==="overview" ? this.accountManager?.furnace?.summary(user) : undefined,
+      lukeRaid: !page||page==="overview" ? this.accountManager?.lukeRaid?.summary(user) : undefined,
       accounts: owned.map((acct) => {
+        if (page && page!=="overview") {
+          const brief={id:acct.id,name:acct.name,mode:acct.mode,modeText:acct.modeText,username:acct.username,...this.ownerView(user,acct)};
+          if (page==="network") {
+            brief.localExit=acct.doc?.localExit || null;
+            brief.exitSummary=acct.api?.network || acct.network ? describeNetwork(acct.api?.network || acct.network) : "";
+          }
+          if (page==="territory") {
+            const d=acct.getStatus?.().jobs?.find(job=>job.name==="territory")?.detail;
+            const h=acct.mode==="ready"?d?.holdings:null;
+            const first=h&&!h.stale&&h.plots[0];
+            brief.territoryHoldings=h;
+            brief.territoryHeld=first?[first.mapName,first.slotName].filter(Boolean).join(" · "):"";
+            brief.attacksRemaining=acct.mode==="ready"?d?.attacksRemaining:null;
+          }
+          return brief;
+        }
         const sign = this.accountManager?.activity?.view(acct);
         const boss = this.accountManager?.gangBoss?.view(acct);
-        const payload = this.accountPayload(acct, { includeDuel: false });
+        const payload = this.accountPayload(acct, { includeDuel: false, page:"overview" });
+        const metrics=acct.api?.getMetrics?.();
         const territory = payload.territoryControl;
         const tj = (payload.jobs || []).find((job) => job.name === "territory");
         const holdings = tj?.detail?.holdings;
@@ -332,12 +388,16 @@ export class Dashboard {
           ...this.ownerView(user, acct),
           farmEnabled: payload.farmControl ? payload.farmControl.enabled !== false : true,
           farmStats: payload.farm.stats || {},
+          profit: payload.farm.profit,
+          metrics,
+          issues: accountIssues(payload,metrics),
+          landIncome: payload.territory.income,
           territoryStats: payload.territory.stats || {},
           territoryHoldings: payload.mode === "ready" ? holdings ?? null : null,
           attacksRemaining: payload.mode === "ready" ? tj?.detail?.attacksRemaining ?? null : null,
           territoryHeld: held ? [held.mapName, held.slotName].filter(Boolean).join(" · ") : "",
           territoryMode: !territory ? null : !territory.maps.some(m => m.selected) ? "paused" : territory.autoRegister ? "auto" : "watch",
-          notifyEnabled: payload.notificationControl?.enabled,
+          notifyEnabled: acct.runtime?.notification?.enabled === true,
           signin: sign && {
             enabled: sign.enabled, busy: sign.busy, ready: sign.ready, signed: sign.signed,
             progress: sign.message === "今日尚未查询" ? "" : sign.progress, message: sign.message,
@@ -813,6 +873,8 @@ export class Dashboard {
         return;
       }
       if (url.pathname === "/api/status") {
+        const page=url.searchParams.get("view") || "";
+        const respond = view => this.json(response,200,page?statusDelta(view,url.searchParams):view);
         const accountId = url.searchParams.get("account");
         if (accountId) {
           const acct = this.findAccountFor(user, accountId);
@@ -820,15 +882,28 @@ export class Dashboard {
             this.json(response, 404, { error: `账号不存在: ${accountId}` });
             return;
           }
-          const view = this.accountPayload(acct);
+          const view = this.accountPayload(acct,{page,includeDuel:!page||page==="territory"});
+          if (page==="territory" && view.farmControl) delete view.farmControl.crops;
+          if (page==="farm") view.duel=this.accountManager?.duel?.getControl?.(acct.id) || null;
+          if (page && page!=="farm" && page!=="territory") {
+            delete view.territoryControl;
+            delete view.farmControl;
+            delete view.farm;
+            delete view.territory;
+          }
+          if (page==="territory") {
+            const day=url.searchParams.get("reportDay");
+            if (day) view.territory.results=reportsForDay(acct.store?.state?.territory,day);
+            view.territory.reportDay=day||"";
+          }
           if (managesAllAccounts(user)) {
             const owner = acct.owner ? this.users.findById(acct.owner) : user;
             Object.assign(view, this.ownerView(user, acct), { ownerNetwork: owner ? this.networkView(owner.network) : null });
           }
-          this.json(response, 200, view);
+          respond(view);
           return;
         }
-        this.json(response, 200, this.overviewPayload(user));
+        respond(this.overviewPayload(user,page));
         return;
       }
       if (url.pathname === "/api/duel/control") {

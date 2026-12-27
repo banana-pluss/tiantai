@@ -89,7 +89,7 @@ function territory(){
 </TerritoryOverview>
 <TerritoryPatrol :draft="t" :held-maps="heldMaps" :count="slugs.length" :dirty="tDirty" :preheat="!!duel?.enabled"
  @change="tDirty=true" @save="territory"/>
-<TerritoryRecords ref="records" :duel="duel" :control="data.territoryControl" :reports="data.territory.results"
+<TerritoryRecords ref="records" :duel="duel" :control="data.territoryControl" :reports="data.territory.results" :loaded-day="data.territory.reportDay"
  :loading="duelBusy" @toggle="toggleDuel"/>
 </template>
 </template>

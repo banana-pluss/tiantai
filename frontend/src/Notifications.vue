@@ -7,7 +7,7 @@ const props=defineProps<{data:Detail}>()
 const control=computed(()=>props.data.notificationControl)
 const id=ref(control.value.profileId||'')
 const q=query(props.data.account)
-const enabled=ref(control.value.enabled)
+const enabled=ref(control.value.enabled),landLoss=ref(!!control.value.landLoss)
 const active=computed(()=>control.value.profiles.find(p=>p.id===id.value))
 const form=ref({name:'',webhook:'',secret:'',keyword:'农场',label:''})
 function select(next:string){
@@ -31,7 +31,7 @@ function action(what:string){
  }else{
   const {profile}=await request<{profile:Profile}>('notify/profiles/save'+q,body)
   id.value=profile.id
-  await request('notification/control'+q,{enabled:enabled.value,profileId:profile.id})
+  await request('notification/control'+q,{enabled:enabled.value,landLoss:landLoss.value,profileId:profile.id})
   form.value.secret=''
  }
  await refresh()
@@ -50,6 +50,7 @@ function action(what:string){
 <label>通知标签<el-input v-model="form.label" placeholder="选填"/></label>
 <label>安全关键词<el-input v-model="form.keyword" placeholder="农场"/></label>
 <div class="switch">此账号启用通知<el-switch v-model="enabled"/></div>
+<div class="switch">地盘丢失提醒<el-switch v-model="landLoss" :disabled="!enabled"/></div>
 </div>
 <div class="actions"><el-button type="danger" plain :disabled="preview||!active||busy.has('notify')" @click="action('delete')"><Trash2/>删除</el-button>
 <el-button :disabled="preview||busy.has('notify')" @click="action('test')"><Send/>发送测试</el-button>

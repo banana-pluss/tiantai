@@ -61,6 +61,7 @@ export class Notifier {
     const destinationChanged = nextWebhook !== this.webhook || nextSecret !== this.secret;
     if (config && typeof config === "object") {
       this.enabled = Boolean(config.enabled);
+      this.notifyLandLoss = config.landLoss === true;
       if (config.label !== undefined) this.label = String(config.label || "").slice(0, 40);
       if (config.keyword !== undefined) this.keyword = String(config.keyword || "").trim().slice(0, 30) || "农场";
     }
@@ -127,6 +128,16 @@ export class Notifier {
       this.logger.info("notify", `${type === "recovery" ? "恢复" : "异常"}通知已送达`);
     } catch (error) {
       this.logger.warn("notify", `通知发送失败: ${errorMessage(error)}`);
+    }
+  }
+
+  async landLoss(places) {
+    if (!this.enabled || !this.notifyLandLoss || !this.validWebhook(this.webhook)) return;
+    try {
+      await this.#deliver("land", "巡检发现已失去地盘 " + places, "抢地盘");
+      this.logger.info("notify", "地盘丢失提醒已送达");
+    } catch (error) {
+      this.logger.warn("notify", "地盘丢失提醒发送失败：" + errorMessage(error));
     }
   }
 

@@ -29,6 +29,7 @@ export class Scheduler {
       name: job.name,
       enabled: job.enabled,
       status: job.status,
+      startedAt: job.running ? job.startedAt : 0,
       nextAt: job.nextAt,
       lastError: job.lastError,
       detail: typeof job.runner.getStatus === "function" ? job.runner.getStatus() : null,
@@ -47,6 +48,7 @@ export class Scheduler {
         continue;
       }
       job.running = true;
+      job.startedAt = now;
       job.status = "running";
       try {
         const delay = await job.runner.runOnce();

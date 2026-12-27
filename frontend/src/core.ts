@@ -14,27 +14,31 @@ export interface Account {
  exitSummary?:string
  id:string;name:string;username:string;ownerName?:string;ownerId?:string;tokenExpiresAt?:string;mode:string;modeText:string
  farmEnabled:boolean;farmStats:Numbers;territoryStats:Numbers;territorySummary:string
+ profit?:Numbers|null;issues?:string[];landIncome?:LandIncome
+ metrics?:{requests:number;failed:number;limited:number;lastLimit:number}
  territoryHeld?:string;territoryHoldings?:Holdings|null;attacksRemaining?:number|null
  territoryMode?:'paused'|'auto'|'watch'|null;notifyEnabled?:boolean
  signin?:Pick<Sign,'enabled'|'busy'|'ready'|'signed'|'progress'|'message'>
  boss?:{enabled:boolean;busy:boolean;ready:boolean;resting:boolean;needsReview:boolean;checking:boolean;
    contribution:number|null;limit:number|null;books:number|null;inventoryBooks:number|null}
 }
+export interface LandIncome {earned:number;heldMs:number;partial:boolean;lastLoss?:{at:number;places:string[]}|null}
+export interface Skips {at:number;contribution:number;rate:number;missing:number;stamina:number;cooldown:number;budget:number}
 export interface Holdings {checkedAt:number;stale:boolean;plots:{mapName:string;slotName:string;perHour:number|null}[]}
-export interface Job {name:string;status:string;nextAt:number;lastError?:string;detail?:{summary?:string;error?:string;holdings?:Holdings|null;attacksRemaining?:number|null;pendingRounds?:number}}
-export interface Base {service:string;pid:number;uptimeSec:number;serverTime:number;memoryMB:number;logCount:number}
+export interface Job {name:string;status:string;nextAt:number;lastError?:string;detail?:{skips?:Skips|null;summary?:string;error?:string;holdings?:Holdings|null;attacksRemaining?:number|null;pendingRounds?:number}}
+export interface Base {tags?:Record<string,string>;unchanged?:string[];version?:string;service:string;pid:number;uptimeSec:number;serverTime:number;memoryMB:number;logCount:number}
 interface TeamSummary {members:number;teams:number;running:boolean;review:boolean}
-export interface Overview extends Base {accounts:Account[];furnace?:TeamSummary;lukeRaid?:TeamSummary}
+export interface Overview extends Base {backup?:{at:number;failed:boolean};accounts:Account[];furnace?:TeamSummary;lukeRaid?:TeamSummary}
 export interface Crop {id:string;name:string}
 export interface Farm {enabled:boolean;crop:Crop;eveningCrop:Crop;crops:Crop[];eveningStartMinutes:number;doubleBeforeHarvest:boolean;accelerateAfterPlant:boolean;christmasPlanEnabled:boolean;harvestWaitMaxSeconds:number;doubleHarvestWaitMaxSeconds:number}
 export interface Territory {maps:{name:string;slug:string;selected:boolean}[];autoRegister:boolean;skipAttackWhenHasTerritory:boolean;contributionFilterEnabled:boolean;contributionMin:number;smartOrder:boolean;duelFilterEnabled:boolean;duelMinRate:number;restEnabled:boolean;openHourStart:number;openHourEnd:number;readGapMs:number;writeGapMs:number;detailTtlMs:number;maxWritesPerMinute:number;supplyEnabled:boolean;supplyMaxAttempts:number}
 export interface Profile {id:string;name:string;webhook:string;keyword:string;label:string;hasSecret?:boolean}
-export interface Notify {enabled:boolean;profileId:string;profiles:Profile[];keyword:string;label:string}
+export interface Notify {enabled:boolean;landLoss?:boolean;profileId:string;profiles:Profile[];keyword:string;label:string}
 export interface DuelRow {enemyId:string;nickname?:string;locations?:string[];retryable?:boolean;state:'ready'|'pending'|'fetching'|'failed';wins?:number;draws?:number;losses?:number;trials:number;rate?:number;snapshotAt?:number;simulatedAt?:number;error?:string}
 export interface Duel {enabled:boolean;leadMinutes:number;status:string;rows:DuelRow[];day:string;engineVersion?:string;trials?:number;summary?:string;active?:number}
 export interface BattleStep {at:number;rank?:number|null;status:string;detail:string}
 export interface BattleReport extends BattleStep {key?:string;mapName:string;slotName:string;final:boolean;tone:string;steps?:BattleStep[]}
-export interface Detail extends Base {account:string;name:string;ownerId?:string;ownerName?:string;ownerNetwork?:Network;mode:string;modeText:string;jobs:Job[];farmControl:Farm;territoryControl:Territory;notificationControl:Notify;farm:{stats:Numbers;profit:Numbers|null;yesterdayProfit:Numbers|null};territory:{stats:Numbers;results:BattleReport[]};duel?:Duel|null}
+export interface Detail extends Base {account:string;name:string;ownerId?:string;ownerName?:string;ownerNetwork?:Network;mode:string;modeText:string;jobs:Job[];farmControl:Farm;territoryControl:Territory;notificationControl:Notify;farm:{stats:Numbers;profit:Numbers|null;yesterdayProfit:Numbers|null};territory:{stats:Numbers;reportDay?:string;income?:LandIncome;results:BattleReport[]};duel?:Duel|null}
 export interface Sign {id:string;name:string;enabled:boolean;busy:boolean;ready:boolean;title:string;progress:string;signed:boolean;last:number;message:string;next:number}
 export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'lukeRaid'|'dungeon'|'furnace'|'network'|'logs'|'users'|'notify'
 export const me=ref<User>(),overview=shallowRef<Overview>(),detail=shallowRef<Detail>(),page=ref<Page>('overview'),selected=ref(''),online=ref(''),egress=ref<Network[]>([])
@@ -61,7 +65,7 @@ export const ask=async(title:string,label:string,secret=false,initial='',pattern
 }
 let session=0
 export function reset(){
- session++;me.value=undefined;overview.value=undefined;detail.value=undefined;selected.value='';page.value='overview';egress.value=[];online.value=''
+ session++;reportDay.value='';me.value=undefined;overview.value=undefined;detail.value=undefined;selected.value='';page.value='overview';egress.value=[];online.value=''
  ElMessageBox.close()
 }
 export async function request<T=unknown>(url:string,body?:unknown):Promise<T>{
@@ -73,11 +77,25 @@ export async function request<T=unknown>(url:string,body?:unknown):Promise<T>{
  if(!res.ok||!data||data.ok===false)throw Error(data?.error||'请求失败 HTTP '+res.status)
  return data as T
 }
+export const reportDay=ref('')
+async function status<T extends Base>(id:string,previous:T|undefined){
+ const params=new URLSearchParams()
+ if(id)params.set('account',id)
+ params.set('view',page.value)
+ if(id&&page.value==='territory'&&reportDay.value)params.set('reportDay',reportDay.value)
+ for(const [key,value] of Object.entries(previous?.tags||{}))params.set(key+'Tag',value)
+ const value=await request<T>('status?'+params)
+ for(const key of value.unchanged||[]){
+  if(!previous||previous.tags?.[key]!==value.tags?.[key])throw Error('数据版本不匹配，请刷新')
+  Object.assign(value,{[key]:previous[key as keyof T]})
+ }
+ return value
+}
 let rev=0
 export async function refresh(){
  const n=++rev,id=selected.value
  try{
-  const [all,d]=await Promise.all([request<Overview>('status'),id?request<Detail>('status'+query(id)).catch(e=>{if(message(e).includes('账号不存在'))return undefined;throw e}):undefined])
+  const [all,d]=await Promise.all([status<Overview>('',overview.value),id?status<Detail>(id,detail.value).catch(e=>{if(message(e).includes('账号不存在'))return undefined;throw e}):undefined])
   if(n!==rev||!me.value||id!==selected.value)return
   overview.value=all; detail.value=d; online.value=''
   if(id&&!all.accounts.some(a=>a.id===id))go('overview','')
@@ -86,7 +104,8 @@ export async function refresh(){
 export function go(next:Page,id=selected.value){
  if(next==='overview'||next==='dungeon'||next==='furnace'||next==='lukeRaid')id=''
  if(!id&&['farm','territory','network','notify'].includes(next))id=accounts.value[0]?.id||''
- if(id!==selected.value)detail.value=undefined
+ if(id!==selected.value||next!==page.value){detail.value=undefined;reportDay.value=''}
+ if(next!==page.value)overview.value=undefined
  page.value=next;selected.value=id
  if(me.value)sessionStorage.setItem('qpet-view-'+me.value.id,JSON.stringify([next,id]))
  void refresh()

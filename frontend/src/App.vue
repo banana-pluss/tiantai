@@ -3,7 +3,7 @@ import {ref,computed,onMounted,onBeforeUnmount,watch} from 'vue'
 import {LayoutDashboard,Sprout,Flag,CalendarCheck,Globe2,ScrollText,Users,ChevronDown,Menu,KeyRound,LogOut,RefreshCw,Plus,Trash2,UserRound,LockKeyhole,Server,ArrowRight,Bell,LogIn,House,PanelLeft,Sun} from 'lucide-vue-next'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import {ElMessage} from 'element-plus'
-import {me,preview,selected,accounts,detail,stats,current,page,online,init,request,reset,refresh,go,run,busy,ask,confirmAction,message,query,fmt,mode,type Page} from './core'
+import {me,overview,preview,selected,accounts,detail,stats,current,page,online,init,request,reset,refresh,go,run,busy,ask,confirmAction,message,query,fmt,mode,type Page} from './core'
 import Scenery from './Scenery.vue'
 import {theme} from './core'
 import {Castle,Layers,MountainSnow,Swords,Flame} from 'lucide-vue-next'
@@ -52,7 +52,12 @@ watch(theme,key=>{
 onMounted(async()=>{
  try{await init()}catch(e){if(!message(e).includes('unauthorized'))loginError.value=message(e)}
  finally{loading.value=false}
- timer=window.setInterval(()=>{if(me.value&&!document.hidden)refresh()},3000)
+ let pending=false
+ timer=window.setInterval(async()=>{
+  if(!me.value||document.hidden||pending)return
+  pending=true
+  try{await refresh()}finally{pending=false}
+ },3000)
 })
 onBeforeUnmount(()=>clearInterval(timer))
 watch(me,v=>{if(!v){modal.value=false;sidebar.value=false;form.value={name:'',username:'',password:''}}})
@@ -171,7 +176,7 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
      <Notifications v-else-if="page==='notify'&&detail" :key="selected" :data="detail"/>
      <Controls v-else-if="detail" :key="selected" :data="detail"/>
     </template>
-    <footer v-if="stats">天台 · PID {{stats.pid}} · 已运行 {{stats.uptimeSec}} 秒 <span>服务器时间 {{fmt(stats.serverTime)}}</span></footer>
+    <footer v-if="stats">天台{{overview?.version?' 本地版 v'+overview.version:''}} · PID {{stats.pid}} · 已运行 {{stats.uptimeSec}} 秒 <span>服务器时间 {{fmt(stats.serverTime)}}</span></footer>
    </template>
   </main>
  </div>

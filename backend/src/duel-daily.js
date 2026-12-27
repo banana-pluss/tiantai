@@ -85,6 +85,7 @@ export class DuelDaily {
     this.chain = Promise.resolve();
     this.evaluations = new Map();
     this.restoredVersions = new WeakMap();
+    this.displayRows = new WeakMap();
   }
 
   async init() {
@@ -185,7 +186,14 @@ export class DuelDaily {
     const today = this.dayKey(this.now());
     const record = this.#todayRecord(accountId, today);
     const version = engineVersion || this.restoredVersions.get(record) || "";
-    const rows = record ? Object.keys(record.enemies).map((id) => this.#row(record, id, version)) : [];
+    // A write replaces the account record, so unchanged polls can reuse its rows.
+    const cached = this.displayRows.get(record);
+    let rows = [];
+    if (record && cached?.version===version) rows=cached.rows;
+    else if (record) {
+      rows=Object.freeze(Object.keys(record.enemies).map(id=>Object.freeze(this.#row(record,id,version))));
+      this.displayRows.set(record,{version,rows});
+    }
     let status = "empty";
     if (!this.#configured()) status = "unconfigured";
     else if (rows.some((row) => row.state === "failed")) status = "attention";

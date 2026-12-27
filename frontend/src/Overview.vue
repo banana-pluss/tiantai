@@ -3,6 +3,7 @@ import {computed,ref,watch} from 'vue'
 import {Search,Plus,ChevronRight,UsersRound,CirclePlay,Leaf,Swords,Cat,Flame,Sun,CalendarDays,ArrowUpRight} from 'lucide-vue-next'
 import {accounts,go,me,mode,preview,stats,fmt,theme,overview,type Account} from './core'
 import {signState,useOverviewActivity} from './overviewActivity'
+import OverviewHealth from './OverviewHealth.vue'
 import AccountCard from './AccountCard.vue'
 import Scenery from './Scenery.vue'
 defineEmits<{open:[id?:string];remove:[id:string]}>()
@@ -63,6 +64,7 @@ function points(index:number){
  </section>
 </div>
 </div>
+<OverviewHealth/>
 <div class="raid-links">
  <button v-for="r in raids" :key="r.id" class="panel raid-link" :data-raid="r.id" @click="go(r.id,'')">
   <i :class="r.tone"><component :is="r.icon"/></i>

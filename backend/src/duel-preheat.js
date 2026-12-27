@@ -1,3 +1,5 @@
+import { availableParallelism } from "node:os";
+
 // Win-rate preheat service for territory (all seven maps, lottery and direct attack).
 //
 // Responsibilities:
@@ -97,6 +99,9 @@ export class DuelService {
     this.stopped = true;
     this.tickTimer = null;
     this.active = 0;
+    const memory = process.constrainedMemory?.();
+    this.workerCap = Math.max(1,Math.min(4, availableParallelism()-1,
+      memory ? Math.floor(memory/384/1024/1024) : 4));
     this.inflight = new Set();
     this.pausedAccounts = new Map();
     this.engineRetryAt = 0;
@@ -298,7 +303,8 @@ export class DuelService {
   async tick() {
     if (!this.enabled || this.stopped || !this.daily) return;
     if (this.#cooldownMs() > 0) { this.lastSummary = "限频冷却中，暂不预热"; return; }
-    if (this.engineRetryAt > this.now() || this.active >= Math.max(1, Number(this.cfg.maxWorkers) || 2)) return;
+    const limit=Math.min(this.workerCap,Math.max(1, Number(this.cfg.maxWorkers) || 2));
+    if (this.engineRetryAt > this.now() || this.active >= limit) return;
     let work;
     try { work = await this.#candidates(); }
     catch (error) { this.lastSummary = "读取候选失败：" + String(error?.message || error).slice(0, 120); return; }
@@ -308,7 +314,7 @@ export class DuelService {
     const canPrepare = this.#canPrepare();
     let started = 0;
     for (const item of work) {
-      if (this.stopped || this.active >= Math.max(1, Number(this.cfg.maxWorkers) || 2) || this.#cooldownMs() > 0) break;
+      if (this.stopped || this.active >= limit || this.#cooldownMs() > 0) break;
       const { accountId, enemyId, opensAt } = item;
       if (!this.enabledFor(accountId) || this.#paused(accountId)) continue;
       if (opensAt && now + leadMs < opensAt) continue;

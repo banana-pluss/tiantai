@@ -154,6 +154,10 @@ async function runTerritory({ enabled = true, filter = true, lottery = false } =
   assert(reads.every(([account]) => account === "acc1"));
   assert.equal(reads.length, enabled ? 5 : 0, "one lookup per eligible opponent");
   const expected = !enabled ? [1, 2, 3, 4, 6] : filter ? [3, 4, 1] : [3, 4, 1, 2, 6];
+  const skipped=runner.getStatus().skips;
+  assert.equal(skipped.rate,enabled&&filter?1:0);
+  assert.equal(skipped.missing,enabled&&filter?1:0);
+  assert.equal(skipped.contribution,1);
   const endpoint = lottery ? "/qpet/territory/register" : "/qpet/territory/prepare";
   assert.deepEqual(writes, expected.map(id => ["POST", endpoint, id]));
 }

@@ -31,6 +31,14 @@ const status=computed(()=>{
  }
  return summary||'等待下一次巡检'
 })
+const income=computed(()=>props.data.territory.income)
+const hourly=computed(()=>held.value&&plots.value.some(p=>p.perHour!=null)?plots.value.reduce((n,p)=>n+(p.perHour??0),0):null)
+const skipped=computed(()=>props.job?.detail?.skips)
+const skipNames={contribution:'贡献不足',rate:'胜率不足',missing:'胜率未知',stamina:'体力不足',cooldown:'地块冷却',budget:'写入受限'}
+const duration=computed(()=>{
+ const minutes=Math.floor((income.value?.heldMs||0)/60000)
+ return minutes>=60?Math.floor(minutes/60)+' 时 '+minutes%60+' 分':minutes+' 分'
+})
 const metrics=computed(()=>{
  const stats=props.data.territory.stats
  const detail=props.job?.detail
@@ -75,6 +83,16 @@ const clock=(at:number)=>new Date(at).toLocaleTimeString('zh-CN',{timeZone:'Asia
  <div class="totals">
   <div v-for="m in metrics" :key="m.title"><span><component :is="m.icon"/>{{m.title}}</span><b>{{m.value}}</b></div>
  </div>
+ <div v-if="income" class="income">
+  <span>今日估算贡献 <b>{{income.earned.toLocaleString('zh-CN')}}{{income.partial?'（部分）':''}}</b></span>
+  <span>占领时长 <b>{{duration}}</b></span>
+  <span>每小时贡献 <b>{{hourly??(holdings&&!stale&&!held?0:'—')}}{{held&&plots.some(p=>p.perHour==null)&&hourly!=null?'（部分）':''}}</b></span>
+  <small>仅累计同一地块连续两次确认持有的时段，重叠时长只计一次。</small>
+ </div>
+ <div v-if="income?.lastLoss" class="loss">上次发现地盘丢失 · {{income.lastLoss.places.join('、')}} · {{fmt(income.lastLoss.at)}}</div>
+ <div v-if="skipped" class="skip"><b>最近一轮跳过 · {{clock(skipped.at)}}</b>
+  <span v-for="(name,k) in skipNames" :key="k" :class="{highlight:skipped[k]}">{{name}} {{skipped[k]}}</span>
+ </div>
  <div v-if="accounts.length>1" class="holders">
   <button class="link" :aria-expanded="expanded" @click="expanded=!expanded">{{expanded?'收起总览':'多账号总览'}} · {{accounts.length}}</button>
   <small v-if="owners.length&&!expanded">已占领账号 · {{owners.length}}</small>
@@ -115,6 +133,12 @@ const clock=(at:number)=>new Date(at).toLocaleTimeString('zh-CN',{timeZone:'Asia
 .totals span{color:var(--soft);font-size:13px}
 .totals b{display:block;font-size:22px;margin-top:5px;line-height:1.15}
 .totals svg,.totals>div:first-child b{color:var(--brand)}
+.income,.skip,.loss{display:flex;flex-wrap:wrap;align-items:center;gap:9px 20px;margin-top:14px;font-size:13px;color:var(--soft)}
+.income{border-top:1px solid var(--line);padding-top:14px}
+.income b{color:var(--ink);font-size:15px;margin-left:4px}
+.income small{font-size:12px}
+.skip{gap:6px 10px;font-size:12px}
+.highlight,.loss{color:var(--brand);overflow-wrap:anywhere}
 .holders{gap:14px;min-width:0;margin-top:18px;border-top:1px solid var(--line);padding-top:15px}
 .holders small,.holders>.link{flex:none}
 .holders :deep(.copy-launch){margin-left:auto}

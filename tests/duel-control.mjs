@@ -73,6 +73,17 @@ test("account-specific preheat, permissions and fractional territory settings su
     await stop();
     await start();
     const a = await api("status?account=a"), b = await api("status?account=b");
+    const first=await api("status?account=a&view=territory");
+    assert.ok(first.duel && first.tags.duel);
+    assert.equal(first.notificationControl,null);
+    const again=await api("status?account=a&view=territory&duelTag="+first.tags.duel);
+    assert.equal(again.duel,undefined);
+    assert.ok(again.unchanged.includes("duel"));
+    const logs=await api("status?account=a&view=logs");
+    assert.equal(logs.duel,null);
+    assert.equal(logs.farmControl,undefined);
+    assert.equal((await api("status?view=logs")).accounts.length,2);
+    await api("status?account=c&view=territory&reportDay=2026-12-26",undefined,404);
     assert.equal(a.duel.enabled, false);
     assert.equal(a.duel.leadMinutes, 0);
     assert.equal(b.duel.enabled, true);
