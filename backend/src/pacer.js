@@ -1,4 +1,4 @@
-// 同一出口的账号和任务共用读间隔、滚动写入额度和官网限流冷却。
+// 同出口共用官网限流冷却。爬塔独立并行，其余限速任务还共用读间隔和滚动写入额度。
 import { sleep } from "./utils.js";
 import { parseProxy } from "./net-client.js";
 
@@ -65,7 +65,6 @@ export class Pacer {
     this.cooldownStartMs = Math.max(1000, Number(cooldownStartMs) || 5000);
     this.cooldownMaxMs = Math.max(this.cooldownStartMs, Number(cooldownMaxMs) || 60000);
     this.lastReadAt = -Infinity;
-    this.readTail = -Infinity;
     this.readChain = Promise.resolve();
     this.writeStamps = [];
     this.hits = 0;
@@ -73,17 +72,11 @@ export class Pacer {
   }
 
   /** 先占用读闸门（按调用方自己的间隔），再执行 task */
-  async paced(gapMs, task, onWait) {
+  async paced(gapMs, task) {
     const gap = Math.max(0, Number.isFinite(Number(gapMs)) ? Number(gapMs) : this.readGapMs);
-    const ts = this.now();
-    this.readTail = Math.max(ts, Math.max(this.lastReadAt, this.readTail) + gap);
-    if (this.readTail > ts) onWait?.(this.readTail - ts);
     const turn = this.readChain.then(async () => {
       const wait = this.lastReadAt + gap - this.now();
-      if (wait > 0) {
-        onWait?.(wait);
-        await sleep(wait);
-      }
+      if (wait > 0) await sleep(wait);
       this.lastReadAt = this.now();
     });
     this.readChain = turn.catch(() => {});
@@ -128,10 +121,16 @@ export class Pacer {
     return Math.max(0, this.cooldownUntil - this.now());
   }
 
-  noteRateLimit(retryAfterMs = 0) {
+  noteRateLimit(retryAfterMs = 0, { concurrent = false } = {}) {
+    const requested = Number.isFinite(retryAfterMs) ? retryAfterMs : 0;
+    // Several already in-flight requests may report the same 429. Keep
+    // the longest Retry-After without counting each as a new retry round.
+    if (concurrent && this.leftMs() > 0) {
+      this.cooldownUntil = Math.max(this.cooldownUntil, this.now() + requested);
+      return this.leftMs();
+    }
     this.hits += 1;
     const wait = Math.min(this.cooldownMaxMs, this.cooldownStartMs * (2 ** Math.min(this.hits - 1, 6)));
-    const requested = Number.isFinite(retryAfterMs) ? retryAfterMs : 0;
     this.cooldownUntil = Math.max(this.cooldownUntil, this.now() + Math.max(wait, requested));
     return this.leftMs();
   }

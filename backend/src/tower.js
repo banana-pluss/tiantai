@@ -96,9 +96,7 @@ function writeRequest(kind,pending,wireId){
 export function towerService(accounts,users,pacers,{now=Date.now,timer=true,
     blocked=()=>false,reserve=()=>null}={}){
   const busy=new Set(),backoff=new WeakMap();
-  const workers=new Map(),readWait=new WeakMap(),lastTurn=new WeakMap();
-  const workersPerExit=2;
-  let stopped=false,turn=0;
+  let stopped=false;
   function saved(a){
     // Never opt a player into climbing or using items from a classic floor schedule.
     const state=a.store.get("climbTower");
@@ -124,49 +122,37 @@ export function towerService(accounts,users,pacers,{now=Date.now,timer=true,
     }
     return due?Math.max(due,s.retryAt||0,backoff.get(a)||0):0;
   }
-  function atCapacity(pacer,quota,readOnly){
-    const running=workers.get(pacer)||0;
-    return running>=workersPerExit||(!readOnly&&running>=quota.remaining);
-  }
-  function waiting(a,s,ts,next,pacer,quota){
-    if(busy.has(a)){
-      const until=readWait.get(a);
-      return until>ts?{reason:"同出口查询间隔",until}:null;
-    }
-    if(!next&&!(s.manualUntil>ts))return null;
+  function waiting(a,s,ts,next,pacer){
+    if(busy.has(a))return null;
+    const cooldown=pacer.leftMs();
+    if(cooldown>0&&ts+cooldown>=next)
+      return {reason:"官网限制了该出口的请求频率",until:ts+cooldown};
+    if(!next)return null;
     if(next>ts){
       if(next===backoff.get(a))return {reason:"存储异常，等待重试",until:next};
       if(next===s.retryAt)return {reason:s.retryReason||"等待重试",until:next};
       if(s.pending)return {reason:"等待核对官网进度",until:next};
       if(!active(s,chinaDateKey(ts)))return {reason:"等待每日开局",until:next};
     }
-    const block=next&&blocked(a);
+    const block=blocked(a);
     if(block)return {reason:typeof block==="string"?block:"该账号正在执行其他战斗",until:0};
-    // Checking an interrupted submission does not require a write slot.
-    const cooldown=pacer.leftMs();
-    if(cooldown>0&&(s.pending||quota.reason==="cooldown")&&ts+cooldown>=next)
-      return {reason:"官网限制了该出口的请求频率",until:ts+cooldown};
-    if(!s.pending&&quota.reason==="quota"&&ts+quota.waitMs>=next)
-      return {reason:"同出口写入额度已用完",until:ts+quota.waitMs};
     if(next>ts){
       const reason=s.extraDay?"等待追加开局":s.run?.state==="cooldown"?"楼层冷却":"等待下一步";
       return {reason,until:next};
     }
-    if(!s.pending&&quota.reason==="reserved")return {reason:"同出口额度已被其他任务预留",until:0};
-    if(next&&atCapacity(pacer,quota,!!s.pending))return {reason:"同出口账号排队中",until:0};
     return null;
   }
   function view(a){
     const ts=now(),s=saved(a),day=chinaDateKey(ts),today=s.day===day;
     const due=dueAt(a,s,ts),pending=s.pending,managed=active(s,day)&&!pending;
-    const pacer=pacerFor(pacers,a),quota=pacer.writeStatus();
-    const wait=waiting(a,s,ts,due,pacer,quota);
+    const pacer=pacerFor(pacers,a);
+    const wait=waiting(a,s,ts,due,pacer);
     const next=due?Math.max(due,wait?.until||0):0;
     let message=s.message||"尚未查询";
     if(pending&&!busy.has(a))message=pending.checkAt?"正在自动核对上次操作，暂不重复提交":"上次爬塔操作未确认，请核对官网";
     else if(!today&&s.day&&!managed)message="今日尚未查询";
     return {id:a.id,name:a.name,ready:available(a),busy:busy.has(a),enabled:s.enabled,time:s.time,managed,
-      serverTime:ts,exitLabel:pacer.exitLabel,quota:{limit:quota.limit,remaining:quota.remaining},wait,
+      serverTime:ts,exitLabel:pacer.exitLabel,wait,
       free:today?(s.autoToken?s.remaining:s.free)??null:null,maxFloor:s.maxFloor??null,autoToken:!!s.autoToken,pills:s.pills??null,
       tokenCount:s.tokenCount??null,tokenUsed:today?s.tokenUsed??null:null,tokenDailyMax:s.tokenDailyMax??null,
       run:s.run??null,latest:s.latest??null,last:s.last||0,next,message,
@@ -235,18 +221,16 @@ export function towerService(accounts,users,pacers,{now=Date.now,timer=true,
     const identity=a.username,api=a.api,pacer=pacerFor(pacers,a);
     const sameExit=()=>pacerFor(pacers,a)===pacer;
     const valid=()=>available(a)&&a.username===identity&&a.api===api&&sameExit();
-    const canSubmit=()=>valid()&&chinaDateKey(now())===today&&!stopped&&!service.paused&&!blocked(a)&&pacer.canWrite();
+    const canSubmit=()=>valid()&&chinaDateKey(now())===today&&!stopped&&!service.paused&&!blocked(a)&&pacer.leftMs()===0;
     let release,submitted=false,stage="查询爬塔";
     async function read(path,label){
-      return pacer.paced(pacer.readGapMs,async()=>{
-        readWait.delete(a);
-        check(valid()&&!stopped&&!service.paused,"账号已变化或服务暂停");
-        // Another account may receive a 429 while this query waits its turn.
-        if(pacer.leftMs()>0)throw new ExitCooling("官网限流，当前出口正在冷却");
-        const reply=await api.get(path,{},{label,retries:0,timeoutMs:10000});
-        check(valid(),"账号已变化");
-        return reply;
-      },ms=>readWait.set(a,now()+ms));
+      check(valid()&&!stopped&&!service.paused,"账号已变化或服务暂停");
+      // Climbs share the website cooldown, but never join the local read
+      // queue or consume the write budget of the other tasks on this exit.
+      if(pacer.leftMs()>0)throw new ExitCooling("官网限流，当前出口正在冷却");
+      const reply=await api.get(path,{},{label,retries:0,timeoutMs:10000});
+      check(valid(),"账号已变化");
+      return reply;
     }
     const status=async()=>statusData(await read(root+"/status","查询爬塔进度"),now());
     busy.add(a);
@@ -276,7 +260,7 @@ export function towerService(accounts,users,pacers,{now=Date.now,timer=true,
         const state=await status();
         const {snapshot,wait,wireId,locked}=state;
         const {run,free}=snapshot;
-        const record=(message,patch={})=>save(a,{...snapshot,retryAt:0,retryReason:"",manualUntil:0,message,...patch});
+        const record=(message,patch={})=>save(a,{...snapshot,retryAt:0,retryReason:"",message,...patch});
         if(action==="resolve"){
           const p=before.pending,patch={...detach(today),pending:null,enabled:false};
           if(p.action==="start")patch[p.bonus?"bonusDay":"startedDay"]=chinaDateKey(p.at);
@@ -303,7 +287,8 @@ export function towerService(accounts,users,pacers,{now=Date.now,timer=true,
             snapshot.pills=pillCount(await read("/qpet/inventory","查询还魂丹"));
           }catch(error){
             if(!valid())throw error;
-            if(isRateLimitError(error))pacer.noteRateLimit(error.retryAfterMs);
+            if(error instanceof ExitCooling)throw error;
+            if(isRateLimitError(error))pacer.noteRateLimit(error.retryAfterMs,{concurrent:true});
             snapshot.pills=null;
           }
           if(tracking&&(defeated||run.auto||before.resumeNeeded)){
@@ -366,7 +351,7 @@ export function towerService(accounts,users,pacers,{now=Date.now,timer=true,
 
         const defer=()=>record(kind==="pause"?"天台已暂停，官网暂停未提交":
           action==="run"?"尚未提交，请稍后再试":"尚未提交，将自动重试",
-          {pending:null,manualUntil:action==="run"?now()+Math.max(minute,pacer.leftMs()):0,retryAt:pacer.canWrite()?now()+1000:0});
+          {pending:null,retryAt:0});
         if(!canSubmit())return await defer();
         const pending={id:randomUUID(),at:now(),action:kind,floor:run?.floor??null,runId:run?.id,
           revives:run?.reviveRemaining,used:snapshot.tokenUsed,bonus,
@@ -388,7 +373,6 @@ export function towerService(accounts,users,pacers,{now=Date.now,timer=true,
         release=reserve(a);
         stage=labels[kind];
         const [path,body]=writeRequest(kind,pending,wireId);
-        pacer.takeWrite();
         submitted=true;
         const reply=await api.post(path,body,{label:stage,retries:0,timeoutMs:10000});
         check(valid()&&reply?.success===true,"官网未确认操作");
@@ -473,14 +457,14 @@ export function towerService(accounts,users,pacers,{now=Date.now,timer=true,
           return;
         }
         const limited=isRateLimitError(error);
-        if(limited)pacer.noteRateLimit(error.retryAfterMs);
+        const cooldown=limited?pacer.noteRateLimit(error.retryAfterMs,{concurrent:true}):0;
         const checkLogin=error.status===401||error.status===403||isSecurityVerificationError(error);
         const pending=submitted?saved(a).pending:before.pending??null;
         const message=(action==="pause"?"天台已暂停，":"")+stage+"失败，"+(pending?
           (pending.checkAt?"稍后自动核对进度":"请核对官网，本次不会自动重试"):
           checkLogin?"请在官网验证或续登":limited?"网站限流，稍后再试":"请检查进度和登录状态");
         const changed=!sameExit()&&!submitted;
-        const delay=changed?1000:checkLogin?60*minute:limited?minute:pending?.checkAt?5000:active(before,today)?15000:10*minute;
+        const delay=changed?1000:checkLogin?60*minute:limited?cooldown:pending?.checkAt?5000:active(before,today)?15000:10*minute;
         const retryAt=now()+Math.max(delay,Number(error.retryAfterMs)||0);
         const retryReason=changed?"已切换出口，等待重新查询":checkLogin?"等待登录验证":limited?"官网限流，等待重试":
           pending?"等待核对官网进度":"请求失败，等待重试";
@@ -490,38 +474,25 @@ export function towerService(accounts,users,pacers,{now=Date.now,timer=true,
       }
     }finally{
       release?.();
-      readWait.delete(a);
       busy.delete(a);
     }
   }
-  async function dispatch(target,pacer){
-    workers.set(pacer,(workers.get(pacer)||0)+1);
-    lastTurn.set(target,++turn);
+  async function dispatch(target){
     try{await operate(target,"auto");}
     catch{
       backoff.set(target,now()+10*minute);
       target.logger.warn("tower","自动爬塔暂停，请检查账号状态及存储");
-    }finally{
-      const left=workers.get(pacer)-1;
-      if(left)workers.set(pacer,left);
-      else workers.delete(pacer);
     }
   }
   async function tick(){
     if(stopped||service.paused)return;
-    const ts=now(),due=[],jobs=[];
+    // Start every due account before awaiting any of them. The timer may
+    // tick again while a slow request is pending, protected by busy per account.
+    const ts=now(),jobs=[];
     for(const a of accounts){
       if(busy.has(a)||blocked(a))continue;
-      const s=saved(a),at=dueAt(a,s,ts);
-      if(at&&at<=ts)due.push({a,priority:Math.max(at,s.last||0),readOnly:!!s.pending});
-    }
-    // A slow exit must not delay the next tick on other exits. Dispatch
-    // the oldest eligible accounts first and leave queued accounts editable.
-    due.sort((x,y)=>x.priority-y.priority||(lastTurn.get(x.a)||0)-(lastTurn.get(y.a)||0));
-    for(const {a,readOnly} of due){
-      const pacer=pacerFor(pacers,a);
-      if(pacer.leftMs()>0||atCapacity(pacer,pacer.writeStatus(),readOnly))continue;
-      jobs.push(dispatch(a,pacer));
+      const at=dueAt(a,saved(a),ts);
+      if(at&&at<=ts&&pacerFor(pacers,a).leftMs()===0)jobs.push(dispatch(a));
     }
     await Promise.all(jobs);
   }

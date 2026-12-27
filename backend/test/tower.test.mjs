@@ -91,7 +91,7 @@ function mock(options={}){
       }
     }
   };
-  const pacer=new Pacer({readGapMs:0,maxWritesPerMinute:options.budget??100});
+  const pacer=new Pacer({readGapMs:0,maxWritesPerMinute:options.budget??100,now:()=>clock});
   const create=()=>towerService([a],{findById:()=>owner},pacer,{now:()=>clock,timer:false,
     blocked:options.blocked,reserve:options.reserve});
   const service=create();
@@ -100,6 +100,60 @@ function mock(options={}){
     advance:ms=>clock+=ms,view:()=>service.view(a),set:(patch={})=>op("configure",{...plan,...patch}),
     tick:(ms=0)=>{clock+=ms;return service.tick();}};
 }
+
+for(const manual of [true,false])
+test((manual?"manual":"scheduled")+" climbing ignores the local write cap for opening, pausing and resuming",async()=>{
+  const f=mock({budget:1});
+  f.pacer.takeWrite();
+  if(manual)await f.op("run",start);
+  else{
+    await f.set();
+    await f.tick();
+  }
+  const current={confirm:true,runId:"r1"};
+  await f.op("pause",current);
+  await f.op("run",current);
+  await f.tick(1000);
+  assert.deepEqual(f.writes,[opening,[root+"/run/auto",{auto:false}],
+    [root+"/run/auto",{auto:true}],[root+"/run/advance",{runId:"r1",floor:51}]]);
+  assert.equal(f.view().enabled,!manual);
+  assert.equal(f.pacer.canWrite(),false);
+  f.advance(59000);
+  assert.equal(f.pacer.canWrite(),true);
+});
+
+test("manual start respects the website cooldown without consuming a free attempt",async()=>{
+  const f=mock();
+  f.pacer.noteRateLimit(12000);
+  await assert.rejects(f.op("run",start),/官网|冷却|限流/);
+  assert.equal(f.reads.length,0);
+  assert.equal(f.writes.length,0);
+  assert.equal(f.pacer.hits,1);
+  f.advance(12000);
+  await f.op("run",start);
+  assert.deepEqual(f.writes,[opening]);
+});
+
+test("a rate-limited floor write waits for the server and reconciles before continuing",async()=>{
+  const f=mock({advance:({run})=>{
+    const floor=run.floor++;
+    if(floor===51)throw Object.assign(Error("rate limit"),{status:429,retryAfterMs:17000});
+    return ok({run,won:true,floor});
+  }});
+  await f.op("run",start);
+  await f.tick(1000);
+  assert.equal(f.view().pending.action,"advance");
+  assert.equal(f.pacer.leftMs(),17000);
+  const reads=f.reads.length;
+  await f.tick(16999);
+  assert.equal(f.reads.length,reads);
+  await f.tick(1);
+  assert.equal(f.view().pending,null);
+  assert.equal(f.view().run.floor,52);
+  assert.equal(f.writes.length,2);
+  await f.tick(1000);
+  assert.deepEqual(f.writes.slice(1).map(([,body])=>body.floor),[51,52]);
+});
 
 test("daily climb checks Beijing time, starts at 51 and advances without spending another attempt",async()=>{
   const f=mock();
@@ -650,11 +704,10 @@ for(const [name,patch,options] of [
   ["classic gate not met",s=>s.maxFloor=49],
   ["explicitly locked account",s=>s.unlocked=false],
   ["unrecognized run",s=>s.run={runId:null,floor:51}],
-  ["exhausted global budget",(_,p)=>p.takeWrite(),{budget:1}],
   ["storage failure before opening",()=>{},{failSave:s=>!!s.pending}]
 ])test("climb refuses to submit with "+name,async()=>{
   const f=mock(options);
-  patch(f.server,f.pacer);
+  patch(f.server);
   await f.set();
   await f.tick();
   assert.equal(f.writes.length,0);

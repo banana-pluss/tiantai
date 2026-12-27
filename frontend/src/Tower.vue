@@ -8,7 +8,7 @@ import {accounts,busy,confirmAction,fmt,preview,query,request,run} from './core'
 type TowerRow={
  id:string;name:string;enabled:boolean;ready:boolean;busy:boolean;time:string;managed:boolean
  free:number|null;maxFloor:number|null;last:number;next:number;message:string
- serverTime:number;exitLabel:string;quota:{limit:number;remaining:number}
+ serverTime:number;exitLabel:string
  wait:{reason:string;until:number}|null
  autoToken:boolean;tokenCount:number|null;tokenUsed:number|null;tokenDailyMax:number|null;pills:number|null
  run:{id:string;floor:number;state:string;auto:boolean;score:number|null;reviveCost:number|null;reviveRemaining:number|null}|null
@@ -35,7 +35,7 @@ watch(rows,list=>{
 const timer=window.setInterval(updateClock,1000)
 function countdown(until:number){
  const seconds=Math.ceil((until-serverNow.value)/1000)
- return seconds>0?'剩 '+seconds+' 秒':'等待调度'
+ return seconds>0?'剩 '+seconds+' 秒':'即将更新'
 }
 const dialog=ref(false),draft=ref({id:'',time:'08:00',enabled:false})
 const editing=computed(()=>rows.value.find(r=>r.id===draft.value.id))
@@ -86,7 +86,7 @@ function act(r:TowerRow,action:Action){
   <el-button @click="load" aria-label="刷新列表"><RefreshCw/><span>刷新列表</span></el-button>
  </div>
  <p class="hint">经典挑战通关第 50 层后，可从第 51 层开始普通爬塔。{{reviveRule}}<br/>
-  不同网络出口可并行爬塔，同一出口共用每 60 秒的写入额度。点「查进度」查看道具，自动用符默认关闭。<a class="link" :href="official" target="_blank" rel="noopener noreferrer">官网爬塔<ExternalLink/></a></p>
+  所有托管账号均可同时爬塔。官网限流时，同一出口的账号会暂停，冷却后自动继续。点「查进度」查看道具，自动用符默认关闭。<a class="link" :href="official" target="_blank" rel="noopener noreferrer">官网爬塔<ExternalLink/></a></p>
  <div v-if="error" class="warning">{{error}}</div>
  <div class="scroll" v-if="rows.length">
   <table>
@@ -95,7 +95,6 @@ function act(r:TowerRow,action:Action){
     <td class="account">
      <b>{{r.name}}</b><small>{{r.id}} {{accounts.find(a=>a.id===r.id)?.ownerName}}</small>
      <small v-if="r.exitLabel">{{r.exitLabel}}</small>
-     <small v-if="r.quota" class="quota">可用写入 {{r.quota.remaining}} / {{r.quota.limit}} 次</small>
     </td>
     <td class="plan">
      <span>{{r.enabled?'每天 '+r.time:'未开启'}}</span>
@@ -175,8 +174,7 @@ th,td{padding-inline:8px}
 .report{min-width:160px;max-width:280px}
 .report small{max-width:none}
 .wait{display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap;font-size:13px}
-.wait b{color:var(--brand);white-space:nowrap}
-.quota,.wait b{font-variant-numeric:tabular-nums}
+.wait b{color:var(--brand);white-space:nowrap;font-variant-numeric:tabular-nums}
 .items small,.record small,.progress small{white-space:nowrap}
 .token{display:flex;align-items:center;flex-direction:row;gap:6px;margin-top:4px;cursor:pointer}
 .controls,.setting{display:flex;align-items:center;gap:10px}

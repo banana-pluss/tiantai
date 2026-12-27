@@ -53,7 +53,7 @@ function waitFor(row,until){
   return row.wait.reason;
 }
 
-test("the active network determines the shared budget without exposing connection details",()=>{
+test("the active network determines the shared website cooldown without exposing connection details",()=>{
   const f=fixture([{},undefined,proxy,otherLogin,bound,{bindIp:"192.0.2.2"}]);
   assert.equal(f.pacer(0),f.pacer(1));
   assert.equal(f.pacer(2),f.pacer(3));
@@ -104,120 +104,134 @@ test("a stalled exit does not serialize other exits or permit a second job for t
   assert.equal(f.service.busy.size,0);
 });
 
-test("two jobs may share an exit and the free worker picks older queued accounts first",async()=>{
-  let releaseFirst,releaseSecond;
-  const first=new Promise(resolve=>{releaseFirst=resolve;});
-  const second=new Promise(resolve=>{releaseSecond=resolve;});
-  const f=fixture([proxy,otherLogin,proxy,otherLogin,proxy],{
-    onRead:i=>i===0?first:i===1?second:undefined
-  });
+test("all twelve accounts on one exit can start while their status requests are still in flight",async()=>{
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const f=fixture(Array.from({length:12},(_,i)=>i%2?proxy:otherLogin),{onRead:()=>gate});
+  const pacer=f.pacer(0);
+  // No requests should touch the shared timeline for unrelated tasks.
+  pacer.paced=()=>{throw Error("unexpected shared read queue");};
   const batch=f.tick();
   try{
     await nextTurn();
-    assert.deepEqual(f.reads,[0,1]);
-    assert.equal(f.service.busy.size,2);
-    assert.equal(f.view(2).busy,false);
-    waitFor(f.view(2),0);
+    assert.equal(f.service.busy.size,12);
+    assert.equal(new Set(f.reads).size,12);
+    assert.equal(f.writes.length,0);
     await f.tick(1000);
-    assert.equal(f.reads.length,2);
-    releaseSecond();
-    await nextTurn();
-    assert.deepEqual(f.writes,[1]);
-    assert.equal(f.view(0).busy,true);
-    for(let n=0;n<3;n++)await f.tick(1000);
-    assert.deepEqual([...f.writes].sort(),[1,2,3,4]);
+    assert.equal(f.reads.length,12);
   }finally{
-    releaseFirst();
-    releaseSecond();
+    release();
     await batch;
   }
-  assert.deepEqual(f.runs.map(run=>run.floor),[52,52,52,52,52]);
+  assert.equal(f.writes.length,12);
+  assert.equal(new Set(f.writes).size,12);
+  assert.ok(f.runs.every(run=>run.floor===52));
   assert.equal(f.service.busy.size,0);
+  assert.ok(pacer.canWrite(8));
 });
 
-test("a single available write cannot be spent twice across simultaneous operations",async()=>{
-  const f=fixture([proxy,otherLogin],{limit:1});
-  await Promise.all(f.accounts.map(a=>f.service.operate(a,"auto")));
-  assert.equal(f.writes.length,1);
-  assert.equal(f.view(0).quota.remaining,0);
-  assert.equal(f.view(1).quota.remaining,0);
-  assert.ok(f.accounts.every(a=>!f.service.view(a).pending));
-});
-
-test("accounts sharing a constrained exit get turns instead of starving behind the first account",async()=>{
-  const f=fixture([{},{},{}],{limit:1});
-  await Promise.all([f.tick(),f.tick()]);
-  assert.equal(f.writes.length,1);
-  for(let window=1;window<=2;window++){
-    await f.tick(59999);
-    assert.equal(f.writes.length,window);
-    await f.tick(1);
-    assert.equal(f.writes.length,window+1);
+test("a slow account on the same exit cannot delay another account's next floor",async()=>{
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const f=fixture([proxy,otherLogin,proxy,otherLogin],{onRead:i=>i===0?gate:undefined});
+  const batch=f.tick();
+  try{
+    await nextTurn();
+    assert.deepEqual(f.runs.map(run=>run.floor),[51,52,52,52]);
+    await f.tick(1000);
+    assert.deepEqual(f.runs.map(run=>run.floor),[51,53,53,53]);
+    assert.equal(f.reads.filter(i=>i===0).length,1);
+    await assert.rejects(f.service.operate(f.accounts[0],"refresh"));
+  }finally{
+    release();
+    await batch;
   }
-  assert.equal(new Set(f.writes).size,3);
+  assert.deepEqual(f.runs.map(run=>run.floor),[52,53,53,53]);
 });
 
-test("equal deadlines on a shared exit do not favor the first account over many rounds",async()=>{
-  const f=fixture([{},{},{}],{limit:40});
-  for(let i=0;i<12;i++)await f.tick(1000);
-  assert.equal(f.writes.length,24);
-  assert.deepEqual(f.runs.map(run=>run.floor),[59,59,59]);
-});
-
-test("a shared rolling minute shows the exact first release time and leaves other exits usable",async()=>{
-  const f=fixture([proxy,otherLogin,{}],{limit:2});
+test("exhausting the shared write allowance does not block climbing or cause duplicate submissions",async()=>{
+  const f=fixture([proxy,otherLogin,{}],{limit:1});
   f.pacer(0).takeWrite();
-  await f.tick(20000);
-  assert.equal(f.writes.filter(i=>i!==2).length,1);
-  assert.ok(f.writes.includes(2));
-  await f.tick(1000);
-  for(const i of [0,1]){
-    const row=f.view(i);
-    assert.equal(row.serverTime,start+21000);
-    assert.equal(row.quota.limit,2);
-    assert.equal(row.quota.remaining,0);
-    waitFor(row,start+60000);
-  }
-  await f.tick(38999);
-  assert.equal(f.writes.filter(i=>i!==2).length,1);
-  await f.tick(1);
-  assert.equal(f.writes.filter(i=>i!==2).length,2);
-  await f.tick(1000);
-  waitFor(f.view(0),start+80000);
+  assert.equal(f.pacer(1).canWrite(),false);
+  assert.equal(f.view(0).wait,null);
+  assert.ok(!("quota" in f.view(0)));
+  await Promise.all([f.tick(),f.tick()]);
+  assert.equal(f.writes.length,3);
+  assert.equal(new Set(f.writes).size,3);
+  for(let i=0;i<12;i++)await f.tick(1000);
+  assert.deepEqual(f.runs.map(run=>run.floor),[64,64,64]);
+  assert.equal(f.view(0).serverTime,start+12000);
+  assert.equal(f.pacer(1).canWrite(),false);
+  assert.equal(f.pacer(2).canWrite(),true);
 });
 
-test("a rate-limit cooldown can be distinguished from exhausted writes on another exit",async()=>{
+test("a rate-limit cooldown applies to every account sharing that exit, independently of write quotas",async()=>{
   const f=fixture([proxy,otherLogin,{},bound],{limit:1});
   f.pacer(0).noteRateLimit();
   f.pacer(2).takeWrite();
-  const reason=waitFor(f.view(1),start+5000);
-  assert.notEqual(reason,waitFor(f.view(2),start+60000));
+  waitFor(f.view(1),start+5000);
+  assert.equal(f.view(2).wait,null);
   await f.tick();
-  assert.deepEqual(f.writes,[3]);
+  assert.deepEqual([...f.writes].sort(),[2,3]);
   await f.tick(4999);
-  assert.deepEqual(f.writes,[3]);
+  assert.ok(f.reads.every(i=>i>=2));
   await f.tick(1);
-  assert.equal(f.writes.length,2);
-  assert.ok([0,1].includes(f.writes[1]));
+  assert.deepEqual(f.runs.map(run=>run.floor),[52,52,53,53]);
 });
 
-test("a website error delays that account while a different route advances",async()=>{
-  const f=fixture([proxy,{}],{onRead:i=>{
-    if(i===0)throw Object.assign(Error("rate limit"),{status:429,retryAfterMs:90000});
+for(const retryAfterMs of [0,90000])
+test("HTTP 429 blocks the exit until its deadline and other exits keep climbing, retryAfterMs="+retryAfterMs,async()=>{
+  let limited=true;
+  const f=fixture([proxy,otherLogin,{}],{onRead:i=>{
+    if(i===0&&limited)throw Object.assign(Error("rate limit"),{status:429,retryAfterMs});
+  }});
+  // Hold the second account until after the first reports the website error.
+  f.blocked.add(f.accounts[1]);
+  await f.tick();
+  f.blocked.clear();
+  limited=false;
+  const delay=retryAfterMs||5000;
+  assert.deepEqual(f.writes,[2]);
+  for(const i of [0,1])waitFor(f.view(i),start+delay);
+  await f.tick(delay-1);
+  assert.deepEqual(f.writes,[2,2]);
+  assert.equal(f.pacer(1).hits,1);
+  await f.tick(1);
+  assert.deepEqual(f.runs.map(run=>run.floor),[52,52,53]);
+});
+
+test("concurrent 429s use the longest Retry-After and back off once per round",async()=>{
+  let round=1;
+  const f=fixture(Array(12).fill(proxy),{onRead:i=>{
+    if(round<=2)throw Object.assign(Error("rate limit"),{status:429,retryAfterMs:round===1&&i===4?12000:0});
   }});
   await f.tick();
-  assert.deepEqual(f.writes,[1]);
-  waitFor(f.view(0),start+90000);
-  await f.tick(1000);
-  assert.deepEqual(f.writes,[1,1]);
+  assert.equal(f.reads.length,12);
+  assert.equal(f.pacer(0).hits,1);
+  for(let i=0;i<12;i++)waitFor(f.view(i),start+12000);
+  round++;
+  await f.tick(11999);
+  assert.equal(f.reads.length,12);
+  await f.tick(1);
+  assert.equal(f.pacer(0).hits,2);
+  assert.equal(f.reads.length,24);
+  for(let i=0;i<12;i++)waitFor(f.view(i),start+22000);
+  round++;
+  await f.tick(9999);
+  assert.deepEqual(f.writes,[]);
+  await f.tick(1);
+  assert.equal(new Set(f.writes).size,12);
 });
 
-test("a new cooldown stops queued reads on that exit without extending the deadline",async()=>{
-  const f=fixture([{},proxy,otherLogin]);
+test("a cooldown that begins while requests are pending prevents same-exit writes without extending it",async()=>{
+  let unblock;
+  const gate=new Promise(resolve=>{unblock=resolve;});
+  const f=fixture([{},proxy,otherLogin],{onRead:i=>i===0?undefined:gate});
   const first=f.tick();
+  await nextTurn();
   f.pacer(1).noteRateLimit(12345);
+  unblock();
   await first;
-  assert.deepEqual(f.reads,[0]);
   assert.deepEqual(f.writes,[0]);
   assert.equal(f.pacer(2).hits,1);
   waitFor(f.view(1),start+12345);
@@ -236,19 +250,21 @@ test("a pending result can be read with no writes left, without replaying a floo
   assert.deepEqual(f.writes,[]);
   assert.equal(f.view(0).pending,null);
   assert.equal(f.view(0).run.floor,52);
-  waitFor(f.view(0),start+60000);
+  await f.tick(1000);
+  assert.deepEqual(f.writes,[0]);
+  assert.equal(f.view(0).run.floor,53);
 });
 
-test("a held write has no invented release time and returning it immediately reopens the exit",async()=>{
+test("another task's reserved write is neither consumed by nor a blocker for tower jobs",async()=>{
   const f=fixture([proxy,otherLogin],{limit:1});
   const held=reserveWrites(f.pacer(0),1);
   assert.ok(held);
-  waitFor(f.view(1),0);
+  assert.equal(f.view(1).wait,null);
   await f.tick();
-  assert.deepEqual(f.writes,[]);
+  assert.deepEqual([...f.writes].sort(),[0,1]);
+  assert.equal(f.pacer(0).canWrite(),false);
   held.release();
-  await f.tick();
-  assert.equal(f.writes.length,1);
+  assert.equal(f.pacer(0).canWrite(),true);
 });
 
 test("floor cooldown has a deadline while an unrelated battle has no fixed countdown",async()=>{
@@ -265,24 +281,24 @@ test("floor cooldown has a deadline while an unrelated battle has no fixed count
   assert.deepEqual([...f.writes].sort(),[0,1]);
 });
 
-test("changing an account's route takes effect without transferring the previous budget",async()=>{
+test("switching an idle account's network selects the new exit's website cooldown",async()=>{
   const f=fixture([proxy,otherLogin],{limit:1});
-  f.pacer(0).takeWrite();
+  f.pacer(0).noteRateLimit(60000);
   await f.tick();
   assert.deepEqual(f.writes,[]);
   f.accounts[0].api.network=bound;
   await f.tick(1000);
   assert.deepEqual(f.writes,[0]);
   waitFor(f.view(1),start+60000);
-  assert.equal(f.view(0).quota.remaining,0);
+  assert.equal(f.pacer(0).leftMs(),0);
 });
 
-test("a network change during a status read cannot charge the old route for a new route's write",async()=>{
+test("a network change during a status read cannot submit into a cooling exit",async()=>{
   const f=fixture([proxy,bound],{limit:1,onRead:i=>{
     if(i===0)f.accounts[0].api.network=bound;
   }});
   const original=f.pacer(0);
-  f.pacer(1).takeWrite();
+  f.pacer(1).noteRateLimit();
   await f.tick();
   assert.deepEqual(f.writes,[]);
   assert.equal(original.canWrite(),true);
