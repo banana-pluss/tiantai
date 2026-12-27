@@ -31,7 +31,7 @@ interface TeamSummary {members:number;teams:number;running:boolean;review:boolea
 export interface Overview extends Base {backup?:{at:number;failed:boolean};accounts:Account[];furnace?:TeamSummary;lukeRaid?:TeamSummary}
 export interface Crop {id:string;name:string}
 export interface Farm {enabled:boolean;crop:Crop;eveningCrop:Crop;crops:Crop[];eveningStartMinutes:number;doubleBeforeHarvest:boolean;accelerateAfterPlant:boolean;christmasPlanEnabled:boolean;harvestWaitMaxSeconds:number;doubleHarvestWaitMaxSeconds:number}
-export interface Territory {maps:{name:string;slug:string;selected:boolean}[];autoRegister:boolean;skipAttackWhenHasTerritory:boolean;contributionFilterEnabled:boolean;contributionMin:number;smartOrder:boolean;duelFilterEnabled:boolean;duelMinRate:number;restEnabled:boolean;openHourStart:number;openHourEnd:number;readGapMs:number;writeGapMs:number;detailTtlMs:number;maxWritesPerMinute:number;supplyEnabled:boolean;supplyMaxAttempts:number}
+export interface Territory {attackReview?:{id:string;at:number;mapName:string;slotName:string}|null;maps:{name:string;slug:string;selected:boolean}[];autoRegister:boolean;skipAttackWhenHasTerritory:boolean;contributionFilterEnabled:boolean;contributionMin:number;smartOrder:boolean;duelFilterEnabled:boolean;duelMinRate:number;restEnabled:boolean;openHourStart:number;openHourEnd:number;readGapMs:number;writeGapMs:number;detailTtlMs:number;maxWritesPerMinute:number;supplyEnabled:boolean;supplyMaxAttempts:number}
 export interface Profile {id:string;name:string;webhook:string;keyword:string;label:string;hasSecret?:boolean}
 export interface Notify {enabled:boolean;landLoss?:boolean;profileId:string;profiles:Profile[];keyword:string;label:string}
 export interface DuelRow {enemyId:string;nickname?:string;locations?:string[];retryable?:boolean;state:'ready'|'pending'|'fetching'|'failed';wins?:number;draws?:number;losses?:number;trials:number;rate?:number;snapshotAt?:number;simulatedAt?:number;error?:string}
@@ -40,7 +40,7 @@ export interface BattleStep {at:number;rank?:number|null;status:string;detail:st
 export interface BattleReport extends BattleStep {key?:string;mapName:string;slotName:string;final:boolean;tone:string;steps?:BattleStep[]}
 export interface Detail extends Base {account:string;name:string;ownerId?:string;ownerName?:string;ownerNetwork?:Network;mode:string;modeText:string;jobs:Job[];farmControl:Farm;territoryControl:Territory;notificationControl:Notify;farm:{stats:Numbers;profit:Numbers|null;yesterdayProfit:Numbers|null};territory:{stats:Numbers;reportDay?:string;income?:LandIncome;results:BattleReport[]};duel?:Duel|null}
 export interface Sign {id:string;name:string;enabled:boolean;busy:boolean;ready:boolean;title:string;progress:string;signed:boolean;last:number;message:string;next:number}
-export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'lukeRaid'|'dungeon'|'furnace'|'network'|'logs'|'users'|'notify'
+export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'tower'|'lukeRaid'|'dungeon'|'furnace'|'network'|'logs'|'users'|'notify'
 export const me=ref<User>(),overview=shallowRef<Overview>(),detail=shallowRef<Detail>(),page=ref<Page>('overview'),selected=ref(''),online=ref(''),egress=ref<Network[]>([])
 export const accounts=computed(()=>overview.value?.accounts||[])
 export const current=computed(()=>accounts.value.find(a=>a.id===selected.value))
@@ -118,7 +118,7 @@ export async function init(){
  if(!me.value)return
  try{
  const [p,id]=JSON.parse(sessionStorage.getItem('qpet-view-'+user.id)||'[]')
- if(['farm','territory','network','signin','boss','dungeon','furnace','lukeRaid','logs','notify','overview',...(user.role==='admin'?['users']:[])].includes(p)&&(!id||accounts.value.some(a=>a.id===id)))go(p,id)
+ if(['farm','territory','network','signin','boss','tower','dungeon','furnace','lukeRaid','logs','notify','overview',...(user.role==='admin'?['users']:[])].includes(p)&&(!id||accounts.value.some(a=>a.id===id)))go(p,id)
  }catch{}
  try{egress.value=(await request<{options:Network[]}>('egress-options')).options||[]}catch{}
 }

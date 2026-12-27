@@ -8,7 +8,7 @@ function snapshot(accounts,duel,now) {
   return {version:1,day:chinaDateKey(now),at:now,accounts:accounts.map(a=>{
     const {crops,...farm}=a.farmControl.get();
     const {enabled,profileId,landLoss}=a.notificationControl.get();
-    const {maps,...territory}=a.territoryControl.get();
+    const {maps,attackReview,...territory}=a.territoryControl.get();
     return {id:a.id,farm,territory:{...territory,slugs:maps.filter(m=>m.selected).map(m=>m.slug)},
       notification:{enabled,profileId,landLoss},duel:duel.getControl(a.id)};
   })};

@@ -46,6 +46,16 @@ export function quota(payload,type){
   return {remaining,cost:d.staminaCost,tickets:tickets?d.ticketCount:null,ticketCost:tickets?d.ticketCost:0,
     daily:unlimited?null:d.dailyRemaining};
 }
+// Effective rounds are the lower of the daily and ticket limits. Checking
+// just that number can hide a second ticket charge behind a daily limit.
+function verifyRound(before,after,name){
+  check(after&&!after.error&&!after.locked,name+" 结算后资格未确认，请核对官网");
+  check(after.remaining<before.remaining,name+" 结算后可用次数未减少，已停止，请核对官网");
+  check(after.cost===before.cost&&after.ticketCost===before.ticketCost&&after.remaining===before.remaining-1&&
+    after.daily===(before.daily==null?null:before.daily-1)&&
+    after.tickets===(before.tickets==null?null:before.tickets-before.ticketCost),
+    name+" 结算后次数或门票与一轮消耗不符，已暂停，请核对官网");
+}
 function inspect(payload){
   const rows=(payload?.data??payload)?.dungeons;
   check(Array.isArray(rows)&&rows.length,"官网未返回秘境列表");
@@ -119,10 +129,15 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
     return task;
   }
   for(const id of Object.keys(root)){
-    if(get(id).history[0]?.state==="running"&&users.findById(id))await update(id,s=>{
+    const row=get(id).history[0];
+    if(row?.state==="running"&&users.findById(id))await update(id,s=>{
       const last=s.history[0];
       Object.assign(last,{state:"review",stage:"服务重启，请核对"+(last.pendingPotion||"上一场秘境")});
     });
+    // Older tasks could report a warning without blocking the next schedule.
+    else if(row?.leaveWarning&&["done","stopped"].includes(row.state)&&users.findById(id)){
+      await update(id,s=>{s.history[0].state="review";});
+    }
   }
   function roster(user){
     const saved=get(user.id).members.map(m=>({id:m.id,name:m.name,username:m.username,private:true,ready:true}));
@@ -217,7 +232,7 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
       if(scheduled)s.teams.find(t=>t.id===team.id).lastDay=day;
       s.history.unshift(row);s.history.length=Math.min(30,s.history.length);
     });
-    let held=[],previous=null,rounds=0;
+    let held=[],previous=null,rounds=0,final;
     const session=room?null:dungeonSession({save,signal,party:job.party,engine:prepare,
       connect:m=>connectLobby(apiBase,m,m.network,socketFactory,true)});
     const doses=new Map();
@@ -253,15 +268,15 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           check(!ids.some(x=>locks.has(x)),"角色正在其他队伍中挑战");
           held=ids;held.forEach(x=>locks.add(x));
         }else check(ids.every((x,i)=>x===held[i]),"角色身份已变化");
+        if(previous){
+          members.forEach((m,i)=>verifyRound(previous.values[i],m.entries[previous.type],m.name));
+          previous=null;
+        }
         const type=routeFor(members,team.type);
         const players=()=>members.map(({name,remaining,tickets,stamina,needed,used})=>({name,remaining,tickets,stamina,needed,used}));
-        if(previous){
-          check(members.every((m,i)=>m.entries[previous.type]?.remaining<previous.values[i]),
-            "结算后可用次数未减少，已停止，请核对官网");
-        }
         if(!type){
           const stage=team.type==="sequence"?"普通秘境已无全队可打的轮次":members.find(m=>!m.remaining).name+" 可用次数已耗尽";
-          await save({players:players(),state:"done",stage});
+          final={players:players(),state:"done",stage};
           return;
         }
         const roundTeam={...team,type};
@@ -317,7 +332,6 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
         };
         if(session)await session.resume(roundTeam,members,{refill,recheck,recoverEntry});
         else await refill();
-        previous={type,values:members.map(m=>m.remaining)};
         await save({players:players(),stage:(rounds?"原房间续战 · ":"全队已入房 · ")+types[type]});
         validate();
         const play=room??session.play;
@@ -328,12 +342,12 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           validate();
           if(members.some(m=>m.stamina<m.cost)){
             await refill();
-            previous.values=members.map(m=>m.remaining);
             await save({players:players(),stage:"体力复查完成，准备开战"});
           }
           validate();
         };
         const result=await play({team:roundTeam,members,save,signal,beforeStart,recheck});
+        previous={type,values:members.map(m=>m.entries[type])};
         const results=[{round:++rounds,type,at:now(),...result},...get(id).history[0].results].slice(0,20);
         await save({results,rounds,creating:false,stage:"本轮已结算，重新查询次数"});
         if(signal.aborted)throw Error("已停止");
@@ -342,19 +356,22 @@ export async function dungeonService({users,storage,dataFile,available,networkFo
           for(const m of members){
             guard();
             const after=quota(await m.api.get("/qpet/dungeon/status"),type);
-            check(after.cost===m.cost&&after.ticketCost===m.ticketCost&&after.remaining===m.remaining-1&&
-              after.daily===(m.daily==null?null:m.daily-1)&&after.tickets===(m.tickets==null?null:m.tickets-m.ticketCost),
-              m.name+" 结算后次数或门票与一轮消耗不符，已暂停，请核对官网");
+            verifyRound(m.entries[type],after,m.name);
           }
         });
       }
     }catch(e){
       const {creating,pendingPotion}=get(id).history[0];
-      const review=session?.conflict||(creating&&!session?.occupied)||pendingPotion;
-      await save({state:review?"review":"stopped",stage:signal.aborted?
-        "任务已停止"+(pendingPotion?"，请核对 "+pendingPotion:""):errorMessage(e).slice(0,160)});
+      const review=previous||session?.conflict||(creating&&!session?.occupied)||pendingPotion;
+      final={state:review?"review":"stopped",stage:signal.aborted?
+        "任务已停止"+(pendingPotion?"，请核对 "+pendingPotion:previous?"，请核对本轮消耗":""):errorMessage(e).slice(0,160)};
     }finally{
-      try{await session?.close();}
+      try{
+        // Leave the persisted task running until all exits are known. A
+        // restart during cleanup must enter review, never run another team.
+        const leaveWarning=await session?.close();
+        await save(leaveWarning?{...final,state:"review",leaveWarning}:final);
+      }
       finally{held.forEach(x=>locks.delete(x));}
     }
   }

@@ -142,12 +142,13 @@ async function runTerritory({ enabled = true, filter = true, lottery = false } =
   if (lottery) for (const s of slots) s.contest = { id: "r" + s.id, opensAt: now - 1, closesAt: now + 5000 };
   runner.api.get = async (path) => {
     if (path.endsWith("/maps")) return { data: { maps: [], attacksRemaining: 5 } };
+    if (path.endsWith("/my")) return { mine: [] };
     if (path.endsWith("/map/happy_town")) return { data: { id: "happy_town", slots } };
     return {};
   };
   runner.api.request = async (method, path, { body }) => {
     writes.push([method, path, body.slotId]);
-    return { data: { status: "registered" } };
+    return { data: lottery ? { status:"registered" } : { result:"lose" } };
   };
   await runner.runOnce();
   assert.equal(runner.lastError, "");
@@ -177,6 +178,7 @@ console.log("PASS actual direct and lottery writes respect gates, switches, thre
   const fighter = user_id => ({ user_id, str_attr: 1, agi_attr: 1, spd_attr: 1, max_hp: 100, weapons: [], skills: [] });
   runner.api.get = async path => {
     if (path.endsWith("/maps")) return { data: { maps: [], attacksRemaining: 3 } };
+    if (path.endsWith("/my")) return { mine: [] };
     if (path.endsWith("/map/happy_town")) return { data: { slots } };
     if (path.endsWith("/character")) return { data: { stamina: 20, user_id: 42 } };
     return {};
@@ -186,7 +188,7 @@ console.log("PASS actual direct and lottery writes respect gates, switches, thre
     prepares.push(targetUserId);
     return { success: true, data: { isPVE: false, meridianScene: "pvp_duel", attacker: fighter(42), defender: fighter(targetUserId) } };
   };
-  runner.api.request = async (_, path, {body}) => { writes.push([path, body.slotId]); return {}; };
+  runner.api.request = async (_, path, {body}) => { writes.push([path, body.slotId]); return {result:"lose"}; };
   const duel = await new DuelService({
     accounts: [{id: "acc1", api: runner.api}], pacer: runner.pacer, timer: false, now: () => now,
     storage: { globalDoc: () => ({ readDocument: async () => null, writeDocument: async () => {} }) },
@@ -231,12 +233,13 @@ for (const [smartOrder,enabled,expected] of [[false,true,[1,2,5]], [true,true,[3
   runner.setDuel({enabled,rate(_,id){reads.push(id);return rates[id]??null}}, "acc1");
   runner.api.get = async path => {
     if (path.endsWith("/maps")) return {maps:[],attacksRemaining:5};
+    if (path.endsWith("/my")) return {mine:[]};
     if (path.endsWith("/map/happy_town")) return {slots:[slot(1,101),slot(2,102)]};
     if (path.endsWith("/map/sunshine_beach")) return {slots:[
       slot(3,103,{coinsPerHour:160}),slot(4,101),slot(5,104,{coinsPerHour:undefined})]};
     return {};
   };
-  runner.api.request = async (_,path,{body})=>{writes.push(body.slotId);return {}};
+  runner.api.request = async (_,path,{body})=>{writes.push(body.slotId);return {result:"lose"}};
   await runner.runOnce();
   assert.equal(runner.lastError,"");
   assert.deepEqual(writes,expected);

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import {computed} from 'vue'
+import {ElAlert} from 'element-plus'
 import {MapPinned,Check,Flag,SlidersHorizontal,ChevronDown,Save} from 'lucide-vue-next'
-import {busy,preview,type Territory} from './core'
+import {busy,preview,detail,fmt,request,query,run,confirmAction,refresh,type Territory} from './core'
 import TerritoryMap from './TerritoryMap.vue'
 
 const props=defineProps<{draft:Territory;count:number;heldMaps:Set<string>;dirty:boolean;preheat:boolean}>()
@@ -13,8 +14,20 @@ const limits=[['contributionFilterEnabled','贡献值筛选','contributionMin','
 const advanced=[['readGapMs','读取间隔（毫秒）',300,10000],['detailTtlMs','详情缓存（毫秒）',5000,60000],
  ['maxWritesPerMinute','每分钟写入次数上限',1,60]] as const
 const all=computed(()=>props.count===props.draft.maps.length)
+const review=computed(()=>detail.value?.territoryControl.attackReview)
+function acknowledge(){
+ const account=detail.value?.account,pending=review.value
+ if(!account||!pending||preview.value)return
+ run('territory-review',async()=>{
+  await confirmAction('请先在官网确认「'+pending.mapName+' · '+pending.slotName+'」已结束。确认后将重新读取地盘和次数，并按已保存的设置恢复巡检。','核对攻打结果')
+  if(detail.value?.account!==account||review.value?.id!==pending.id)throw Error('账号或待核对记录已变化，请刷新')
+  await request('territory/control'+query(account),{action:'acknowledge-attack',attackId:pending.id,confirm:true})
+  await refresh()
+ },'攻打结果已核对')
+}
 const hour=(n:number)=>String(n).padStart(2,'0')+':00'
 const mode=computed(()=>{
+ if(review.value)return '攻打结果待核对，暂停新的报名与攻打'
  if(!props.count)return '未选区域，暂停巡检、报名和攻打'
  if(!props.draft.autoRegister)return '仅巡检，不报名、不攻打'
  if(props.heldMaps.size&&props.draft.skipAttackWhenHasTerritory)return '已有地盘，暂停报名与攻打'
@@ -28,6 +41,10 @@ function selectAll(){
 </script>
 <template>
 <section class="panel patrol">
+ <el-alert v-if="review" type="warning" title="有一场攻打未确认结果，已暂停新的报名和攻打" :closable="false">
+  <p>{{fmt(review.at)}} · {{review.mapName}} · {{review.slotName}}</p>
+  <el-button size="small" :disabled="preview" :loading="busy.has('territory-review')" @click="acknowledge">已在官网核对</el-button>
+ </el-alert>
  <div class="head"><h2><MapPinned/>巡检区域 <sup>{{count}} / {{draft.maps.length}}</sup></h2>
   <button class="link" :disabled="preview" @click="selectAll">{{all?'清空选择':'全部选择'}}</button>
  </div>
@@ -46,7 +63,7 @@ function selectAll(){
   </div>
   <div class="rule" v-for="[key,name,field,label,precision,max] in limits" :key="key">
    <el-switch v-model="draft[key]" :active-text="name" :aria-label="name" :disabled="preview" @change="emit('change')"/>
-   <div class="value"><small>{{field==='supplyMaxAttempts'?'最多':'最低'}}</small>
+    <div class="value"><small>{{field==='supplyMaxAttempts'?'每轮最多':'最低'}}</small>
     <el-input-number v-model="draft[field]" :aria-label="label" :disabled="preview" controls-position="right" :precision="precision" :step="precision?0.1:1"
      :min="field==='supplyMaxAttempts'?1:0" :max="max" @change="emit('change')"/>
     <small>{{field==='supplyMaxAttempts'?'次':precision?'%':'点'}}</small>
@@ -75,6 +92,7 @@ function selectAll(){
     <el-input-number v-model="draft[key]" :min="min" :max="max" :disabled="preview" :precision="0" @change="emit('change')"/>
    </label>
   </div>
+  <p v-if="draft.maxWritesPerMinute<2" class="hint">直攻需为开战和结算预留 2 次写入。当前上限只能用于抽签报名。</p>
  </details>
  <div class="bottom">
   <small><b v-if="dirty">未保存 · </b>{{mode}}<template v-if="draft.duelFilterEnabled&&!preheat">。胜率筛选未生效，请在下方开启胜率预热与排序</template><template v-else-if="draft.duelFilterEnabled&&count&&draft.autoRegister"> · 仅保留胜率 ≥ {{draft.duelMinRate}}% 的对手</template></small>

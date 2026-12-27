@@ -8,8 +8,11 @@ const modules = {
   "Cb9yMzIU.js": "29d74724209499a2217ac2a2f25e99c7fbaebecfd32f8a36c1717df920962e95",
   "fAavF7mE.js": "d82bc6d2956cbb7da092b421aed82cc5d683661d42da213085199056f9a3f8ad",
   "B4w23FlF.js": "a5558c50c0fefabdd6a2ac327f7731983f03593a4d7b1f1c67ed7d57f842dd25",
-  "B9lhbCpH.js": "aa2ca6cac4c003a126c936cbd0b7371c05ab195049cad644692892344cc7f5ac",
-  "DRn1bzan.js": "5d3bedfea5d25ba38e90513baad24935c44b38566cb0495b18de6cefee9754f8"
+  "B9lhbCpH.js": "aa2ca6cac4c003a126c936cbd0b7371c05ab195049cad644692892344cc7f5ac"
+};
+const calculators = {
+  boss:["DRn1bzan.js","5d3bedfea5d25ba38e90513baad24935c44b38566cb0495b18de6cefee9754f8"],
+  tower:["DQgXUOjD.js","19c0d3c0f940c57be900619640fa561f77b3891d096afc922464e37e1ff1fb19"]
 };
 const dataUrl = text => "data:text/javascript;base64," + Buffer.from(text).toString("base64");
 async function download(file,hash) {
@@ -20,34 +23,38 @@ async function download(file,hash) {
     throw Error("官网战斗模块已变化，需更新适配");
   return source;
 }
-let loading, settlement;
-async function loadCalculator() {
-  if (!loading) loading = (async () => {
-    const downloaded = new Map(await Promise.all(Object.entries(modules).map(async ([file,hash]) => {
+let settlement;
+const loading = new Map();
+async function loadCalculator(kind="boss") {
+  if (!loading.has(kind)) loading.set(kind,(async () => {
+    const [main,digest]=calculators[kind];
+    const downloaded = new Map(await Promise.all(Object.entries({...modules,[main]:digest}).map(async ([file,hash]) => {
       return [file, await download(file,hash)];
     })));
-    const entry = downloaded.get("DRn1bzan.js").replace(/from"\.\/([^"]+)"/g, (_,file) => {
-      if (!downloaded.has(file) || file==="DRn1bzan.js") throw Error("未知战斗模块");
+    const entry = downloaded.get(main).replace(/from"\.\/([^"]+)"/g, (_,file) => {
+      if (!downloaded.has(file) || file===main) throw Error("未知战斗模块");
       return 'from"'+dataUrl(downloaded.get(file))+'"';
     });
     return dataUrl(entry);
-  })().catch(error => { loading=null; throw error; });
-  return loading;
+  })().catch(error => { loading.delete(kind); throw error; }));
+  return loading.get(kind);
 }
-export async function prepareBossEngine() {
-  const entry = await loadCalculator();
+export const prepareBossEngine=()=>prepareSingle("boss");
+export const prepareTowerEngine=()=>prepareSingle("tower");
+async function prepareSingle(kind) {
+  const entry = await loadCalculator(kind);
   return async input => {
     if (!input || !input.attacker || !input.defender || input.seed === undefined)
       throw Error("官网挑战数据不完整");
     return new Promise((resolve,reject) => {
       const worker = new Worker(new URL(import.meta.url), {
-        workerData:{entry,input}, execArgv:[], resourceLimits:{maxOldGenerationSizeMb:96}
+        workerData:{entry,input,kind}, execArgv:[], resourceLimits:{maxOldGenerationSizeMb:96}
       });
       const timer = setTimeout(() => { worker.terminate(); reject(Error("战斗计算超时")); },10000);
       worker.once("message", reply => {
         clearTimeout(timer); worker.terminate();
         if (typeof reply.atkWon!=="boolean") reject(Error("战斗计算失败"));
-        else resolve(reply.atkWon);
+        else resolve(kind==="tower"?reply:reply.atkWon);
       });
       worker.once("error", () => {clearTimeout(timer);reject(Error("战斗计算失败"));});
       worker.once("exit", code => {clearTimeout(timer);if(code)reject(Error("战斗计算退出"));});
@@ -98,6 +105,11 @@ if (!isMainThread) {
   try {
     const {u} = await import(workerData.entry);
     if(workerData.dungeon)parentPort.postMessage(dungeonSummary(u().runTeamDungeon(workerData.input)));
-    else parentPort.postMessage({atkWon:u().executeBattle(workerData.input).atkWon});
+    else {
+      const result=u().executeBattle(workerData.input);
+      const {atkWon,atkRemainingHp,defRemainingHp}=result;
+      parentPort.postMessage(workerData.kind==="tower" ?
+        {atkWon,resultType:result.result||result.resultType,atkRemainingHp,defRemainingHp} : {atkWon});
+    }
   } catch { parentPort.postMessage({error:true}); }
 }

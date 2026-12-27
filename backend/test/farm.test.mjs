@@ -33,6 +33,100 @@ function farmFixture({ premium = true, request }) {
   return { runner, farmState: state.farm, paths, logs };
 }
 
+// Move past the randomized sleeps without depending on the test machine clock.
+async function runPass(t, runner) {
+  let complete = false;
+  const task = runner.runOnce().finally(() => { complete = true; });
+  for (let i = 0; i < 20 && !complete; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(3000);
+  }
+  await task;
+  assert.equal(runner.lastRunFailed, false);
+}
+
+for (const christmas of [false, true]) {
+  test(`pause after the first plot stops planting and acceleration (Christmas plan: ${christmas})`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const slots = [{ slotIndex: 1 }, { slotIndex: 2 }, { slotIndex: 3 }];
+    const { runner, paths, farmState } = farmFixture({ premium: false, request: (method, path) => {
+      if (method === "GET") return { serverTime, slots };
+      assert.equal(path, "/farm/slots/1/plant");
+      runner.applyControl({ enabled: false });
+      if (christmas) runner.applyControl({ enabled: true }); // This pass must stay stopped.
+      return {};
+    } });
+    runner.applyControl({ christmasPlanEnabled: christmas, accelerateAfterPlant: true });
+    await runPass(t, runner);
+    assert.deepEqual(paths, ["/farm", "/farm/slots/1/plant"]);
+    assert.equal(farmState.stats.plants, 1);
+    assert.equal(farmState.errorStreak, 0);
+  });
+}
+
+test("pausing during the planting delay prevents even a premium batch request", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runner, paths } = farmFixture({ request: () => ({ serverTime, slots: [{}] }) });
+  const task = runner.runOnce();
+  await new Promise(resolve => setImmediate(resolve));
+  runner.applyControl({ enabled: false });
+  t.mock.timers.tick(3000);
+  await task;
+  assert.deepEqual(paths, ["/farm"]);
+  assert.equal(runner.lastRunFailed, false);
+});
+
+test("evening planting waits for the planned maturity, then runs once that Beijing day", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let time = "2026-02-10T12:00:00+08:00";
+  let slots = [{}, { ...growing, plantedAt: time, growthMinutes: 540 }]; // 21:00
+  const planted = [];
+  const { runner, farmState } = farmFixture({ request: (method, path, { body }) => {
+    if (method === "GET") return { serverTime: time, slots };
+    if (path.endsWith("explore-harvest-all")) {
+      slots = [{}];
+      return { data: { harvestCount: 1 } };
+    }
+    assert.equal(path, "/farm/actions/plant-all");
+    planted.push(body.cropId);
+    return { count: 1 };
+  } });
+  runner.applyControl({ doubleBeforeHarvest: false, eveningStartMinutes: 20 * 60 });
+  await runPass(t, runner);
+  assert.equal(farmState.evening.pendingMatureAt, Date.parse("2026-02-10T21:00:00+08:00"));
+  assert.ok(!farmState.evening.lastPlantedDate);
+  time = "2026-02-10T20:30:00+08:00";
+  await runPass(t, runner);
+  time = "2026-02-10T21:00:00+08:00";
+  farmState.harvestWait = { until: 1 };
+  await runPass(t, runner);
+  assert.equal(farmState.evening.lastPlantedDate, "2026-02-10");
+  await runPass(t, runner);
+  assert.deepEqual(planted, ["quinoa", "quinoa", "ghost_orchid", "quinoa"]);
+});
+
+test("midnight is a valid evening start, and a changed start invalidates an earlier plan", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const crops = [];
+  for (const start of [0, 1200]) {
+    const midnight = "2026-02-10T00:00:00+08:00";
+    let slots = [{ ...mature, plantedAt: "2026-02-09T23:00:00+08:00" }];
+    const { runner, farmState } = farmFixture({ request: (method, path, { body }) => {
+      if (method === "GET") return { serverTime: midnight, slots };
+      if (path.endsWith("explore-harvest-all")) {
+        slots = [{}];
+        return { data: { harvestCount: 1 } };
+      }
+      crops.push(body.cropId);
+      return { count: 1 };
+    } });
+    if (start) farmState.evening = { pendingDate: "2026-02-10", pendingMatureAt: Date.parse(midnight) };
+    runner.applyControl({ doubleBeforeHarvest: false, eveningStartMinutes: start });
+    await runPass(t, runner);
+  }
+  assert.deepEqual(crops, ["ghost_orchid", "quinoa"]);
+});
+
 test("rejected double card does not block harvest, clearing withered crops or replanting", async () => {
   let slots = [mature, withered, growing];
   const { runner, farmState, paths } = farmFixture({ request: (method, path) => {

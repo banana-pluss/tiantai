@@ -382,35 +382,57 @@ export function dungeonSession({connect,save,signal,party,engine=prepareDungeonE
   async function close(){
     if(closed)return;
     closed=true;
-    const failed=[];
+    const failed=[],waiting=new Set();
+    let disbanded=false;
+    const matches=p=>same(p?.gameRoomId??p?.lobbyRoomId??p?.roomId??p?.room?.id,room?.id);
+    const accepted=p=>p?.success!==false&&p?.ok!==false&&!p?.error;
+    const closedRoom=p=>{
+      if(!matches(p)||!accepted(p))return;
+      disbanded=true;
+      for(const finish of waiting)finish(true);
+    };
+    const closingEvents=["game_room_disbanded","game_room_closed"];
+    for(const s of sockets)for(const event of closingEvents)s.on(event,closedRoom);
     async function leave(i){
       const s=sockets[i];
       try{
-        if(!room?.id||conflict||lateNotice||(started&&!complete)||(i!==0&&!joined.has(i)))return;
+        if(disbanded||!room?.id||conflict||lateNotice||(started&&!complete)||(i!==0&&!joined.has(i)))return;
         if(!s.connected){failed.push(initial[i].name);return;}
         // Socket.IO disconnect can discard a queued leave. Wait for the
         // official acknowledgement, including on cancellation or errors.
         const ok=await new Promise(resolve=>{
           const finish=ok=>{
             clearTimeout(timer);
-            for(const event of events)s.off(event,ack);
+            waiting.delete(finish);
+            s.off("game_left_room",ack);
+            s.off("game_error",rejected);
             s.off("disconnect",lost);
             resolve(ok);
           };
-          const ack=p=>{if(p?.roomId==null||same(p.roomId,room.id))finish(true);};
+          const ack=p=>{
+            const who=p?.userId??p?.playerId;
+            if(matches(p)&&(who==null||same(who,initial[i].userId)))finish(accepted(p));
+          };
+          const rejected=p=>{if(matches(p))finish(false);};
           const lost=()=>finish(false);
-          const events=["game_left_room","game_room_disbanded","game_room_closed"];
           const timer=setTimeout(lost,5000);
-          for(const event of events)s.on(event,ack);
+          waiting.add(finish);
+          s.on("game_left_room",ack);
+          s.on("game_error",rejected);
           s.on("disconnect",lost);
-          s.emit("game_leave_room",{roomId:room.id,userId:initial[i].userId});
+          try{s.emit("game_leave_room",{roomId:room.id,userId:initial[i].userId});}
+          catch{finish(false);}
         });
         if(!ok)failed.push(initial[i].name);
       }finally{s.disconnect();}
     }
-    await Promise.all(sockets.slice(1).map((_,i)=>leave(i+1)));
-    if(sockets.length)await leave(0);
-    if(failed.length)await save({leaveWarning:failed.join("、")+" 退房未确认，请在官网检查原房间"});
+    try{
+      await Promise.all(sockets.slice(1).map((_,i)=>leave(i+1)));
+      if(sockets.length)await leave(0);
+      if(!disbanded&&failed.length)return failed.join("、")+" 退房未确认，请在官网检查原房间";
+    }finally{
+      for(const s of sockets)for(const event of closingEvents)s.off(event,closedRoom);
+    }
   }
   function verifyParty(team,members){
     guard();

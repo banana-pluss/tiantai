@@ -87,6 +87,7 @@ test("territory registration is durable before submission and settlement is imme
     nowMs: Date.now,
     get: async path => {
       if (path.endsWith("/maps")) return { attacksRemaining: 2 };
+      if (path.endsWith("/my")) return { mine: [] };
       if (path.endsWith("/map/a")) return { slots: [{id:1, name:"slot", contest:{id:"round"}}] };
       if (path.endsWith("/round/round")) return { status:"finished", registration:{status:"win"} };
       return {};
@@ -115,6 +116,7 @@ test("repeated scans, including expiry of the detail cache, do not write unchang
     calls++;
     api.observeServerNow({serverNow:Date.now()+calls});
     if (path.endsWith("/maps")) return { attacksRemaining: 3 };
+    if (path.endsWith("/my")) return { mine: [] };
     if (path.endsWith("/map/a")) return { slots:[] };
     return {};
   };

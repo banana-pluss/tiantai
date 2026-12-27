@@ -98,6 +98,16 @@ test("uncertain room survives restart and prevents automatic retry",async()=>{
   await f.op("review",{confirm:true,runId:f.view().history[0].id});
   f.fail=false;f.stale=true;await f.tick();
   assert.equal(f.runs,2);assert.match(f.view().history[0].stage,/未减少/);
+  assert.equal(f.view().review,true);
+});
+test("legacy exit warnings require review after restart, but archiving releases the schedule",async()=>{
+  const f=await fixture();
+  await f.op("save",{teams:[team]});
+  f.db.a.history.unshift({id:"old",state:"done",leaveWarning:"退房未确认"});
+  await f.restart();f.time="2026-12-23T09:01:00";
+  await f.tick();assert.equal(f.runs,0);assert.equal(f.view().review,true);
+  await f.op("review",{confirm:true,runId:"old"});
+  await f.restart();await f.tick();assert.equal(f.runs,2);
 });
 async function simulate(size,wrong=false,tired=false,mode="normal"){
   const members=Array.from({length:size},(_,i)=>({userId:i+1,name:"p"+i,username:"test",cost:2,stamina:5}));
@@ -322,13 +332,46 @@ async function campaign(overrides={},size=2){
       }
       return {rewards:[]};
     },...overrides});
-  return {actors,rooms,uses,service,user,async run(t=ordinary){
-    await service.operate(user,"save",{revision:"",teams:[t]});
+  return {actors,rooms,uses,service,user,async run(t=ordinary,extra=[]){
+    await service.operate(user,"save",{revision:"",teams:[t,...extra]});
     time+=60000;
     await service.tick();
     return service.view(user).history[0];
   }};
 }
+test("each settlement must consume exactly one round and each member's exact ticket cost",async t=>{
+  const abyss={...team,type:"abyss_dungeon",difficulty:"abyss"};
+  for(const mode of ["normal","unlimited","extraTickets","extraDaily","changedCost","noTickets","lastRound"]){
+    const f=await campaign({room:async()=>{
+      for(const [i,a] of f.actors.entries()){
+        const altered=i===1;
+        a.daily-=altered&&mode==="extraDaily"?2:1;
+        a.tickets-=altered&&mode==="noTickets"?0:altered&&["extraTickets","lastRound"].includes(mode)?40:20;
+        if(altered&&mode==="changedCost")a.price=10;
+      }
+      return {rewards:[]};
+    }});
+    t.after(()=>f.service.stopAll());
+    for(const a of f.actors){
+      Object.assign(a,{stamina:100,tickets:100,daily:mode==="lastRound"?1:4,price:20});
+      const read=a.api.get;
+      a.api.get=path=>path==="/qpet/dungeon/status"?dungeon(a.daily,abyss.type,{
+        ticketCount:a.tickets,ticketCost:a.price,unlimitedChallenges:mode==="unlimited"
+      }):read(path);
+    }
+    const log=await f.run(abyss,[abyss]);
+    if(mode==="normal"||mode==="unlimited"){
+      assert.equal(log.state,"done",log.stage);
+      assert.equal(log.rounds,mode==="normal"?4:5);
+    }else{
+      assert.equal(log.state,"review",mode);
+      assert.equal(log.rounds,1);assert.equal(log.results.length,1);
+      assert.match(log.stage,/b .*门票/);
+      await f.service.tick();
+      assert.equal(f.service.view(f.user).history.length,1);
+    }
+  }
+});
 test("entry refresh is owner-scoped and reads actual tickets, counts and energy without spending",async()=>{
   const f=await campaign();
   await f.service.operate(f.user,"refresh");
@@ -587,7 +630,7 @@ test("entry rejects changed quota, wrong player, depleted ally, duplicate denial
   }
 });
 
-async function goldRun(mode){
+async function goldRun(mode,leave){
   const trio=mode==="lateMaster";
   const exits=[],changes=[],starts=[],closed=[],connections=[];
   let host,lobby,creates=0,syncs=0;
@@ -658,6 +701,7 @@ async function goldRun(mode){
       s.on("game_leave_room",p=>{
         exits.push(id);
         assert.equal(p.roomId,lobby.id);
+        if(leave)return leave(s,p,host);
         s.emit("game_left_room",{roomId:"different"});
         setImmediate(()=>{assert.ok(s.connected);s.emit("game_left_room",p);});
       });
@@ -671,11 +715,47 @@ async function goldRun(mode){
       a.left=[0,0,6,0,0,2,0];a.costs[5]=50;a.stamina=200;
     }
   }
-  const log=await f.run(trio?{...ordinary,members:["game:a","game:b","game:c"]}:ordinary);
+  const log=await f.run(trio?{...ordinary,members:["game:a","game:b","game:c"]}:ordinary,leave?[ordinary]:[]);
   assert.equal(creates,1);assert.equal(closed.length,f.actors.length);
-  assert.equal(log.leaveWarning,undefined);
-  return {log,changes,starts,exits,uses:f.uses,syncs};
+  if(!leave)assert.equal(log.leaveWarning,undefined);
+  return {log,changes,starts,exits,uses:f.uses,syncs,service:f.service,user:f.user};
 }
+test("failed, unscoped, mismatched and disconnected exits block both scheduled and manual starts",async t=>{
+  for(const invalid of [
+    (s,p)=>s.emit("game_left_room",{...p,success:false}),
+    (s,p)=>s.emit("game_room_closed",{...p,error:"rejected"}),
+    (s,p)=>s.emit("game_left_room",{...p,userId:999}),
+    (s,p)=>s.emit("game_left_room",{userId:p.userId}),
+    (s,p)=>s.emit("game_room_disbanded",{roomId:"another"}),
+    ()=>{}
+  ]){
+    const {log,service,user,exits}=await goldRun("normal",(s,p)=>{
+      if(p.userId===1)return s.emit("game_left_room",p);
+      invalid(s,p);
+      s.connected=false;
+      s.emit("disconnect");
+    });
+    t.after(()=>service.stopAll());
+    assert.deepEqual(exits,[2,1]);
+    assert.equal(log.state,"review");assert.match(log.leaveWarning,/^b 退房未确认/);
+    assert.equal(log.results.length,5);
+    const v=service.view(user);
+    await service.tick();
+    assert.equal(service.view(user).history.length,1);
+    await assert.rejects(service.operate(user,"start",{id:v.teams[1].id,revision:v.revision,confirm:true}),/核对/);
+    const checked=await service.operate(user,"review",{confirm:true,runId:log.id});
+    assert.equal(checked.review,false);
+  }
+});
+test("a confirmed disband on the host socket completes all member exits",async t=>{
+  const {log,exits,service}=await goldRun("normal",(s,p,host)=>{
+    s.emit("game_left_room",{...p,userId:999});
+    host.emit("game_room_disbanded",{roomId:p.roomId,success:true});
+  });
+  t.after(()=>service.stopAll());
+  assert.equal(log.state,"done");assert.equal(log.leaveWarning,undefined);
+  assert.deepEqual(exits,[2]);
+});
 test("gold to platinum: refill at 26 before the 30-point type switch, then settle in the same room",async()=>{
   for(const mode of ["normal","stale"]){
     const {log,starts,uses,changes,exits,syncs}=await goldRun(mode);

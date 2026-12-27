@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { auctionBook, rewardsFor } from "./furnace-auction.js";
+import { accepted, matchesRoom, leaveMember } from "./furnace-exit.js";
 
 function requireState(ok, message) { if (!ok) throw Error(message); }
 const same = (a,b) => a != null && b != null && String(a) === String(b);
@@ -67,9 +68,8 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
   const game = {playerPositions:{},doorStatus:{},clearedRooms:[],followState:{}};
   let room, fault, started=false, prepared=false, boss=false, complete, auctionDone=false;
   let leaving=false, roomClosed=false;
-  let target, battle, result, pendingAuction;
-  const matchesLobby=p=>same(p?.gameRoomId??p?.lobbyRoomId??p?.roomId??p?.room?.id,room?.id);
-  const accepted=p=>p?.success!==false && p?.ok!==false && !p?.error;
+  let target, battle, result, joinedCount=0;
+  const pendingAuction=[];
   const book = auctionBook({members, now, bidderIndex:observer, autoBid:party?party.bid===true:true,
     save:lots => save({lots}),
     send:request => emit(observer,"furnace_auction_bid",request)
@@ -111,16 +111,16 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     if (game.teams && !teamMatches() && !(detached && !exitConfirmed && assigned(game.teams,members)))
       fail("开战后分队发生变化");
   }
-  function auction(event,p) {
+  function auction(event,p,live=true) {
     if ((event==="finished" || p.status==="finished") && !accepted(p))
       return fail("拍卖结算未确认，请在官网核对原房间");
     if (!complete) {
-      if (event==="started" || event==="finished") pendingAuction = {event,p};
+      pendingAuction.push({event,p});
       return;
     }
     if (!complete.auctionActive) return;
-    book.record(event,p).then(()=>{ if (book.finished) auctionDone=true; }).catch(fail);
-    if (event==="update" && p.currentLot && !Object.hasOwn(p,"currentBid")) emit(observer,"furnace_auction_sync");
+    book.record(event,p,live).then(()=>{ if (book.finished) auctionDone=true; }).catch(fail);
+    if (live && !book.finished && event==="update" && p.currentLot && !Object.hasOwn(p,"currentBid")) emit(observer,"furnace_auction_sync");
   }
   function attach(socket,i) {
     function on(event,fn) {
@@ -134,9 +134,11 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     // The server may close the lobby as the last auction result is being saved.
     if (members[i]!==fighter) for (const event of ["game_room_closed","game_room_disbanded"]) {
       socket.on(event,p=>{
-        if (!complete || !matchesLobby(p) || !accepted(p)) return;
+        if (!matchesRoom(p,room?.id) || !accepted(p)) return;
+        if (!complete && (started || !party)) return;
         roomClosed=true;
-        if (complete.auctionActive && !book.finished) fail("房间已关闭，拍卖结算未确认，请在官网核对");
+        if (!started && !leaving) fail("房间已关闭，请重新组队");
+        if (complete?.auctionActive && !book.finished) fail("房间已关闭，拍卖结算未确认，请在官网核对");
       });
     }
     on("disconnect",()=>{if (!auctionDone) fail(members[i].name+" 连接断开");});
@@ -150,7 +152,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     party?.observe(socket,()=>room);
     if(party)for(const event of ["game_host_changed","game_room_closed","game_room_disbanded","game_you_were_kicked"])
       on(event,()=>{if(!started&&room)fail("房间已关闭或房主变化，请重新组队");});
-    on("game_room_created",p=>{if(!room && p.room?.id) room=p.room;});
+    on("game_room_created",p=>{if(!room && p.room?.id && accepted(p)){room=p.room;joinedCount=1;}});
     on("game_room_updated",p=>{
       if (same(room?.id,p.room?.id)) {
         room={...room,...p.room};
@@ -216,7 +218,11 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
       if (!accepted(p) || p.practice || (p.mode && p.mode!=="challenge") || p.settlementNeedsReview) return fail("通关结算需核对");
       if (p.settlementStatus && p.settlementStatus!=="settled") return;
       complete=p;
-      if (pendingAuction) auction(pendingAuction.event,pendingAuction.p);
+      // The bidder and host can receive events in different orders. Restore
+      // all prior observations, but bid only on a fresh post-settlement snapshot.
+      if (p.auctionActive && p.auctionLots?.length) auction("inventory",{lots:p.auctionLots},false);
+      for (const old of pendingAuction) auction(old.event,old.p,false);
+      pendingAuction.length=0;
     });
   }
   async function prepare() {
@@ -240,8 +246,9 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
       const m=members[i];
       let joined=false;
       sockets[i].once("game_room_joined",p=>{
-        if (!same(p?.room?.id,room.id)) return fail("加入的房间不符");
+        if (!accepted(p)||!same(p?.room?.id,room.id)) return fail("加入的房间不符");
         room={...room,...p.room};
+        joinedCount=i+1;
         joined=true;
       });
       emit(i,"game_join_room",{userId:m.userId,username:m.username,experience:m.experience,roomPassword:password});
@@ -250,7 +257,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     }
     if(party){
       checkMode(room);
-      await save({stage:"等待官网玩家加入，请在自由组队中点击开始",creating:false});
+      await save({stage:"等待官网玩家加入，请在自由组队中点击开始"});
       members.push(...await party.hold(members,guard));
       await recheck();
       guard();
@@ -362,39 +369,26 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     try {
       if(!book.finished) emit(observer,"furnace_auction_sync");
       await waitFor(()=>auctionDone,"拍卖结算超时",600000);
+      if (book.incomplete && !roomClosed) {
+        await save({stage:"拍卖已结束，正在核对成交明细"});
+        emit(observer,"furnace_auction_sync");
+        const deadline=now()+4000;
+        while(book.incomplete&&!roomClosed&&now()<deadline){guard();await delay(120);}
+      }
       await book.drain();
     } finally { clearInterval(auctionSync); }
   }
-  async function leaveSettledRoom() {
-    guard();
+  async function leaveManaged(beforeStart=false) {
+    if(!beforeStart)guard();
     leaving=true;
-    if (!roomClosed) await save({stage:"结算完成，正在退出熔炉房间"});
+    if (!roomClosed&&!beforeStart) await save({stage:"结算完成，正在退出熔炉房间"});
     // Only managed players have sockets. The host leaves last, after the others
     // have acknowledged their exits. Never reconnect or send a leave for the fighter.
-    for (let i=sockets.length-1;i>=0 && !roomClosed;i--) {
+    for (let i=joinedCount-1;i>=0 && !roomClosed;i--) {
       const m=members[i], socket=sockets[i];
       if (m===fighter) continue;
-      guard();
-      const reason=m.name+" 退房未确认，请在官网核对原房间";
-      requireState(socket.connected,reason);
-      let left=false;
-      const ack=p=>{
-        const id=p?.userId??p?.playerId;
-        if (left || roomClosed || !matchesLobby(p) || (id!=null && !same(id,m.userId))) return;
-        if (accepted(p)) left=true;
-        else fail(reason);
-      };
-      const rejected=p=>{if (!left && !roomClosed && matchesLobby(p)) fail(reason);};
-      socket.on("game_left_room",ack);
-      socket.on("game_error",rejected);
-      try {
-        socket.emit("game_leave_room",{roomId:room.id,userId:m.userId});
-        await waitFor(()=>left || roomClosed || !socket.connected,reason,5000);
-        requireState(left || roomClosed,reason);
-      } finally {
-        socket.off("game_left_room",ack);
-        socket.off("game_error",rejected);
-      }
+      if(!beforeStart)guard();
+      roomClosed=await leaveMember(socket,m,room.id,{closed:()=>roomClosed,now,delay});
     }
     return {roomClosed};
   }
@@ -405,13 +399,19 @@ export async function runFurnace({members,connect,save,signal,party,recheck,now=
     await waitFor(()=>complete,"本场结算尚未确认",90000,true);
     await save({stage:"核对翻牌与竞拍",rewards:rewardsFor(members,complete.rewards)});
     await finishAuction();
-    return await leaveSettledRoom();
+    const exit=await leaveManaged();
+    if(complete.auctionActive&&book.incomplete)exit.auctionIncomplete=true;
+    return exit;
   } finally {
-    fail("房间流程已结束");
-    for(const [i,s] of sockets.entries()){
-      if(party&&room&&!started&&s.connected)s.emit("game_leave_room",{roomId:room.id,userId:members[i].userId});
-      if(s.connected)s.disconnect();
+    try{
+      if(party&&room&&!started){
+        await leaveManaged(true);
+        await save({creating:false,roomClosed,managedLeft:true});
+      }
+    }finally{
+      fail("房间流程已结束");
+      for(const s of sockets)if(s.connected)s.disconnect();
+      await book.drain();
     }
-    await book.drain();
   }
 }

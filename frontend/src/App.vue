@@ -16,6 +16,7 @@ import Logs from './Logs.vue'
 import Access from './Access.vue'
 import Signin from './Signin.vue'
 import GangBoss from './GangBoss.vue'
+import Tower from './Tower.vue'
 import Dungeon from './Dungeon.vue'
 import Furnace from './Furnace.vue'
 import LukeRaid from './LukeRaid.vue'
@@ -26,6 +27,7 @@ const menu=[
  {id:'territory',title:'抢地盘',icon:Flag},
  {id:'signin',title:'活动签到',icon:CalendarCheck},
  {id:'boss',title:'帮派 Boss',icon:Swords},
+ {id:'tower',title:'斗神塔',icon:Layers},
  {id:'dungeon',title:'组队秘境',icon:Castle},
  {id:'furnace',title:'失落熔炉',icon:Flame},
  {id:'lukeRaid',title:'光暗核心攻坚',icon:Sun},
@@ -41,7 +43,7 @@ const sidebar=ref(false),collapse=ref(false),user=ref(''),password=ref(''),login
 const modal=ref(false),target=ref(''),form=ref({username:'',password:'',name:''})
 const accountLabel=computed(()=>accounts.value.find(a=>a.id===target.value)?.name)
 const nickname=computed(()=>me.value?.displayName||me.value?.username||'')
-let timer:number
+let timer:number,disposed=false
 watch(theme,key=>{
  const root=document.documentElement
  if(key==='classic')delete root.dataset.theme
@@ -49,17 +51,17 @@ watch(theme,key=>{
  root.classList.toggle('dark',key==='night')
  collapse.value=false
 },{immediate:true})
+async function poll(){
+ if(disposed)return
+ if(me.value&&!document.hidden)await refresh()
+ if(!disposed)timer=window.setTimeout(poll,3000)
+}
 onMounted(async()=>{
  try{await init()}catch(e){if(!message(e).includes('unauthorized'))loginError.value=message(e)}
  finally{loading.value=false}
- let pending=false
- timer=window.setInterval(async()=>{
-  if(!me.value||document.hidden||pending)return
-  pending=true
-  try{await refresh()}finally{pending=false}
- },3000)
+ if(!disposed)timer=window.setTimeout(poll,3000)
 })
-onBeforeUnmount(()=>clearInterval(timer))
+onBeforeUnmount(()=>{disposed=true;clearTimeout(timer)})
 watch(me,v=>{if(!v){modal.value=false;sidebar.value=false;form.value={name:'',username:'',password:''}}})
 async function login(){
  if(loginBusy.value)return
@@ -169,6 +171,7 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
      <Access v-else-if="page==='users'||page==='network'" :key="page+selected"/>
      <Signin v-else-if="page==='signin'" :key="selected"/>
      <GangBoss v-else-if="page==='boss'" :key="selected"/>
+     <Tower v-else-if="page==='tower'" :key="selected"/>
      <Dungeon v-else-if="page==='dungeon'"/>
      <Furnace v-else-if="page==='furnace'"/>
      <LukeRaid v-else-if="page==='lukeRaid'"/>
@@ -184,7 +187,8 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
 <el-dialog v-model="modal" :title="target?'续登 · '+accountLabel:'添加游戏账号'" width="440px" :close-on-click-modal="false" @closed="form.password=''">
  <form class="stack" @submit.prevent="saveGame">
   <label v-if="!target">备注名<el-input v-model="form.name" placeholder="选填，例如种菜 1"/></label>
-  <label>游戏账号<el-input v-model="form.username" autocomplete="off" placeholder="请输入游戏账号"/></label>
+  <label>游戏账号<el-input v-model="form.username" :readonly="!!target&&!!accounts.find(a=>a.id===target)?.username" autocomplete="off" placeholder="请输入游戏账号"/></label>
+  <small v-if="target">续登只更新原账号的登录状态。使用其他角色请另行添加账号。</small>
   <label>游戏密码<el-input v-model="form.password" type="password" show-password autocomplete="new-password" :placeholder="target?'留空使用已保存的密码':'请输入游戏密码'"/></label>
   <small>登录信息保存在你的服务器上，用于游戏账号续登。</small>
   <div class="actions"><el-button @click="modal=false">取消</el-button><el-button native-type="submit" type="primary" :loading="busy.has('game')">{{target?'登录':'登录并添加'}}</el-button></div>

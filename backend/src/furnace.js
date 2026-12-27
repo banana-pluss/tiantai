@@ -6,6 +6,7 @@ import {readGameStatus} from "./luke-entry.js";
 import {io} from "./luke-socket-client.js";
 import {connectLobby} from "./game-lobby.js";
 import {runFurnace} from "./furnace-room.js";
+import {priorRooms,scanHistory,leaveHistory} from "./furnace-history.js";
 
 function check(condition,reason) { if (!condition) throw Error(reason); }
 const count = n => typeof n==="number" && Number.isSafeInteger(n) && n>=0 ? n : null;
@@ -39,6 +40,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
   const doc=storage?.globalDoc("furnace");
   let root=await (doc ? doc.readDocument({}) : readJson(dataFile,{}));
   const active=new Map(), changing=new Set(), locks=new Set(), refreshing=new Map(), entries=new Map();
+  const roomChecks=new Map(),checking=new Map();
   let tail=Promise.resolve(),stopping=false;
   const get=id=>root[id] ?? blank();
   function update(id,change) {
@@ -75,6 +77,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       choices:linked?.choices(user.id,s.members)??[],
       members:s.members.map(m=>({id:m.id,name:m.name,username:m.username,linked:!!m.accountId,entry:entries.get(m.id)})),
       teams:s.teams,fighter:fighterOf(s),revision:s.revision,
+      roomCheck:roomChecks.get(user.id),checking:checking.has(user.id),
       history:s.history.map(row=>fighterRewarded(row)?{...row,fighterRewarded:true}:row),
       active:active.has(user.id),jobId:active.get(user.id)?.id,refreshing:refreshing.has(user.id),
       mysql:!!doc,review:s.history[0]?.state==="review"
@@ -117,6 +120,70 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     const task=sync(id,structuredClone(get(id).members))
       .catch(e=>logger?.warn("furnace",errorMessage(e))).finally(()=>refreshing.delete(id));
     refreshing.set(id,task);
+  }
+  async function checkHistory(id,action,input){
+    const s=get(id);
+    const records=priorRooms(s);
+    const guard=()=>check(!stopping&&users.findById(id)?.enabled&&get(id)===s&&!active.has(id),"任务或账号已变化，未执行退房");
+    guard();
+    check(input.revision===s.revision,"账号或分队已变化，请刷新");
+    const last=roomChecks.get(id);
+    const cleanup=action==="leave-old-room";
+    let target,member;
+    if(cleanup){
+      const selected=last?.rooms.find(r=>r.runId===input.runId&&r.roomId===input.roomId&&r.memberId===input.memberId);
+      check(input.confirm===true&&selected,"请先核对并确认要退出的历史房间");
+      target=records.find(r=>r.run.id===selected.runId&&r.run.roomId===selected.roomId);
+      member=target?.hosts.find(m=>m.id===selected.memberId);
+      check(member,"历史成员已变化，请重新核对");
+    }else{
+      if(!records.length){
+        roomChecks.set(id,{at:now(),rooms:[],blocked:0});
+        return;
+      }
+      // One observer is sufficient for the whole list. Do not log in the roster.
+      member=records.flatMap(r=>r.hosts).find(m=>!locks.has(String(m.userId))&&(m.accountId||m.token));
+      check(member,"没有可用于核对的已登录托管角色");
+    }
+    roomChecks.delete(id);
+    const key=String(member.userId);
+    check(!locks.has(key),"角色正在参加其他熔炉任务");
+    const release=linked?.reserve([member]);
+    locks.add(key);
+    let socket;
+    try{
+      const m=structuredClone(member);
+      let authenticated;
+      const factory=(...args)=>{
+        const connection=socketFactory(...args);
+        connection.once("authenticated",reply=>{if(reply?.success)authenticated=reply.userId;});
+        return connection;
+      };
+      try{
+        socket=m.accountId?await linked.connect(id,m,factory):await connectLobby(apiBase,m,network(id),factory,true);
+      }catch{throw Error(m.name+" 无法连接大厅，请检查登录状态和网络后重新核对");}
+      guard();
+      check(authenticated!=null&&String(authenticated)===key,"大厅角色与原成员不符，已停止");
+      if(!cleanup){
+        const result=await scanHistory(records,socket,m);
+        guard();
+        roomChecks.set(id,{...result,at:now()});
+        return;
+      }
+      const result=await leaveHistory(target,socket,m,guard);
+      const at=now();
+      await update(id,d=>{
+        const row=d.history.find(r=>r.id===target.run.id&&r.roomId===target.run.roomId);
+        check(row,"记录已变化，请在官网核对原房间");
+        row.cleanup={at,message:result.message};
+        if(result.roomClosed)row.roomClosed=true;
+      });
+      roomChecks.set(id,{...last,rooms:last.rooms.filter(r=>r.roomId!==target.run.roomId),message:result.message});
+    }finally{
+      socket?.disconnect();
+      locks.delete(key);
+      release?.();
+    }
   }
   async function batch(id,teams,controller,party) {
     const signal=controller.signal;
@@ -168,9 +235,11 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
             }
           },
           connect:m=>m.accountId?linked.connect(id,m,socketFactory):connectLobby(apiBase,m,network(id),socketFactory,true)});
+        const departed={roomClosed:!!exit?.roomClosed,managedLeft:!!exit,creating:false};
         const finished=exit?.roomClosed?"本场已结束，房间已解散":"本场已结束，托管账号已退房";
+        const auctionWarning=exit?.auctionIncomplete?"拍卖已结束，成交明细不全，请在官网核对":"";
         if (party) {
-          await save({state:"done",stage:finished});
+          await save({...departed,state:auctionWarning?"review":"done",stage:auctionWarning||finished});
           await sync(id,members);
           return;
         }
@@ -181,8 +250,9 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         const warning=fighterRewarded(get(id).history[0]) ? "打手获得通关奖励，已停止后续队伍，请核对官网次数" :
           remaining!=null && remaining<before ? "打手剩余次数减少，请核对官网结算" :
           remaining==null || after.reason ? "未能确认打手结算后资格，请核对官网次数" : "";
-        await save({fighterRemainingAfter:remaining,state:warning?"review":"done",stage:warning||finished});
-        if (warning) return;
+        const warnings=[warning,auctionWarning].filter(Boolean).join("；");
+        await save({...departed,fighterRemainingAfter:remaining,state:warnings?"review":"done",stage:warnings||finished});
+        if (warnings) return;
         previousRemaining=remaining;
       } catch(e) {
         const row=get(id).history[0];
@@ -221,6 +291,16 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     try {
       if (refreshing.has(id)) await refreshing.get(id);
       check(!stopping,"服务正在关闭");
+      if(action==="check-rooms"||action==="leave-old-room"){
+        const task=checkHistory(id,action,input);
+        checking.set(id,task);
+        try{await task;}
+        catch(e){
+          roomChecks.set(id,{at:now(),rooms:[],blocked:0,error:"历史房间核对未完成，请检查登录或房间状态后重新核对"});
+          throw e;
+        }finally{checking.delete(id);}
+        return view(user);
+      }
       if (action==="review") {
         check(s.history[0]?.state==="review" && input.runId===s.history[0].id,"待核对记录已变化");
         await update(id,d=>{d.history[0].state="archived";});
@@ -229,7 +309,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       check(s.history[0]?.state!=="review","请先核对上场房间");
       check(s.history[0]?.state!=="running","上场任务存储异常，请先核对记录并重启服务");
       check(input.revision===s.revision,"账号或分队已变更，请刷新");
-      const edit=change=>update(id,d=>{change(d);d.revision=uuid();});
+      const edit=change=>update(id,d=>{change(d);d.revision=uuid();roomChecks.delete(id);});
       if(action==="link"&&linked){
         const rows=await linked.link(id,s.members,input.ids);
         await edit(d=>d.members.push(...rows.map(m=>({...m,id:uuid()}))));
@@ -274,6 +354,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
           check(ids.length===3&&new Set(ids).size===3&&ids.every(key=>s.members.some(m=>m.id===key)),"队伍成员无效，请重新保存分组");
         }
         const job={controller:new AbortController(),id:uuid(),party};
+        roomChecks.delete(id);
         active.set(id,job);
         job.task=batch(id,teams,job.controller,party)
           .catch(e=>logger?.error("furnace",errorMessage(e)))
@@ -285,7 +366,8 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
   async function removeUser(id) {
     const job=active.get(id);
     job?.controller.abort();
-    await Promise.allSettled([job?.task,refreshing.get(id)]);
+    await Promise.allSettled([job?.task,refreshing.get(id),checking.get(id)]);
+    roomChecks.delete(id);
     get(id).members.forEach(m=>entries.delete(m.id));
     await update(id,null);
   }
@@ -293,7 +375,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     stopping=true;
     const jobs=[...active.values()];
     jobs.forEach(job=>job.controller.abort());
-    await Promise.allSettled([...jobs.map(j=>j.task),...refreshing.values()]);
+    await Promise.allSettled([...jobs.map(j=>j.task),...refreshing.values(),...checking.values()]);
     await tail;
   }
   return {operate,view,summary,removeUser,stopAll};

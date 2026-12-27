@@ -68,7 +68,7 @@ function left(id:string,t:Team){
  if(t.type!=='sequence')return count(entries[t.type])
  return (data.value?.normal||[]).map(k=>data.value?.types[k]+' '+(entries[k]?.locked?'锁':entries[k]?.remaining??'—')).join(' · ')
 }
-let timer:number,version=0
+let timer:number,version=0,disposed=false
 function accept(v:View,reset=false){
  data.value=v;error.value=''
  if(reset||!dirty.value){
@@ -121,8 +121,13 @@ function save(){
   return ElMessage.warning('每队需要 2～4 名有效成员和每日时间')
  void act('save',{teams:teams.value},teams.value.some(t=>t.enabled)?'保存后，已开启定时的队伍每天按北京时间运行。'+prompt:'')
 }
-onMounted(()=>{void load(true);timer=window.setInterval(()=>{if(!document.hidden)void load()},2500)})
-onBeforeUnmount(()=>{version++;clearInterval(timer)})
+async function poll(initial=false){
+ if(disposed)return
+ if(initial||!document.hidden)await load(initial)
+ if(!disposed)timer=window.setTimeout(poll,2500)
+}
+onMounted(()=>void poll(true))
+onBeforeUnmount(()=>{disposed=true;version++;clearTimeout(timer)})
 </script>
 
 <template>

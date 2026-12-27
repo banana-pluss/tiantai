@@ -167,11 +167,33 @@ export async function registerSigningKey(apiBase, token, cookie = "", network = 
   return { publicKeyJwk, privateKeyJwk };
 }
 
+// A panel slot owns the scheduler and today's progress. Never rebind it to another role.
+export function checkGameAccount(accounts, slot, username, gameUserId) {
+  const name = String(username || "").trim();
+  if (slot?.username && name !== slot.username.trim()) throw Error("续登不能更换游戏账号，请另行添加账号");
+  if (slot?.gameUserId != null && String(slot.gameUserId) !== String(gameUserId ?? "")) {
+    throw Error("续登返回的游戏角色与原角色不一致，未更新登录状态");
+  }
+  const duplicate = accounts.some(a => a !== slot && (
+    (name && a.username?.trim().toLowerCase() === name.toLowerCase()) ||
+    (gameUserId != null && String(a.gameUserId ?? "") === String(gameUserId))
+  ));
+  if (duplicate) throw Error("该游戏账号已添加过，请在原账号上续登");
+}
+
+export function loginRole(login) {
+  const user = login.user;
+  return user?.id ?? user?.userId ?? user?.uid;
+}
+
 /** 一步完成：账号密码登录 + 生成并注册签名密钥 */
-export async function loginAndBind(apiBase, username, password, network = {}) {
+export async function loginAndBind(apiBase, username, password, network = {}, validate) {
   const login = await passwordLogin(apiBase, username, password, network);
+  const gameUserId = loginRole(login);
+  validate?.(gameUserId);
   const keys = await registerSigningKey(apiBase, login.token, login.cookie || "", network);
   return {
+    gameUserId,
     token: login.token,
     expiresAt: login.expiresAt,
     username: String(username || "").trim(),
