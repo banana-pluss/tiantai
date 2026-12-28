@@ -8,6 +8,7 @@ export function rate(row:DuelRow){
 export function duelCategory(row:DuelRow,minPercent:number|null){
  const score=rate(row)
  if(score===null)return row.state==='failed'||row.state==='ready'?'failed':'pending'
+ if(row.stale)return 'stale'
  if(minPercent===null)return 'ready'
  // Use the same fractional threshold as filterByWinRate, including exact ties.
  return score>=Math.round(minPercent*10)/1000?'pass':'below'
@@ -20,9 +21,13 @@ export function matchDuels(rows:DuelRow[],query:string){
   r.locations?.some(place=>place.toLowerCase().includes(term)))
 }
 
-export function rankDuels(rows:DuelRow[],order:string){
+export function duelTime(row:DuelRow){
+ return row.simulatedAt||row.snapshotAt||row.attemptedAt||0
+}
+
+export function rankDuels(rows:DuelRow[],order='time'){
  return [...rows].sort((a,b)=>{
-  if(order==='time')return (b.snapshotAt||0)-(a.snapshotAt||0)
+  if(order==='time')return duelTime(b)-duelTime(a)
   const x=rate(a),y=rate(b)
   if(x===null||y===null)return Number(x===null)-Number(y===null)
   return order==='asc'?x-y:y-x
@@ -39,4 +44,5 @@ export function matchReports(rows:BattleReport[],map:string,query:string){
  const term=query.trim()
  return rows.filter(r=>(!map||r.mapName===map)&&(!term||
   [r.mapName,r.slotName,r.status,r.detail].some(v=>v?.includes(term))))
+  .sort((a,b)=>(b.at||0)-(a.at||0))
 }

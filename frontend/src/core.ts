@@ -34,11 +34,11 @@ export interface Farm {enabled:boolean;crop:Crop;eveningCrop:Crop;crops:Crop[];e
 export interface Territory {attackReview?:{id:string;at:number;mapName:string;slotName:string}|null;maps:{name:string;slug:string;selected:boolean}[];autoRegister:boolean;skipAttackWhenHasTerritory:boolean;contributionFilterEnabled:boolean;contributionMin:number;smartOrder:boolean;duelFilterEnabled:boolean;duelMinRate:number;restEnabled:boolean;openHourStart:number;openHourEnd:number;readGapMs:number;writeGapMs:number;detailTtlMs:number;maxWritesPerMinute:number;supplyEnabled:boolean;supplyMaxAttempts:number}
 export interface Profile {id:string;name:string;webhook:string;keyword:string;label:string;hasSecret?:boolean}
 export interface Notify {enabled:boolean;landLoss?:boolean;profileId:string;profiles:Profile[];keyword:string;label:string}
-export interface DuelRow {enemyId:string;nickname?:string;locations?:string[];retryable?:boolean;state:'ready'|'pending'|'fetching'|'failed';wins?:number;draws?:number;losses?:number;trials:number;rate?:number;snapshotAt?:number;simulatedAt?:number;error?:string}
+export interface DuelRow {enemyId:string;nickname?:string;locations?:string[];stale?:boolean;attemptedAt?:number;retryable?:boolean;state:'ready'|'pending'|'fetching'|'failed';wins?:number;draws?:number;losses?:number;trials:number;rate?:number;snapshotAt?:number;simulatedAt?:number;error?:string}
 export interface Duel {
  enabled:boolean;leadMinutes:number;status:string;rows:DuelRow[];day:string;engineVersion?:string;trials?:number;summary?:string;active?:number
  customRefresh?:boolean;refreshMinutes?:number
- self?:{updatedAt:number;refreshing:boolean;total:number;done:number;error:string}
+ self?:{updatedAt:number;refreshing:boolean;error:string}
 }
 export interface BattleStep {at:number;rank?:number|null;status:string;detail:string}
 export interface BattleReport extends BattleStep {key?:string;mapName:string;slotName:string;final:boolean;tone:string;steps?:BattleStep[]}

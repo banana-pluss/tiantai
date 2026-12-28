@@ -525,7 +525,7 @@ ApiClient.prototype.request=async function(method,path,o){
      settings=pg.locator('[aria-label="自身战斗配置"]')
      minutes=settings.get_by_role('spinbutton',name='刷新间隔（分钟）')
      settings.wait_for()
-     assert minutes.is_disabled() and minutes.input_value()=='30'
+     assert minutes.is_disabled() and minutes.input_value()=='600'
      assert settings.get_by_role('button',name='立即刷新自身配置').is_disabled()
      settings.locator('input[type=checkbox]:enabled').wait_for(state='attached')
      settings.locator('.el-checkbox').click()
@@ -542,7 +542,7 @@ ApiClient.prototype.request=async function(method,path,o){
      settings.locator('.el-checkbox').click()
      settings.get_by_text('保存间隔').click()
      settings.get_by_text('保存间隔').wait_for(state='hidden')
-     assert minutes.is_disabled() and minutes.input_value()=='30'
+     assert minutes.is_disabled() and minutes.input_value()=='600'
      pg.locator('.records .el-switch').click()
      settings.wait_for(state='hidden')
      with pg.expect_response(lambda r:'/api/territory/control?account=acc3' in r.url) as terr:

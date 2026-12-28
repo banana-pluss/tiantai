@@ -422,7 +422,7 @@ test("a self refresh during the final check cancels queued writes using pre-refr
       if (++reads===2) version++;
       return {mine:[]};
     }});
-    f.runner.setDuel({enabled:true,rate:()=>0.8,replayVersion:()=>version},"a");
+    f.runner.setDuel({enabled:true,rate:()=>0.8,selfVersion:()=>version},"a");
     await f.runner.runOnce();
     assert.deepEqual(f.writes,[]);
     assert.deepEqual(f.state.pendingRounds,{});

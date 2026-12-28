@@ -3,7 +3,7 @@ import {computed,nextTick,reactive,ref,watch} from 'vue'
 import {ChartNoAxesColumn,ScrollText,ChevronDown,Search,Inbox,Info} from 'lucide-vue-next'
 import {preview,fmt,reportDay,refresh,type BattleReport,type Duel,type DuelRow,type Territory} from './core'
 
-import {duelCategory,matchDuels,matchReports,rankDuels,rate,reportGroup,reportLabels} from './territoryRecords'
+import {duelCategory,duelTime,matchDuels,matchReports,rankDuels,rate,reportGroup,reportLabels} from './territoryRecords'
 import DuelSelf from './DuelSelf.vue'
 
 const props=defineProps<{duel?:Duel|null;control:Territory;loadedDay?:string;reports:BattleReport[];loading:boolean}>()
@@ -26,7 +26,7 @@ const duelGroup=(row:DuelRow)=>duelCategory(row,filtered.value?props.control.due
 const expanded=ref('')
 const map=ref('')
 const maps=computed(()=>[...new Set(reports.value.map(r=>r.mapName).filter(Boolean))])
-const order=ref('desc')
+const order=ref('time')
 const makeQuery=()=>({search:'',filter:'all',page:1,size:8})
 const duels=reactive(makeQuery()), battles=reactive(makeQuery())
 const query=computed(()=>isDuel.value?duels:battles)
@@ -38,18 +38,20 @@ watch(maps,names=>{if(!names.includes(map.value))map.value=''})
 function duelStatus(r:DuelRow){
  if(r.state==='failed')return r.retryable?'待重新模拟':'取数失败'
  if(r.state==='fetching')return '刷新中'
- return {pass:'已达标',below:'未达标',ready:'已就绪',pending:'待计算',failed:'数据异常'}[duelGroup(r)]
+ return {stale:'旧配置',pass:'已达标',below:'未达标',ready:'已就绪',pending:'待计算',failed:'数据异常'}[duelGroup(r)]
 }
 const keyOf=(r:BattleReport)=>r.key||[r.mapName,r.slotName].join('|')
 const duelMatches=computed(()=>matchDuels(duelRows.value,duels.search))
 const reportMatches=computed(()=>matchReports(reports.value,map.value,battles.search))
+const hasStale=computed(()=>duelRows.value.some(r=>r.stale))
 const options=computed(()=>{
  const labels= isDuel.value
-  ? [['all','全部'],...(filtered.value?[['pass','已达标'],['below','未达标']]:[['ready','已就绪']]),['pending','计算中'],['failed','异常']]
+  ? [['all','全部'],...(filtered.value?[['pass','已达标'],['below','未达标']]:[['ready','已就绪']]),...(hasStale.value?[['stale','旧配置']]:[]),['pending','计算中'],['failed','异常']]
   : [['all','全部'],...Object.entries(reportLabels)]
  const groups=isDuel.value?duelMatches.value.map(duelGroup):reportMatches.value.map(reportGroup)
  return labels.map(([key,name])=>({key,name,count:key==='all'?groups.length:groups.filter(g=>g===key).length}))
 })
+watch(hasStale,has=>{if(!has&&duels.filter==='stale')duels.filter='all'})
 const ranked=computed(()=>rankDuels(duels.filter==='all'?duelMatches.value:
  duelMatches.value.filter(r=>duelGroup(r)===duels.filter),order.value))
 const history=computed(()=>reportMatches.value.filter(r=>battles.filter==='all'||reportGroup(r)===battles.filter))
@@ -93,7 +95,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
   <small>历史保留近 30 天，最多 1500 条</small>
  </div>
  <div class="note" v-if="isDuel">
-  <span v-if="filtered">最低胜率 <b>{{control.duelMinRate}}%</b>，未就绪或未达标的对手会被跳过</span>
+  <span v-if="filtered">最低胜率 <b>{{control.duelMinRate}}%</b>，旧配置、未就绪或未达标的对手会被跳过</span>
   <span v-if="control.smartOrder&&duel?.enabled">智能排序 · 胜率 × 每小时贡献</span>
   <span v-else-if="!filtered">{{duel?.enabled?'优先选择胜率高的对手，未就绪的排在最后':'本账号未开启预热，胜率筛选未生效'}}</span>
   <el-popover trigger="click" :width="275" placement="bottom">
@@ -110,7 +112,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
   <div class="tools">
    <el-input v-model="query.search" :aria-label="isDuel?'搜索对手 ID、昵称或地块':'搜索地块或结果'" clearable :prefix-icon="Search" :placeholder="isDuel?'ID / 昵称 / 地块':'搜索地块或结果'"/>
    <select v-if="isDuel" v-model="order" aria-label="排序方式">
-    <option value="desc">胜率从高到低</option><option value="asc">胜率从低到高</option><option value="time">最近取样</option>
+    <option value="time">时间从新到旧</option><option value="desc">胜率从高到低</option><option value="asc">胜率从低到高</option>
    </select>
    <select v-else v-model="map" aria-label="按区域筛选">
     <option value="">全部区域</option><option v-for="name in maps" :key="name">{{name}}</option>
@@ -124,7 +126,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
   <template v-else>{{isDuel?(duel?.enabled?'今日暂无已预热对手':'暂无胜率数据'):'暂无战报'}}</template>
  </div>
  <table v-else-if="isDuel" aria-label="乐斗胜率估算">
-  <thead><tr><th>对手 / 最近巡检地块</th><th>胜率</th><th>状态</th><th>胜 / 平 / 负</th><th>场次</th><th>模拟时间</th></tr></thead>
+  <thead><tr><th>对手 / 最近巡检地块</th><th>胜率</th><th>状态</th><th>胜 / 平 / 负</th><th>场次</th><th>更新时间</th></tr></thead>
   <tbody>
    <tr v-for="r in visibleDuels" :key="r.enemyId" :class="duelGroup(r)">
     <td class="enemy">
@@ -134,13 +136,13 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
     <td class="score">
      <div v-if="rate(r)!==null" class="meter">
       <b>{{(r.rate!*100).toFixed(1)}}%</b>
-      <div class="track"><div :style="{width:r.rate!*100+'%'}"/><i v-if="filtered" :style="{left:control.duelMinRate+'%'}" :title="'最低胜率 '+control.duelMinRate+'%'"/></div>
+      <div class="track"><div :style="{width:r.rate!*100+'%'}"/><i v-if="filtered&&!r.stale" :style="{left:control.duelMinRate+'%'}" :title="'最低胜率 '+control.duelMinRate+'%'"/></div>
      </div><span v-else>—</span>
     </td>
     <td class="state"><span class="tag">{{duelStatus(r)}}</span></td>
     <td class="record"><template v-if="r.state==='ready'"><strong>{{r.wins}}</strong> / {{r.draws}} / {{r.losses}}</template><template v-else>—</template></td>
     <td class="trials">{{r.state==='ready'?r.trials:'—'}}</td>
-    <td class="time" :title="r.snapshotAt?'对手取样时间 '+fmt(r.snapshotAt):''">{{timestamp(r.simulatedAt)}}</td>
+    <td class="time" :title="r.snapshotAt?'对手取样时间 '+fmt(r.snapshotAt):''">{{timestamp(duelTime(r))}}</td>
    </tr>
   </tbody>
  </table>
@@ -155,7 +157,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
     <ChevronDown v-if="canOpen(r)"/>
    </button>
    <ol v-if="expanded===keyOf(r)&&canOpen(r)">
-    <li v-for="(step,i) in (r.steps?.length?[...r.steps].reverse():[r])" :key="i">
+    <li v-for="(step,i) in (r.steps?.length?[...r.steps].sort((a,b)=>b.at-a.at):[r])" :key="i">
      <span class="time">{{timestamp(step.at)}}</span>
      <span>{{step.status}}{{step.rank?' · 第 '+step.rank+' 名':''}}</span>
      <p v-if="step.detail">{{step.detail}}</p>
@@ -198,6 +200,7 @@ select{border:1px solid var(--el-border-color);background:var(--base);border-rad
 .result-success,.pass{--tone:var(--positive)}
 .below,.result-warning,.failed{--tone:var(--negative)}
 .ready,.pending,.result-pending{--tone:var(--brand)}
+.stale{--tone:var(--soft)}
 .result-neutral{--tone:var(--soft)}
 .tag{display:inline-flex;gap:6px;font-size:12px;padding:4px 9px;color:var(--tone);background:color-mix(in srgb,var(--tone) 9%,var(--base));white-space:nowrap;border-radius:6px;line-height:1.4;font-weight:550}
 .tag::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
@@ -259,7 +262,7 @@ li p{color:var(--soft);white-space:pre-wrap}
  .record{grid-area:3/1}.record:before{content:'胜 / 平 / 负';margin-right:7px}
  .trials{grid-area:3/2;text-align:right}.trials:after{content:' 场'}
  tr:is(.pending,.failed) :is(.trials,.record){display:none}
- td.time{grid-area:4/1/5/3;text-align:left}.time:before{content:'模拟 '}.battle .time:before{content:none}
+ td.time{grid-area:4/1/5/3;text-align:left}.time:before{content:'更新 '}.battle .time:before{content:none}
  .summary{grid-template-columns:minmax(0,1fr) auto 18px;gap:7px;padding:13px 0}
  .location{grid-area:1/1}.location small{display:inline;margin-left:8px}
  .summary .time{grid-area:3/1;text-align:left}.rank{grid-area:3/2}

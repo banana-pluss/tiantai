@@ -19,7 +19,7 @@ import { Pacer, pacerFor } from "./pacer.js";
 import { readJson, writeJsonAtomic, isRateLimitError, chinaDateKey } from "./utils.js";
 
 const DUEL_PREFIX = "duel-engine-v2:";
-const DEFAULT_REFRESH = 30;
+const DEFAULT_REFRESH = 600;
 const validMinutes = n => Number.isInteger(n) && n >= 1 && n <= 1440;
 
 // Panel and simulation both use tenths of a percentage point (1000 trials).
@@ -206,7 +206,6 @@ export class DuelService {
       trials: 1000,
       now: this.now,
       collect: this.fetcher || ((ctx) => this.#collectFriend(ctx)),
-      refreshDue: (id, at, now) => this.#refreshDue(id, at, now),
     });
     await this.daily.init();
     return this;
@@ -319,15 +318,8 @@ export class DuelService {
     return t?.api || null;
   }
 
-  replayVersion(accountId) {
-    return this.daily?.replayVersion(accountId) ?? 0;
-  }
-
-  #refreshDue(id, updatedAt, now) {
-    if (now < updatedAt + (this.intervals.get(id) ?? DEFAULT_REFRESH) * 60000) return false;
-    // Don't continually reset a long batch at short refresh intervals.
-    // A local simulation in retry backoff must not block the next refresh.
-    return !this.daily.pendingReplay(id).some(enemy => this.daily.needsEvaluation(id, enemy, false));
+  selfVersion(accountId) {
+    return this.daily?.selfVersion(accountId) ?? 0;
   }
 
   refreshSelf(accountId) {
@@ -357,16 +349,13 @@ export class DuelService {
   }
 
   #selfWork(now, candidates) {
-    const replay = [];
     for (const acct of this.accounts) {
       const id = acct.id;
       if (!this.enabledFor(id) || !acct.api || acct.enabled === false) continue;
       const { updatedAt } = this.daily.selfStatus(id);
       if (!updatedAt) continue;
-      for (const enemyId of this.daily.pendingReplay(id))
-        replay.push({ accountId: id, enemyId, cachedOnly: true });
       if (this.refreshing.size >= this.cfg.maxWorkers ||
-          !this.#refreshDue(id, updatedAt, now) ||
+          now < updatedAt + (this.intervals.get(id) ?? DEFAULT_REFRESH) * 60000 ||
           this.refreshing.has(id) || this.refreshErrors.get(id)?.retryAt > now ||
           this.#paused(id) || this.territories.get(id)?.canRefreshDuelSelf?.() === false) continue;
       const pacer = this.#pacerFor(id);
@@ -377,7 +366,6 @@ export class DuelService {
           !this.daily.hasOpponent(id, item.enemyId))) continue;
       void this.refreshSelf(id).catch(() => {});
     }
-    return replay;
   }
 
   /**
@@ -392,9 +380,8 @@ export class DuelService {
     try { work = await this.#candidates() || []; }
     catch (error) { this.lastSummary = "读取候选失败：" + String(error?.message || error).slice(0, 120); return; }
     if (this.stopped) return;
-    const replay = this.#selfWork(this.now(), work);
+    this.#selfWork(this.now(), work);
     if (this.engineRetryAt > this.now() || this.active >= limit) return;
-    if (replay.length) work = [...work, ...replay];
     if (!work?.length) { this.lastSummary = "没有需要预热的对手"; return; }
     const now = this.now();
     const leadMs = this.leadMinutes * 60_000;
@@ -402,7 +389,7 @@ export class DuelService {
     for (const item of work) {
       if (this.stopped || this.active >= limit) break;
       const { accountId, enemyId, opensAt } = item;
-      if (!this.enabledFor(accountId) || (!item.cachedOnly && this.#paused(accountId))) continue;
+      if (!this.enabledFor(accountId) || this.refreshing.has(accountId) || (!item.cachedOnly && this.#paused(accountId))) continue;
       if (opensAt && now + leadMs < opensAt) continue;
       const pacer = this.#pacerFor(accountId);
       if (!item.cachedOnly && pacer.leftMs?.() > 0) continue;

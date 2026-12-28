@@ -126,6 +126,7 @@ export class TerritoryRunner {
       logs: { at: 0, ok: false, value: null },
     };
     this.lastDetail = new Map();
+    this.detailVersions = new WeakMap();
     this.opponentLabels = new Map();
     this.windowClosedPauseUntil = 0;
     this.lastWriteAt = 0;
@@ -162,10 +163,12 @@ export class TerritoryRunner {
     if (!(attacksRemaining > 0)) return [];
     const ownKeys = new Set(mine.map((m) => `${m.mapId ?? m.map_id}|${m.slotId ?? m.slot_id}`));
     const result = [];
+    const version = this.duel?.selfVersion?.(accountId);
     for (const map of this.#configuredMaps()) {
       const slug = this.#resolveSlug(map, this.lastOverview.maps || []);
       const detail = this.lastDetail.get(slug);
-      if (!detail) continue;
+      // Only a new map observation can nominate targets after a loadout change.
+      if (!detail || (this.detailVersions.has(detail) && this.detailVersions.get(detail) !== version)) continue;
       const list = collectCandidates({
         detail: { ...detail, id: detail.id ?? detail.mapId ?? slug }, userId: this.cfg.userId ?? userId,
         now, cfg: this.cfg, attacked: this.state.attackedSlots || [], ownKeys,
@@ -311,7 +314,7 @@ export class TerritoryRunner {
     const now = this.nowMs(), overview = this.lastOverview;
     return this.cfg.enabled && this.cfg.autoRegister && this.#isOpenWindow(now) &&
       overview?.day === chinaDateKey(now) && overview.attacksRemaining > 0 &&
-      overview.duelVersion === this.duel?.replayVersion?.(this.duelAccountId) &&
+      overview.duelVersion === this.duel?.selfVersion?.(this.duelAccountId) &&
       (this.cfg.skipAttackWhenHasTerritory === false || (!overview.mineUnknown && !overview.mineList.length && now >= this.occupationUntil)) &&
       this.#configuredMaps().some(map => this.#resolveSlug(map, overview.maps) === slug);
   }
@@ -448,7 +451,7 @@ export class TerritoryRunner {
       // A self refresh can invalidate the entire ranking during a write gap
       // or the final ownership read. Never submit that queue with old rates.
       if (!this.lastOverview) return Math.max(1000, this.cfg.scanIntervalMs);
-      this.lastOverview.duelVersion = this.duel?.replayVersion?.(this.duelAccountId);
+      this.lastOverview.duelVersion = this.duel?.selfVersion?.(this.duelAccountId);
       const queue = this.#attackQueue(groups);
       const filtered = this.cfg.autoRegister ? candidates - queue.length : 0;
       for (const [index, { slot, detail, map, slug }] of queue.entries()) {
@@ -737,7 +740,10 @@ export class TerritoryRunner {
           label: `地图 ${map.name}`,
         }));
         const detail = this.#unwrapDetail(payload);
-        if (detail) this.lastDetail.set(slug, detail);
+        if (detail) {
+          this.lastDetail.set(slug, detail);
+          this.detailVersions.set(detail, this.duel?.selfVersion?.(this.duelAccountId));
+        }
         results.push({ map: map.name || slug, slug, detail });
       } catch (error) {
         this.logger.warn("territory", `读取地图 ${map.name || slug} 失败: ${errorMessage(error)}`);

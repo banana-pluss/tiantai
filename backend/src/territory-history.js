@@ -57,5 +57,5 @@ export function reportsForDay(state,day,now=Date.now()) {
   if (!/^\d{4}-\d\d-\d\d$/.test(day) || day<chinaDateKey(now-29*dayMs) || day>chinaDateKey(now)) return [];
   const start=Date.parse(day+"T00:00:00+08:00");
   if (!Number.isFinite(start) || chinaDateKey(start)!==day) return [];
-  return (state?.history ?? state?.results ?? []).filter(r=>r.at>=start && r.at<start+dayMs);
+  return (state?.history ?? state?.results ?? []).filter(r=>r.at>=start && r.at<start+dayMs).sort((a,b)=>b.at-a.at);
 }

@@ -50,28 +50,23 @@ function attackingSide(input) {
   return { attacker, gangContext, mentorContext, atkEquipCtx, marriageContext, classRaw, realmCtx };
 }
 
-function syncAttacker(record, input, at, target, replayAll = false) {
+// Refresh only the account's attacking side. A score stays visible as history
+// until the same opponent is eligible again with a different loadout.
+function syncAttacker(record, input, at, target) {
   if (!input?.attacker?.user_id) return;
   const side = attackingSide(input);
+  if (record.selfSide && record.selfSide.attacker.user_id !== side.attacker.user_id)
+    throw Error("乐斗角色与缓存不一致");
   const hash = fightKey(side);
-  // A manual or scheduled refresh starts a new simulation batch even for
-  // identical stats. Routine opponent sampling only invalidates changed inputs.
-  if (replayAll || record.selfHash !== hash) {
-    const pending = [];
-    for (const [id, enemy] of Object.entries(record.enemies)) {
-      if (enemy.state !== "ready" || !enemy.input?.attacker) continue;
-      if (enemy.input.attacker.user_id !== side.attacker.user_id) throw Error("乐斗角色与缓存不一致");
-      if (!replayAll && !record.selfHash && fightKey(attackingSide(enemy.input)) === hash) continue;
-      const { simulationError, ...snapshot } = enemy;
-      record.enemies[id] = { ...snapshot, input: { ...enemy.input, ...side } };
-      delete record.scores[id];
-      pending.push(id);
-    }
-    if (pending.length) record.replay = { version: (record.replay?.version ?? 0) + 1, total: pending.length, pending };
-    record.selfHash = hash;
-  }
+  if (record.selfHash && record.selfHash !== hash) record.selfVersion = (record.selfVersion || 0) + 1;
+  record.selfSide = side;
+  record.selfHash = hash;
   record.selfAt = at;
   record.selfTarget = target;
+}
+
+function effectiveInput(record, enemy) {
+  return record.selfSide ? { ...enemy.input, ...record.selfSide } : enemy.input;
 }
 
 function failure(error) {
@@ -99,13 +94,12 @@ function failure(error) {
  */
 export class DuelDaily {
   constructor({
-    file, logger = null, collect = null, engine = null, refreshDue = null,
+    file, logger = null, collect = null, engine = null,
     engineVersion = "", enginePrefix = "", trials = 1000, now = Date.now, dayKey = chinaDateKey,
   }) {
     this.file = file;
     this.logger = logger;
     this.collect = collect;
-    this.refreshDue = refreshDue;
     this.engine = engine;
     this.engineVersion = engineVersion;
     this.enginePrefix = enginePrefix;
@@ -157,6 +151,12 @@ export class DuelDaily {
         next.enemies[id] = { state: "failed", attemptedAt: Number(enemy.attemptedAt) || 0, error: INTERRUPTED };
       }
     }
+    // Older versions queued the entire day. Resume only eligible targets.
+    delete next.replay;
+    if (next.selfHash && !next.selfSide) {
+      const input = next.enemies[next.selfTarget]?.input;
+      if (input?.attacker) next.selfSide = attackingSide(input);
+    }
     // Upgrade older daily records which could contain several versions of our own loadout.
     if (!next.selfHash) {
       const latest = Object.entries(next.enemies)
@@ -171,6 +171,10 @@ export class DuelDaily {
         }
         syncAttacker(next, latest[1].input, latest[1].fetchedAt, latest[0]);
       }
+    }
+    for (const [id, score] of Object.entries(next.scores)) {
+      const input = next.enemies[id]?.input;
+      if (score && !score.selfHash && input?.attacker) score.selfHash = fightKey(attackingSide(input));
     }
     return next;
   }
@@ -217,6 +221,7 @@ export class DuelDaily {
       && score.wins >= 0 && score.draws >= 0 && score.wins + score.draws <= score.trials) {
       return {
         enemyId, state: "ready", wins: score.wins, draws: score.draws,
+        ...(score.selfHash !== record.selfHash ? { stale: true } : {}),
         losses: score.trials - score.wins - score.draws, trials: score.trials,
         rate: score.wins / score.trials, seed: score.seed, engineVersion: score.engineVersion,
         snapshotAt: enemy.fetchedAt || 0, simulatedAt: score.at || 0,
@@ -245,7 +250,7 @@ export class DuelDaily {
     let status = "empty";
     if (!this.#configured()) status = "unconfigured";
     else if (rows.some((row) => row.state === "failed")) status = "attention";
-    else if (rows.some((row) => row.state === "ready")) status = "ready";
+    else if (rows.some((row) => row.state === "ready" && !row.stale)) status = "ready";
     else if (rows.length) status = "pending";
     return {
       accountId, day: today, status, engineVersion: version || "未校验", trials: this.trials, rows,
@@ -261,7 +266,7 @@ export class DuelDaily {
     if (!record) return null;
     const version = this.engineVersion || this.verifiedVersion || this.restoredVersions.get(record);
     const row = this.#row(record, String(enemyId), version);
-    return row.state === "ready" && Number.isFinite(row.rate) ? row.rate : null;
+    return row.state === "ready" && !row.stale && Number.isFinite(row.rate) ? row.rate : null;
   }
 
   // Terminal fetch failures and completed scores must not occupy preheat worker slots.
@@ -270,23 +275,20 @@ export class DuelDaily {
     const enemy = record?.enemies?.[enemyId];
     if (!enemy) return canPrepare;
     if (enemy.state !== "ready" || !plain(enemy.input)) return false;
-    if (enemy.simulationError?.retryAt > this.now()) return false;
+    const error = enemy.simulationError;
+    if (error && error.selfHash === record.selfHash && error.retryAt > this.now()) return false;
     const version = this.engineVersion || this.verifiedVersion || this.restoredVersions.get(record);
-    return this.#row(record, String(enemyId), version).state !== "ready";
+    const row = this.#row(record, String(enemyId), version);
+    return row.state !== "ready" || row.stale === true;
   }
 
   selfStatus(accountId) {
     const record = this.#todayRecord(accountId);
-    const total = record?.replay?.total || 0;
-    return { updatedAt: record?.selfAt || 0, total, done: total - (record?.replay?.pending.length || 0) };
+    return { updatedAt: record?.selfAt || 0 };
   }
 
-  replayVersion(accountId) {
-    return this.#todayRecord(accountId)?.replay?.version ?? 0;
-  }
-
-  pendingReplay(accountId) {
-    return this.#todayRecord(accountId)?.replay?.pending || [];
+  selfVersion(accountId) {
+    return this.#todayRecord(accountId)?.selfVersion ?? 0;
   }
 
   hasOpponent(accountId, enemyId) {
@@ -303,11 +305,10 @@ export class DuelDaily {
     return this.#enqueue(async () => {
       const record = this.#todayRecord(accountId);
       if (!record || record.day !== day) throw Error("游戏日或账号已变化");
-      // A newer, different loadout already started its own batch. An ordinary
-      // same-loadout opponent sample must not swallow a concurrent refresh.
-      if (record.selfHash !== current.selfHash) return;
+      // Never overwrite a newer snapshot obtained from another opponent.
+      if (record.selfHash !== current.selfHash || record.selfVersion !== current.selfVersion) return;
       const next = this.#draft(accountId, day);
-      syncAttacker(next.accounts[accountId], input, this.now(), current.selfTarget, true);
+      syncAttacker(next.accounts[accountId], input, this.now(), current.selfTarget);
       await this.#save(next);
     });
   }
@@ -316,7 +317,7 @@ export class DuelDaily {
   storedInput(accountId, enemyId) {
     const record = this.#todayRecord(accountId);
     const enemy = record?.enemies?.[String(enemyId)];
-    return enemy?.state === "ready" && plain(enemy.input) ? structuredClone(enemy.input) : null;
+    return enemy?.state === "ready" && plain(enemy.input) ? structuredClone(effectiveInput(record, enemy)) : null;
   }
 
   forget(accountId) {
@@ -404,11 +405,7 @@ export class DuelDaily {
         return { enemyId, state: "failed", error: "未返回完整好友乐斗配置" };
       }
       const clean = withoutSecrets(input);
-      const at = this.now();
-      // When the scheduled check coincides with a new opponent, the single
-      // prepare supplies both snapshots. The new opponent is simulated below.
-      const due = original?.selfAt && this.refreshDue?.(accountId, original.selfAt, at);
-      syncAttacker(saved.accounts[accountId], clean, at, enemyId, due);
+      syncAttacker(saved.accounts[accountId], clean, this.now(), enemyId);
       saved.accounts[accountId].enemies[enemyId] = {
         state: "ready", attemptedAt: saved.accounts[accountId].enemies[enemyId].attemptedAt,
         fetchedAt: this.now(), input: clean,
@@ -425,16 +422,17 @@ export class DuelDaily {
       return { enemyId, state: "failed", error: enemy?.error || "今日配置不完整，不使用旧数据兜底" };
 
     // A current score for the identical input and engine is reused; otherwise recompute locally.
-    const key = fightKey(enemy.input);
+    const input = effectiveInput(current, enemy);
+    const key = fightKey(input);
     const score = current.scores[enemyId];
     if (score && score.engineVersion === prepared.version && score.trials === prepared.trials && score.inputHash === key) {
       const row = this.#row(current, enemyId, prepared.version);
-      if (row.state === "ready") return row;
+      if (row.state === "ready" && !row.stale) return row;
     }
 
     let result, reason;
     try {
-      result = await prepared.simulate(enemy.input);
+      result = await prepared.simulate(input);
       if (!Number.isInteger(result?.wins) || !Number.isInteger(result?.draws) || !Number.isInteger(result?.seed)
         || result.trials !== prepared.trials || result.wins < 0 || result.draws < 0
         || result.wins + result.draws > result.trials) throw Error("模拟结果格式异常");
@@ -443,27 +441,28 @@ export class DuelDaily {
     }
 
     return this.#enqueue(async () => {
-      if (this.dayKey(this.now()) !== today || this.#todayRecord(accountId, today)?.enemies[enemyId] !== enemy)
+      const latest = this.#todayRecord(accountId);
+      if (latest?.day !== today || latest.enemies[enemyId] !== enemy || latest.selfHash !== current.selfHash ||
+          latest.selfVersion !== current.selfVersion)
         return { enemyId, state: "pending" };
       const after = this.#draft(accountId, today);
       const record = after.accounts[accountId];
       if (reason) {
-        const attempts = (enemy.simulationError?.attempts || 0) + 1;
+        const prior = enemy.simulationError;
+        const attempts = prior && prior.selfHash === current.selfHash ? prior.attempts + 1 : 1;
         // One immediate local retry, then back off so a broken snapshot cannot starve the queue.
         const retryAt = attempts === 1 ? 0 : this.now() + Math.min(300_000, 15_000 * 2 ** Math.min(attempts - 2, 5));
-        record.enemies[enemyId] = { ...enemy, simulationError: { attempts, retryAt, error: reason } };
-        delete record.scores[enemyId];
+        record.enemies[enemyId] = { ...enemy, simulationError: { selfHash: current.selfHash, attempts, retryAt, error: reason } };
+        // A failed local attempt must not erase the last historical estimate.
+        if (record.scores[enemyId]?.selfHash === current.selfHash) delete record.scores[enemyId];
         this.#log("warn", `${reason} ${accountId}/${enemyId}`);
       } else {
         record.scores[enemyId] = {
           wins: result.wins, draws: result.draws, trials: prepared.trials, seed: result.seed,
-          inputHash: key, engineVersion: prepared.version, at: this.now(),
+          selfHash: current.selfHash, inputHash: key, engineVersion: prepared.version, at: this.now(),
         };
         const { simulationError, ...ready } = enemy;
-        record.enemies[enemyId] = ready;
-        if (record.replay?.pending.includes(enemyId)) {
-          record.replay = { ...record.replay, pending: record.replay.pending.filter(id => id !== enemyId) };
-        }
+        record.enemies[enemyId] = { ...ready, input };
       }
       await this.#save(after);
       return this.#row(record, enemyId, prepared.version);

@@ -43,3 +43,14 @@ test("report search respects the selected map, pending status and neutral outcom
   assert.deepEqual(matchReports(rows,"","体力"),[rows[2]]);
   assert.deepEqual(matchReports(rows,"云端之城","体力"),[]);
 });
+
+test("newest simulations and report events come first before pagination, old stats cannot pass",()=>{
+  const latest={...ready(300),simulatedAt:90,snapshotAt:10};
+  const old={...ready(900),stale:true,simulatedAt:60,snapshotAt:50};
+  const failed={state:"failed",attemptedAt:70};
+  assert.equal(duelCategory(old,50),"stale");
+  assert.deepEqual(rankDuels([old,failed,latest]),[latest,failed,old]);
+  const reports=[{at:10},{at:90},{at:80}];
+  assert.deepEqual(matchReports(reports,"","").map(r=>r.at),[90,80,10]);
+  assert.deepEqual(reports.map(r=>r.at),[10,90,80]);
+});

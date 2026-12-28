@@ -335,7 +335,7 @@ export class Dashboard {
         stats: state.territory?.stats || {},
         backoffUntil: Number(state.territory?.backoffUntil) || 0,
         income: landStats(state.territory || {}),
-        results: (!page || page==="territory") && Array.isArray(state.territory?.results) ? state.territory.results.slice(0, 30) : [],
+        results: (!page || page==="territory") && Array.isArray(state.territory?.results) ? [...state.territory.results].sort((a,b)=>b.at-a.at).slice(0, 30) : [],
       },
       territoryControl: acct.territoryControl?.get ? acct.territoryControl.get() : null,
       farmControl: acct.farmControl?.get ? acct.farmControl.get() : null,

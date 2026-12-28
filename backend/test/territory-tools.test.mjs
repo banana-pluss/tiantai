@@ -46,6 +46,7 @@ test("history keeps separate same-plot events and respects Beijing dates and siz
   const rows=reportsForDay(state,"2026-12-26",midnight+10);
   assert.equal(rows.length,2);
   assert.equal(rows[0].steps,undefined);
+  assert.deepEqual(reportsForDay({history:[...rows].reverse()},"2026-12-26",midnight+10).map(r=>r.at),[midnight+1,midnight]);
   assert.notEqual(rows[0].key,rows[1].key);
   assert.deepEqual(reportsForDay(state,"bad",midnight),[]);
   appendReport(state,{at:midnight+30*86400000,key:"new"});

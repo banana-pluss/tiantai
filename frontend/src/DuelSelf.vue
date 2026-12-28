@@ -6,17 +6,18 @@ import {busy,fmt,preview,query,refresh,request,run,selected,type Duel} from './c
 const props=defineProps<{duel:Duel;loading:boolean}>()
 const account=selected.value
 const key='duel:'+account
-const custom=ref(false),minutes=ref(30)
+const defaultMinutes=600
+const custom=ref(false),minutes=ref(defaultMinutes)
 const self=computed(()=>props.duel.self!)
 const blocked=computed(()=>preview.value||props.loading||busy.value.has(key)||self.value.refreshing)
 const dirty=computed(()=>custom.value!==props.duel.customRefresh||minutes.value!==props.duel.refreshMinutes)
 watch([()=>props.duel.customRefresh,()=>props.duel.refreshMinutes],([enabled,value])=>{
  custom.value=!!enabled
- minutes.value=value??30
+ minutes.value=value??defaultMinutes
 },{immediate:true})
 function toggle(value:boolean){
  custom.value=value
- minutes.value=value?(props.duel.refreshMinutes??30):30
+ minutes.value=value?(props.duel.refreshMinutes??defaultMinutes):defaultMinutes
 }
 function submit(now:boolean){
  if(blocked.value)return
@@ -24,7 +25,7 @@ function submit(now:boolean){
  run(key,async()=>{
   await request('duel/control'+query(account),body)
   await refresh()
- },now?'自身配置已刷新，已安排重算今日胜率':'刷新间隔已保存')
+ },now?'自身配置已刷新，后续巡检将按需计算胜率':'刷新间隔已保存')
 }
 </script>
 <template>
@@ -40,12 +41,8 @@ function submit(now:boolean){
    <span>分钟</span>
    <el-button v-if="dirty" type="primary" :disabled="blocked||!Number.isInteger(minutes)||minutes<1||minutes>1440" @click="submit(false)">保存间隔</el-button>
   </div>
-  <small>默认每 30 分钟刷新一次。每次成功刷新后，即使属性未变，也会用今日已缓存的对手配置在本地重算胜率。</small>
+  <small>默认每 {{defaultMinutes}} 分钟刷新一次。配置变化后保留旧胜率供查看，巡检再次遇到符合条件的对手时才重新计算。</small>
   <small v-if="self.error" role="alert" class="danger">{{self.error}}</small>
-  <div v-if="self.total" class="line progress" role="status">
-   <span>{{self.done===self.total?'今日胜率重算完成':'正在重算今日胜率'}} · {{self.done}} / {{self.total}}</span>
-   <progress aria-label="重新模拟进度" :value="self.done" :max="self.total"/>
-  </div>
  </section>
 </template>
 <style scoped>
@@ -54,12 +51,10 @@ function submit(now:boolean){
 .line b{gap:7px}
 .line b svg{color:var(--brand)}
 .line:first-child .el-button{margin-left:auto}
-.settings,.progress{font-size:13px;color:var(--soft)}
+.settings{font-size:13px;color:var(--soft)}
 .settings .minutes{width:94px;padding:6px 9px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:inherit;font:inherit}
 .settings .minutes:disabled{opacity:.7;cursor:not-allowed;background:var(--line)}
 .settings .el-checkbox{margin:0}
-.progress{color:var(--brand);font-weight:600}
-progress{flex:1;min-width:90px;height:10px;accent-color:var(--brand)}
 @container(max-width:660px){
  .line:first-child .el-button{width:100%}
  .self{padding:12px}
