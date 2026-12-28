@@ -521,6 +521,30 @@ ApiClient.prototype.request=async function(method,path,o){
      pg.click('#farmToggleBtn')
      pg.wait_for_selector('#farmToggleBtn:has-text("开启农场")')
      pg.click('[data-tab=territory]')
+     pg.locator('.records .el-switch').click()
+     settings=pg.locator('[aria-label="自身战斗配置"]')
+     minutes=settings.get_by_role('spinbutton',name='刷新间隔（分钟）')
+     settings.wait_for()
+     assert minutes.is_disabled() and minutes.input_value()=='30'
+     assert settings.get_by_role('button',name='立即刷新自身配置').is_disabled()
+     settings.locator('input[type=checkbox]:enabled').wait_for(state='attached')
+     settings.locator('.el-checkbox').click()
+     minutes.fill('0')
+     assert settings.get_by_role('button',name='保存间隔').is_disabled()
+     minutes.fill('12')
+     minutes.blur()
+     settings.get_by_text('保存间隔').click()
+     settings.get_by_text('保存间隔').wait_for(state='hidden')
+     assert get('/api/duel/control?account=acc3',admin)['duel']['refreshMinutes']==12
+     pg.reload()
+     settings.wait_for()
+     assert minutes.is_enabled() and minutes.input_value()=='12'
+     settings.locator('.el-checkbox').click()
+     settings.get_by_text('保存间隔').click()
+     settings.get_by_text('保存间隔').wait_for(state='hidden')
+     assert minutes.is_disabled() and minutes.input_value()=='30'
+     pg.locator('.records .el-switch').click()
+     settings.wait_for(state='hidden')
      with pg.expect_response(lambda r:'/api/territory/control?account=acc3' in r.url) as terr:
       pg.click('#terrSave')
      assert terr.value.ok

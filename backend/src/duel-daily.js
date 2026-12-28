@@ -43,6 +43,35 @@ function fresh(day) {
   return { day, enemies: {}, scores: {} };
 }
 
+// Only replace the attacking side. In particular, never refresh the sampled
+// opponent's equipment, stats or fetchedAt during a self check.
+function attackingSide(input) {
+  const { attacker, gangContext, mentorContext, atkEquipCtx, marriageContext, classRaw, realmCtx } = input;
+  return { attacker, gangContext, mentorContext, atkEquipCtx, marriageContext, classRaw, realmCtx };
+}
+
+function syncAttacker(record, input, at, target) {
+  if (!input?.attacker?.user_id) return;
+  const side = attackingSide(input);
+  const hash = fightKey(side);
+  if (record.selfHash !== hash) {
+    const pending = [];
+    for (const [id, enemy] of Object.entries(record.enemies)) {
+      if (enemy.state !== "ready" || !enemy.input?.attacker) continue;
+      if (enemy.input.attacker.user_id !== side.attacker.user_id) throw Error("乐斗角色与缓存不一致");
+      if (!record.selfHash && fightKey(attackingSide(enemy.input)) === hash) continue;
+      const { simulationError, ...snapshot } = enemy;
+      record.enemies[id] = { ...snapshot, input: { ...enemy.input, ...side } };
+      delete record.scores[id];
+      pending.push(id);
+    }
+    if (pending.length) record.replay = { total: pending.length, pending };
+    record.selfHash = hash;
+  }
+  record.selfAt = at;
+  record.selfTarget = target;
+}
+
 function failure(error) {
   return errorMessage(error).slice(0, 200) || "未知错误";
 }
@@ -54,7 +83,7 @@ function failure(error) {
  * a snapshot cached for an opponent in any map (lottery or direct attack) is reused everywhere
  * for the rest of the same day without another fetch.
  *
- * `collect({accountId, enemyId})` is the ONLY data-fetch boundary. It calls the friend-duel
+ * `collect({accountId, enemyId})` acquires new opponents. It calls the friend-duel
  * prepare endpoint for `targetUserId` and returns the complete executeBattle input, or throws.
  * It must never submit a battle settlement; the preheat service implements rate limiting and
  * account eligibility checks.
@@ -125,6 +154,21 @@ export class DuelDaily {
         next.enemies[id] = { state: "failed", attemptedAt: Number(enemy.attemptedAt) || 0, error: INTERRUPTED };
       }
     }
+    // Upgrade older daily records which could contain several versions of our own loadout.
+    if (!next.selfHash) {
+      const latest = Object.entries(next.enemies)
+        .filter(([, e]) => e?.state === "ready" && e.input?.attacker?.user_id)
+        .sort(([, a], [, b]) => b.fetchedAt - a.fetchedAt)[0];
+      if (latest) {
+        for (const [id, enemy] of Object.entries(next.enemies)) {
+          if (enemy.input?.attacker && enemy.input.attacker.user_id !== latest[1].input.attacker.user_id) {
+            next.enemies[id] = { state: "failed", error: "角色已变化，明日重新取样" };
+            delete next.scores[id];
+          }
+        }
+        syncAttacker(next, latest[1].input, latest[1].fetchedAt, latest[0]);
+      }
+    }
     return next;
   }
 
@@ -140,6 +184,7 @@ export class DuelDaily {
     const record = current
       ? { ...current, enemies: { ...current.enemies }, scores: { ...current.scores } }
       : fresh(day);
+    if (this.restoredVersions.has(current)) this.restoredVersions.set(record, this.restoredVersions.get(current));
     return { ...this.data, accounts: { ...this.data.accounts, [accountId]: record } };
   }
 
@@ -227,6 +272,37 @@ export class DuelDaily {
     return this.#row(record, String(enemyId), version).state !== "ready";
   }
 
+  selfStatus(accountId) {
+    const record = this.#todayRecord(accountId);
+    const total = record?.replay?.total || 0;
+    return { updatedAt: record?.selfAt || 0, total, done: total - (record?.replay?.pending.length || 0) };
+  }
+
+  pendingReplay(accountId) {
+    return this.#todayRecord(accountId)?.replay?.pending || [];
+  }
+
+  hasOpponent(accountId, enemyId) {
+    return Boolean(this.#todayRecord(accountId)?.enemies[enemyId]);
+  }
+
+  async refreshSelf(accountId, fetchInput) {
+    const day = this.dayKey(this.now());
+    const current = this.#todayRecord(accountId, day);
+    if (!current?.selfTarget) throw new DuelDeferred("今日还没有可用的对手配置，请等待首次胜率预热");
+    const input = withoutSecrets(await fetchInput(current.selfTarget, day));
+    if (!input?.attacker?.user_id || String(input.defender?.user_id) !== current.selfTarget)
+      throw Error("乐斗准备返回的角色不匹配");
+    return this.#enqueue(async () => {
+      const record = this.#todayRecord(accountId);
+      if (!record || record.day !== day) throw Error("游戏日或账号已变化");
+      if (record.selfAt !== current.selfAt || record.selfHash !== current.selfHash) return;
+      const next = this.#draft(accountId, day);
+      syncAttacker(next.accounts[accountId], input, this.now(), current.selfTarget);
+      await this.#save(next);
+    });
+  }
+
   /** Raw input for local diagnostics/tests; not exposed through the panel API. */
   storedInput(accountId, enemyId) {
     const record = this.#todayRecord(accountId);
@@ -248,21 +324,21 @@ export class DuelDaily {
    * row. Never throws for operational failures; inspect `state === "ready"`. Safe to call
    * repeatedly and across maps: same-day results reuse persisted input and scores.
    */
-  evaluate(accountId, enemyId) {
+  evaluate(accountId, enemyId, cachedOnly = false) {
     const id = String(enemyId ?? "");
     if (typeof accountId !== "string" || !accountId || !/^\d+$/.test(id))
       return Promise.reject(Error("缺少账号或对手 userId"));
     const key = `${accountId}|${id}|${this.dayKey(this.now())}`;
     if (this.evaluations.has(key)) return this.evaluations.get(key);
     // Serialize claims and fetches. Worker computation runs outside the storage queue.
-    const work = this.#enqueue(() => this.#prepare(accountId, id))
+    const work = this.#enqueue(() => this.#prepare(accountId, id, cachedOnly))
       .then((job) => job.prepared ? this.#simulate(accountId, id, job) : job)
       .finally(() => this.evaluations.delete(key));
     this.evaluations.set(key, work);
     return work;
   }
 
-  async #prepare(accountId, enemyId) {
+  async #prepare(accountId, enemyId, cachedOnly) {
     if (!this.#configured())
       return { enemyId, state: "failed", error: "胜率模块未就绪（缺少好友乐斗取数或官方计算引擎）" };
 
@@ -288,6 +364,7 @@ export class DuelDaily {
       return { enemyId, state: existing.state, error: existing.error || "今日配置刷新失败" };
 
     if (!existing) {
+      if (cachedOnly) return { enemyId, state: "pending" };
       // Claim durably BEFORE the network read: a crash or rejection cannot cause a second fetch today.
       const next = this.#draft(accountId, today);
       next.accounts[accountId].enemies[enemyId] = { state: "fetching", attemptedAt: this.now() };
@@ -295,6 +372,9 @@ export class DuelDaily {
       let input;
       try {
         input = await this.collect({ accountId, enemyId, day: today });
+        const previous = original?.enemies[original.selfTarget]?.input?.attacker;
+        if (previous && input?.attacker && previous.user_id !== input.attacker.user_id)
+          throw Error("乐斗角色与缓存不一致");
       } catch (error) {
         const reason = failure(error);
         const after = this.#draft(accountId, today);
@@ -314,9 +394,11 @@ export class DuelDaily {
         await this.#save(saved);
         return { enemyId, state: "failed", error: "未返回完整好友乐斗配置" };
       }
+      const clean = withoutSecrets(input);
+      syncAttacker(saved.accounts[accountId], clean, this.now(), enemyId);
       saved.accounts[accountId].enemies[enemyId] = {
         state: "ready", attemptedAt: saved.accounts[accountId].enemies[enemyId].attemptedAt,
-        fetchedAt: this.now(), input: withoutSecrets(input),
+        fetchedAt: this.now(), input: clean,
       };
       await this.#save(saved);
     }
@@ -366,6 +448,9 @@ export class DuelDaily {
         };
         const { simulationError, ...ready } = enemy;
         record.enemies[enemyId] = ready;
+        if (record.replay?.pending.includes(enemyId)) {
+          record.replay = { ...record.replay, pending: record.replay.pending.filter(id => id !== enemyId) };
+        }
       }
       await this.#save(after);
       return this.#row(record, enemyId, prepared.version);

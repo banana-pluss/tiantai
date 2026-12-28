@@ -19,6 +19,8 @@ import { Pacer, pacerFor } from "./pacer.js";
 import { readJson, writeJsonAtomic, isRateLimitError, chinaDateKey } from "./utils.js";
 
 const DUEL_PREFIX = "duel-engine-v2:";
+const DEFAULT_REFRESH = 30;
+const validMinutes = n => Number.isInteger(n) && n >= 1 && n <= 1440;
 
 // Panel and simulation both use tenths of a percentage point (1000 trials).
 export function normalizeDuelMinRate(value, fallback = 50) {
@@ -118,6 +120,9 @@ export class DuelService {
     this.fetcher = fetcher;
     this.daily = null;
     this.accountEnabled = new Map();
+    this.intervals = new Map();
+    this.refreshing = new Map();
+    this.refreshErrors = new Map();
     this.controlWrites = Promise.resolve();
     this.lastSummary = "";
     this.territories = new Map();
@@ -144,9 +149,11 @@ export class DuelService {
       this._stamina?.delete(runner.api);
     }
     this.pausedAccounts.delete(accountId);
+    this.refreshErrors.delete(accountId);
     if (removed) this.territories.delete(accountId);
     await this.daily.forget(accountId);
-    if (removed && this.accountEnabled.has(accountId)) await this.setControl({ enabled: null }, accountId);
+    if (removed && (this.accountEnabled.has(accountId) || this.intervals.has(accountId)))
+      await this.setControl({ enabled: null }, accountId);
   }
 
   /** Reorder already-approved territory candidates by today's ready win rate (sync). */
@@ -176,6 +183,9 @@ export class DuelService {
         const saved = await readJson(this.controlFile, null);
         if (saved && typeof saved === "object") {
           if (typeof saved.enabled === "boolean") this.cfg.enabled = saved.enabled;
+          for (const [id, minutes] of Object.entries(saved.selfRefreshMinutes || {})) {
+            if (validMinutes(minutes)) this.intervals.set(id, minutes);
+          }
           for (const [id, enabled] of Object.entries(saved.accounts || {})) {
             if (typeof enabled === "boolean") this.accountEnabled.set(id, enabled);
           }
@@ -219,7 +229,7 @@ export class DuelService {
     return !pacer.canWrite || pacer.canWrite(Math.min(3, limit));
   }
 
-  async collectWithApi(accountId, enemyId, api, day = chinaDateKey(this.now())) {
+  async collectWithApi(accountId, enemyId, api, day = chinaDateKey(this.now()), selfOnly = false) {
     const runner = this.territories.get(accountId);
     const pacer = this.#pacerFor(accountId, api);
     const check = () => {
@@ -229,7 +239,9 @@ export class DuelService {
       if (day !== chinaDateKey(this.now()) || runner !== this.territories.get(accountId))
         throw new DuelDeferred("游戏日或账号已变化");
       const withinLead = (item) => item.enemyId === Number(enemyId) && item.opensAt <= this.now() + this.leadMinutes * 60_000;
-      if (runner && (runner.api !== api || !runner.duelTargets().some(withinLead)))
+      if (selfOnly && (this.#apiFor(accountId) !== api || runner?.canRefreshDuelSelf?.() === false))
+        throw new DuelDeferred("休战、冷却或攻打中，暂不刷新");
+      if (runner && (runner.api !== api || (!selfOnly && !runner.duelTargets().some(withinLead))))
         throw new DuelDeferred("候选已变化");
       if (!this.#canPrepare(pacer)) throw new DuelDeferred("写请求额度已用完");
     };
@@ -247,6 +259,11 @@ export class DuelService {
       });
       const source = createFriendSource({ api, pace });
       const input = await source.collect({ accountId, enemyId });
+      if (runner !== this.territories.get(accountId) || day !== chinaDateKey(this.now()) ||
+          (selfOnly && (this.#apiFor(accountId) !== api || !this.enabledFor(accountId))))
+        throw new DuelDeferred("游戏日或账号已变化");
+      const ownId = this.accounts.find(a => a.id === accountId)?.gameUserId;
+      if (ownId && Number(ownId) !== input.attacker.user_id) throw Error("乐斗角色不匹配");
       this.noteSelf(accountId, input.attacker.user_id);
       return input;
     } catch (error) {
@@ -301,6 +318,56 @@ export class DuelService {
     return t?.api || null;
   }
 
+  refreshSelf(accountId) {
+    if (this.refreshing.has(accountId)) return this.refreshing.get(accountId);
+    const acct = this.accounts.find(a => a.id === accountId);
+    if (this.stopped || !this.enabledFor(accountId)) throw Error("请先开启胜率预热与排序");
+    if (!acct?.api || acct.enabled === false) throw Error("请先登录并启用游戏账号");
+    const api = acct.api;
+    const job = this.daily.refreshSelf(accountId, (enemyId, day) =>
+      this.collectWithApi(accountId, enemyId, api, day, true)
+    ).then(() => {
+      this.refreshErrors.delete(accountId);
+    }).catch(error => {
+      const message = error instanceof DuelDeferred ? error.message : "自身配置刷新失败，请稍后重试";
+      const retryMinutes = error instanceof DuelDeferred ? 1 : (this.intervals.get(accountId) ?? DEFAULT_REFRESH);
+      if (acct.api === api) this.refreshErrors.set(accountId, {
+        message, retryAt: this.now() + retryMinutes * 60000, at: this.now(),
+      });
+      throw Error(message);
+    }).finally(() => {
+      this.refreshing.delete(accountId);
+      this.pending.delete(job);
+    });
+    this.pending.add(job);
+    this.refreshing.set(accountId, job);
+    return job;
+  }
+
+  #selfWork(now, candidates) {
+    const replay = [];
+    for (const acct of this.accounts) {
+      const id = acct.id;
+      if (!this.enabledFor(id) || !acct.api || acct.enabled === false) continue;
+      const { updatedAt } = this.daily.selfStatus(id);
+      if (!updatedAt) continue;
+      for (const enemyId of this.daily.pendingReplay(id))
+        replay.push({ accountId: id, enemyId, cachedOnly: true });
+      if (this.refreshing.size >= this.cfg.maxWorkers ||
+          now < updatedAt + (this.intervals.get(id) ?? DEFAULT_REFRESH) * 60000 ||
+          this.refreshing.has(id) || this.refreshErrors.get(id)?.retryAt > now ||
+          this.#paused(id) || this.territories.get(id)?.canRefreshDuelSelf?.() === false) continue;
+      const pacer = this.#pacerFor(id);
+      if (pacer.leftMs?.() > 0 || !this.#canPrepare(pacer)) continue;
+      // A new opponent already supplies both sides. Don't spend another prepare on the same tick.
+      if (this.engineRetryAt <= now && candidates.some(item => item.accountId === id &&
+          (!item.opensAt || item.opensAt <= now + this.leadMinutes * 60000) &&
+          !this.daily.hasOpponent(id, item.enemyId))) continue;
+      void this.refreshSelf(id).catch(() => {});
+    }
+    return replay;
+  }
+
   /**
    * Run one preheat pass. Called on a timer while enabled. Never throws to the timer.
    * Iterates maps' latest details (or territory fetch hook), collects candidates within the
@@ -309,10 +376,13 @@ export class DuelService {
   async tick() {
     if (!this.enabled || this.stopped || !this.daily) return;
     const limit=Math.min(this.workerCap,Math.max(1, Number(this.cfg.maxWorkers) || 2));
-    if (this.engineRetryAt > this.now() || this.active >= limit) return;
     let work;
-    try { work = await this.#candidates(); }
+    try { work = await this.#candidates() || []; }
     catch (error) { this.lastSummary = "读取候选失败：" + String(error?.message || error).slice(0, 120); return; }
+    if (this.stopped) return;
+    const replay = this.#selfWork(this.now(), work);
+    if (this.engineRetryAt > this.now() || this.active >= limit) return;
+    if (replay.length) work = [...work, ...replay];
     if (!work?.length) { this.lastSummary = "没有需要预热的对手"; return; }
     const now = this.now();
     const leadMs = this.leadMinutes * 60_000;
@@ -320,10 +390,10 @@ export class DuelService {
     for (const item of work) {
       if (this.stopped || this.active >= limit) break;
       const { accountId, enemyId, opensAt } = item;
-      if (!this.enabledFor(accountId) || this.#paused(accountId)) continue;
+      if (!this.enabledFor(accountId) || (!item.cachedOnly && this.#paused(accountId))) continue;
       if (opensAt && now + leadMs < opensAt) continue;
       const pacer = this.#pacerFor(accountId);
-      if (pacer.leftMs?.() > 0) continue;
+      if (!item.cachedOnly && pacer.leftMs?.() > 0) continue;
       const key = `${accountId}|${enemyId}`;
       if (this.inflight.has(key) || !this.daily.needsEvaluation(accountId, String(enemyId), this.#canPrepare(pacer))) continue;
       this.active++;
@@ -340,10 +410,10 @@ export class DuelService {
     const acct = this.accounts.find((a) => a.id === accountId);
     return Promise.resolve()
       .then(() => {
-        if (this.stopped || !this.enabledFor(accountId) || this.#paused(accountId)) return null;
+        if (this.stopped || !this.enabledFor(accountId) || (!item.cachedOnly && this.#paused(accountId))) return null;
         if (!acct || acct.enabled === false) return null;
         if (!acct.api) return null;
-        return this.daily.evaluate(accountId, String(enemyId));
+        return this.daily.evaluate(accountId, String(enemyId), item.cachedOnly);
       })
       .then((row) => {
         if (row && row.state === "ready")
@@ -386,6 +456,13 @@ export class DuelService {
     const write = this.controlWrites.then(async () => {
       const control = this.getControl();
       const accounts = new Map(this.accountEnabled);
+      const intervals = new Map(this.intervals);
+      if (accountId && (partial.enabled === null || partial.customRefresh === false)) intervals.delete(accountId);
+      else if (accountId && (partial.customRefresh !== undefined || partial.refreshMinutes !== undefined)) {
+        if (partial.customRefresh !== true || !validMinutes(partial.refreshMinutes))
+          throw Error("请勾选自定义间隔并输入 1 至 1440 的整数分钟");
+        intervals.set(accountId, partial.refreshMinutes);
+      }
       if (accountId && partial.enabled === null) accounts.delete(accountId);
       if (typeof partial.enabled === "boolean") {
         if (accountId) accounts.set(accountId, partial.enabled);
@@ -394,10 +471,12 @@ export class DuelService {
       if (Number.isFinite(partial.leadMinutes)) control.leadMinutes = Math.min(60, Math.max(0, partial.leadMinutes));
       if (Number.isFinite(partial.maxWorkers)) control.maxWorkers = Math.min(4, Math.max(1, Math.floor(partial.maxWorkers)));
       if (this.controlFile) {
-        await writeJsonAtomic(this.controlFile, { ...control, accounts: Object.fromEntries(accounts) }, 0o600);
+        await writeJsonAtomic(this.controlFile, { ...control, accounts: Object.fromEntries(accounts),
+          selfRefreshMinutes: Object.fromEntries(intervals) }, 0o600);
       }
       Object.assign(this.cfg, control);
       this.accountEnabled = accounts;
+      this.intervals = intervals;
       if (this.enabled) this.resume();
       else await this.stop();
     });
@@ -406,7 +485,9 @@ export class DuelService {
   }
 
   getControl(accountId = null) {
-    return { enabled: this.enabledFor(accountId), leadMinutes: this.leadMinutes, maxWorkers: Math.max(1, Number(this.cfg.maxWorkers) || 2) };
+    const control = { enabled: this.enabledFor(accountId), leadMinutes: this.leadMinutes, maxWorkers: Math.max(1, Number(this.cfg.maxWorkers) || 2) };
+    if (!accountId) return control;
+    return { ...control, customRefresh: this.intervals.has(accountId), refreshMinutes: this.intervals.get(accountId) ?? DEFAULT_REFRESH };
   }
 
   /** Panel-safe status: controls + today's rows (no snapshots/tokens). */
@@ -424,7 +505,12 @@ export class DuelService {
       else if (!this.#canPrepare(pacer)) summary = "等待写入额度，优先保障地盘请求";
     }
     const rows = this.territories.get(accountId)?.describeOpponents?.(view.rows) ?? view.rows;
-    return { ...view, rows, enabled, leadMinutes: this.leadMinutes, active, summary };
+    const self = this.daily?.selfStatus(accountId);
+    const issue = this.refreshErrors.get(accountId);
+    return { ...view, rows, ...this.getControl(accountId), active, summary, self: {
+      ...self, refreshing: this.refreshing.has(accountId),
+      error: issue && issue.at > self?.updatedAt && issue.at >= Date.parse(view.day + "T00:00:00+08:00") ? issue.message : "",
+    } };
   }
 
   start() {

@@ -148,6 +148,10 @@ export class TerritoryRunner {
     this.duelAccountId = String(accountId || "");
   }
 
+  canRefreshDuelSelf() {
+    return this.#isOpenWindow() && !this.#cooldownLeft() && !this.state.pendingAttack;
+  }
+
   /** Shape exposed for the preheat service: same gates as #pickCandidates, no side effects. */
   duelTargets({ accountId = this.duelAccountId, now = this.nowMs() } = {}) {
     if (!this.cfg.enabled || !this.cfg.autoRegister || !this.#isOpenWindow(now) || this.#zeroAttackQuiet()) return [];

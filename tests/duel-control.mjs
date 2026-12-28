@@ -61,6 +61,13 @@ test("account-specific preheat, permissions and fractional territory settings su
     const control = "duel/control?account=";
     const territory = "territory/control?account=a";
     assert.equal((await api(control + "a")).duel.enabled, true);
+    assert.equal((await api(control + "a")).duel.refreshMinutes, 30);
+    await api(control+"c", {action:"refresh-self"},404);
+    await api(control+"a", {action:"refresh-self"},400);
+    await api(control+"a", {refreshMinutes:10},400);
+    for(const refreshMinutes of [-1,0,1.5,1441,"15"])
+      await api(control+"a",{customRefresh:true,refreshMinutes},400);
+    assert.equal((await api(control+"a",{customRefresh:true,refreshMinutes:12})).duel.refreshMinutes,12);
     await api(control + "c", { enabled: false }, 404);
     await api(control + "c", undefined, 404);
     await api(control + "a", { enabled: false, maxWorkers: 4 }, 403);
@@ -87,6 +94,11 @@ test("account-specific preheat, permissions and fractional territory settings su
     assert.equal(a.duel.enabled, false);
     assert.equal(a.duel.leadMinutes, 0);
     assert.equal(b.duel.enabled, true);
+    assert.equal(a.duel.refreshMinutes,12);
+    assert.equal(a.duel.customRefresh,true);
+    assert.equal(b.duel.refreshMinutes,30);
+    assert.equal(b.duel.customRefresh,false);
+    assert.equal((await api(control+"a",{customRefresh:false})).duel.refreshMinutes,30);
     assert.equal(a.territoryControl.smartOrder, true);
     assert.equal(b.territoryControl.smartOrder, false);
     assert.equal(a.territoryControl.duelFilterEnabled, true);

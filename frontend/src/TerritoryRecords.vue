@@ -4,6 +4,7 @@ import {ChartNoAxesColumn,ScrollText,ChevronDown,Search,Inbox,Info} from 'lucide
 import {preview,fmt,reportDay,refresh,type BattleReport,type Duel,type DuelRow,type Territory} from './core'
 
 import {duelCategory,matchDuels,matchReports,rankDuels,rate,reportGroup,reportLabels} from './territoryRecords'
+import DuelSelf from './DuelSelf.vue'
 
 const props=defineProps<{duel?:Duel|null;control:Territory;loadedDay?:string;reports:BattleReport[];loading:boolean}>()
 defineEmits<{toggle:[enabled:boolean]}>()
@@ -101,6 +102,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
   </el-popover>
   <span v-if="duel?.summary">{{duel.summary}}</span>
  </div>
+ <DuelSelf v-if="isDuel&&duel?.enabled&&duel.self" :duel="duel" :loading="loading"/>
  <div class="toolbar" v-if="isDuel?duelRows.length:reports.length">
   <div class="segments" role="group" aria-label="按状态筛选">
    <button v-for="o in options" :key="o.key" :aria-pressed="query.filter===o.key" @click="query.filter=o.key">{{o.name}} <b>{{o.count}}</b></button>

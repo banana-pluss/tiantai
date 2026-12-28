@@ -952,7 +952,13 @@ export class Dashboard {
             this.json(response, 403, { error: "仅主管理员可修改全站预热时间和并发数" });
             return;
           }
-          const patch = { leadMinutes: body.leadMinutes, maxWorkers: body.maxWorkers };
+          if (body.action === "refresh-self") {
+            await duel.refreshSelf(acct.id);
+            this.json(response, 200, { ok: true });
+            return;
+          }
+          const patch = { leadMinutes: body.leadMinutes, maxWorkers: body.maxWorkers,
+            customRefresh: body.customRefresh, refreshMinutes: body.refreshMinutes };
           if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
           await duel.setControl(patch, acct.id);
         }

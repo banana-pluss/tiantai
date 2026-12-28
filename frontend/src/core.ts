@@ -35,7 +35,11 @@ export interface Territory {attackReview?:{id:string;at:number;mapName:string;sl
 export interface Profile {id:string;name:string;webhook:string;keyword:string;label:string;hasSecret?:boolean}
 export interface Notify {enabled:boolean;landLoss?:boolean;profileId:string;profiles:Profile[];keyword:string;label:string}
 export interface DuelRow {enemyId:string;nickname?:string;locations?:string[];retryable?:boolean;state:'ready'|'pending'|'fetching'|'failed';wins?:number;draws?:number;losses?:number;trials:number;rate?:number;snapshotAt?:number;simulatedAt?:number;error?:string}
-export interface Duel {enabled:boolean;leadMinutes:number;status:string;rows:DuelRow[];day:string;engineVersion?:string;trials?:number;summary?:string;active?:number}
+export interface Duel {
+ enabled:boolean;leadMinutes:number;status:string;rows:DuelRow[];day:string;engineVersion?:string;trials?:number;summary?:string;active?:number
+ customRefresh?:boolean;refreshMinutes?:number
+ self?:{updatedAt:number;refreshing:boolean;total:number;done:number;error:string}
+}
 export interface BattleStep {at:number;rank?:number|null;status:string;detail:string}
 export interface BattleReport extends BattleStep {key?:string;mapName:string;slotName:string;final:boolean;tone:string;steps?:BattleStep[]}
 export interface Detail extends Base {account:string;name:string;ownerId?:string;ownerName?:string;ownerNetwork?:Network;mode:string;modeText:string;jobs:Job[];farmControl:Farm;territoryControl:Territory;notificationControl:Notify;farm:{stats:Numbers;profit:Numbers|null;yesterdayProfit:Numbers|null};territory:{stats:Numbers;reportDay?:string;income?:LandIncome;results:BattleReport[]};duel?:Duel|null}

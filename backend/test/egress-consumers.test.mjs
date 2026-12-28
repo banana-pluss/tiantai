@@ -77,6 +77,7 @@ test("duel scheduling skips only the rate-limited exit, even with one worker",as
     enabled:true,maxWorkers:1,collectCandidates:()=>accounts.map(({id})=>({accountId:id,enemyId:8}))
   }});
   service.daily={
+    selfStatus:()=>({updatedAt:0}),
     needsEvaluation:(_id,_enemy,canPrepare)=>canPrepare,
     async evaluate(id){calls.push(id);},
     view:()=>({rows:[]})
