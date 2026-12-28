@@ -311,6 +311,7 @@ export class TerritoryRunner {
     const now = this.nowMs(), overview = this.lastOverview;
     return this.cfg.enabled && this.cfg.autoRegister && this.#isOpenWindow(now) &&
       overview?.day === chinaDateKey(now) && overview.attacksRemaining > 0 &&
+      overview.duelVersion === this.duel?.replayVersion?.(this.duelAccountId) &&
       (this.cfg.skipAttackWhenHasTerritory === false || (!overview.mineUnknown && !overview.mineList.length && now >= this.occupationUntil)) &&
       this.#configuredMaps().some(map => this.#resolveSlug(map, overview.maps) === slug);
   }
@@ -444,6 +445,10 @@ export class TerritoryRunner {
         if (!this.cfg.autoRegister) continue;
         groups.push(picked.map(slot => ({ slot, detail, map, slug })));
       }
+      // A self refresh can invalidate the entire ranking during a write gap
+      // or the final ownership read. Never submit that queue with old rates.
+      if (!this.lastOverview) return Math.max(1000, this.cfg.scanIntervalMs);
+      this.lastOverview.duelVersion = this.duel?.replayVersion?.(this.duelAccountId);
       const queue = this.#attackQueue(groups);
       const filtered = this.cfg.autoRegister ? candidates - queue.length : 0;
       for (const [index, { slot, detail, map, slug }] of queue.entries()) {

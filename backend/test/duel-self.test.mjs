@@ -48,7 +48,7 @@ async function fixture(t) {
   return f;
 }
 
-test("30 minute refresh only invalidates changed inputs, replays every cached opponent across restart", async t=>{
+test("scheduled refresh replays all same-day opponents even without changes and resumes across restart", async t=>{
   const f=await fixture(t);
   const original=f.now;
   assert.deepEqual(f.requests,[21,22]);
@@ -61,6 +61,14 @@ test("30 minute refresh only invalidates changed inputs, replays every cached op
   await f.tick();
   assert.equal(f.status().updatedAt,f.now);
   assert.equal(f.simulations.length,2);
+  assert.equal(f.service.rate("a","21"),null);
+  assert.equal(f.status().total,2);
+  assert.equal(f.status().done,0);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.simulations.length,4);
+  assert.equal(f.status().done,2);
+  assert.equal(f.requests.length,3);
   assert.equal(f.service.rate("a","21"),0.1);
   f.power=5;
   f.now+=1800000;
@@ -76,7 +84,7 @@ test("30 minute refresh only invalidates changed inputs, replays every cached op
   await f.tick();
   assert.equal(f.status().done,2);
   assert.equal(f.requests.length,4);
-  assert.equal(f.simulations.length,4);
+  assert.equal(f.simulations.length,6);
   for (const row of f.service.view("a").rows) {
     assert.equal(row.snapshotAt,original);
     assert.equal(row.rate,0.5);
@@ -162,4 +170,100 @@ test("legacy mixed attacker snapshots migrate to the latest one without any prep
   await f.tick();
   assert.equal(f.status().done,1);
   assert.equal(f.requests.length,2);
+});
+
+test("manual refresh with identical stats retires all old rates, including an in-flight replay",async t=>{
+  const f=await fixture(t);
+  const sampled=f.now;
+  f.targets=[];
+  f.now+=2000;
+  const s=f.service;
+  await Promise.all([s.refreshSelf("a"),s.refreshSelf("a")]);
+  assert.deepEqual(f.requests,[21,22,22]);
+  assert.deepEqual(s.view("a").rows.map(r=>r.state),["pending","pending"]);
+  assert.equal(s.rate("a",21),null);
+  assert.equal(f.status().total,2);
+  let release;
+  f.gate=new Promise(resolve=>{release=resolve;});
+  await s.tick();
+  while(f.simulations.length<3) await new Promise(resolve=>setImmediate(resolve));
+  f.now+=2000;
+  try {await s.refreshSelf("a");} finally {release();}
+  await Promise.all([...s.pending]);
+  assert.equal(f.status().done,0);
+  assert.equal(s.rate("a",21),null);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.status().done,2);
+  assert.equal(f.simulations.length,5);
+  assert.deepEqual(f.requests,[21,22,22,22]);
+  for(const row of s.view("a").rows){
+    assert.equal(row.snapshotAt,sampled);
+    assert.equal(row.simulatedAt,f.now);
+    assert.equal(row.rate,0.1);
+  }
+  f.fail=true;
+  await assert.rejects(s.refreshSelf("a"));
+  assert.equal(s.rate("a",21),0.1);
+  assert.equal(f.status().done,2);
+});
+
+test("ordinary new samples reuse scores, a due self refresh piggybacks on one new opponent",async t=>{
+  const f=await fixture(t);
+  f.targets=[23];
+  f.now+=2000;
+  await f.tick();
+  assert.equal(f.status().total,0);
+  assert.equal(f.service.rate("a",21),0.1);
+  f.targets=[24];
+  f.now+=1800000;
+  await f.tick();
+  assert.deepEqual(f.requests,[21,22,23,24]);
+  assert.equal(f.status().total,3);
+  assert.equal(f.service.rate("a",21),null);
+  assert.equal(f.service.rate("a",24),0.1);
+  for(let i=0;i<3;i++) await f.tick();
+  assert.equal(f.status().done,3);
+  assert.equal(f.requests.length,4);
+});
+
+test("short auto intervals let the existing replay finish before restarting",async t=>{
+  const f=await fixture(t);
+  f.targets=[];
+  await f.service.setControl({customRefresh:true,refreshMinutes:1},"a");
+  await f.service.refreshSelf("a");
+  await f.tick();
+  assert.equal(f.status().done,1);
+  f.now+=61000;
+  await f.tick();
+  assert.equal(f.status().done,2);
+  assert.equal(f.requests.length,3);
+  await f.tick();
+  assert.equal(f.requests.length,4);
+  assert.equal(f.status().done,0);
+});
+
+test("refresh is scoped to one account and never retries missing opponent samples",async t=>{
+  const f=await fixture(t);
+  const s=f.service;
+  s.accounts.push({id:"b",api:s.accounts[0].api});
+  await s.daily.evaluate("b",21);
+  const other=s.view("b").rows;
+  f.targets=[23];
+  f.fail=true;
+  await f.tick();
+  assert.equal(s.view("a").rows.find(r=>r.enemyId==="23").state,"failed");
+  f.fail=false;
+  f.now+=1000;
+  const count=f.requests.length;
+  await s.refreshSelf("a");
+  assert.equal(f.status().total,2);
+  assert.equal(s.replayVersion("a"),1);
+  assert.equal(s.replayVersion("b"),0);
+  await f.tick();
+  await f.tick();
+  assert.deepEqual(s.view("b").rows,other);
+  assert.equal(f.requests.length,count+1);
+  assert.equal(s.view("a").rows.find(r=>r.enemyId==="23").state,"failed");
+  assert.equal(f.status().done,2);
 });

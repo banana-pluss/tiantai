@@ -206,6 +206,7 @@ export class DuelService {
       trials: 1000,
       now: this.now,
       collect: this.fetcher || ((ctx) => this.#collectFriend(ctx)),
+      refreshDue: (id, at, now) => this.#refreshDue(id, at, now),
     });
     await this.daily.init();
     return this;
@@ -318,6 +319,17 @@ export class DuelService {
     return t?.api || null;
   }
 
+  replayVersion(accountId) {
+    return this.daily?.replayVersion(accountId) ?? 0;
+  }
+
+  #refreshDue(id, updatedAt, now) {
+    if (now < updatedAt + (this.intervals.get(id) ?? DEFAULT_REFRESH) * 60000) return false;
+    // Don't continually reset a long batch at short refresh intervals.
+    // A local simulation in retry backoff must not block the next refresh.
+    return !this.daily.pendingReplay(id).some(enemy => this.daily.needsEvaluation(id, enemy, false));
+  }
+
   refreshSelf(accountId) {
     if (this.refreshing.has(accountId)) return this.refreshing.get(accountId);
     const acct = this.accounts.find(a => a.id === accountId);
@@ -354,7 +366,7 @@ export class DuelService {
       for (const enemyId of this.daily.pendingReplay(id))
         replay.push({ accountId: id, enemyId, cachedOnly: true });
       if (this.refreshing.size >= this.cfg.maxWorkers ||
-          now < updatedAt + (this.intervals.get(id) ?? DEFAULT_REFRESH) * 60000 ||
+          !this.#refreshDue(id, updatedAt, now) ||
           this.refreshing.has(id) || this.refreshErrors.get(id)?.retryAt > now ||
           this.#paused(id) || this.territories.get(id)?.canRefreshDuelSelf?.() === false) continue;
       const pacer = this.#pacerFor(id);

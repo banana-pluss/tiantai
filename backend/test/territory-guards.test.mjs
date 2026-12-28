@@ -414,3 +414,18 @@ test("late lottery settlement from yesterday must not block today's plot",async(
   assert.equal(past.day,chinaDateKey(yesterday));
   assert.equal(past.at,yesterday);
 });
+
+test("a self refresh during the final check cancels queued writes using pre-refresh rates",async()=>{
+  for (const slot of [direct(1),lottery(1)]) {
+    let version=1, reads=0;
+    const f=fixture({slots:[slot],config:{duelFilterEnabled:true,duelMinRate:70},personal:()=>{
+      if (++reads===2) version++;
+      return {mine:[]};
+    }});
+    f.runner.setDuel({enabled:true,rate:()=>0.8,replayVersion:()=>version},"a");
+    await f.runner.runOnce();
+    assert.deepEqual(f.writes,[]);
+    assert.deepEqual(f.state.pendingRounds,{});
+    assert.equal(f.state.pendingAttack,undefined);
+  }
+});

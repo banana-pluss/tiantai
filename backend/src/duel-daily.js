@@ -50,22 +50,24 @@ function attackingSide(input) {
   return { attacker, gangContext, mentorContext, atkEquipCtx, marriageContext, classRaw, realmCtx };
 }
 
-function syncAttacker(record, input, at, target) {
+function syncAttacker(record, input, at, target, replayAll = false) {
   if (!input?.attacker?.user_id) return;
   const side = attackingSide(input);
   const hash = fightKey(side);
-  if (record.selfHash !== hash) {
+  // A manual or scheduled refresh starts a new simulation batch even for
+  // identical stats. Routine opponent sampling only invalidates changed inputs.
+  if (replayAll || record.selfHash !== hash) {
     const pending = [];
     for (const [id, enemy] of Object.entries(record.enemies)) {
       if (enemy.state !== "ready" || !enemy.input?.attacker) continue;
       if (enemy.input.attacker.user_id !== side.attacker.user_id) throw Error("乐斗角色与缓存不一致");
-      if (!record.selfHash && fightKey(attackingSide(enemy.input)) === hash) continue;
+      if (!replayAll && !record.selfHash && fightKey(attackingSide(enemy.input)) === hash) continue;
       const { simulationError, ...snapshot } = enemy;
       record.enemies[id] = { ...snapshot, input: { ...enemy.input, ...side } };
       delete record.scores[id];
       pending.push(id);
     }
-    if (pending.length) record.replay = { total: pending.length, pending };
+    if (pending.length) record.replay = { version: (record.replay?.version ?? 0) + 1, total: pending.length, pending };
     record.selfHash = hash;
   }
   record.selfAt = at;
@@ -97,12 +99,13 @@ function failure(error) {
  */
 export class DuelDaily {
   constructor({
-    file, logger = null, collect = null, engine = null,
+    file, logger = null, collect = null, engine = null, refreshDue = null,
     engineVersion = "", enginePrefix = "", trials = 1000, now = Date.now, dayKey = chinaDateKey,
   }) {
     this.file = file;
     this.logger = logger;
     this.collect = collect;
+    this.refreshDue = refreshDue;
     this.engine = engine;
     this.engineVersion = engineVersion;
     this.enginePrefix = enginePrefix;
@@ -278,6 +281,10 @@ export class DuelDaily {
     return { updatedAt: record?.selfAt || 0, total, done: total - (record?.replay?.pending.length || 0) };
   }
 
+  replayVersion(accountId) {
+    return this.#todayRecord(accountId)?.replay?.version ?? 0;
+  }
+
   pendingReplay(accountId) {
     return this.#todayRecord(accountId)?.replay?.pending || [];
   }
@@ -296,9 +303,11 @@ export class DuelDaily {
     return this.#enqueue(async () => {
       const record = this.#todayRecord(accountId);
       if (!record || record.day !== day) throw Error("游戏日或账号已变化");
-      if (record.selfAt !== current.selfAt || record.selfHash !== current.selfHash) return;
+      // A newer, different loadout already started its own batch. An ordinary
+      // same-loadout opponent sample must not swallow a concurrent refresh.
+      if (record.selfHash !== current.selfHash) return;
       const next = this.#draft(accountId, day);
-      syncAttacker(next.accounts[accountId], input, this.now(), current.selfTarget);
+      syncAttacker(next.accounts[accountId], input, this.now(), current.selfTarget, true);
       await this.#save(next);
     });
   }
@@ -395,7 +404,11 @@ export class DuelDaily {
         return { enemyId, state: "failed", error: "未返回完整好友乐斗配置" };
       }
       const clean = withoutSecrets(input);
-      syncAttacker(saved.accounts[accountId], clean, this.now(), enemyId);
+      const at = this.now();
+      // When the scheduled check coincides with a new opponent, the single
+      // prepare supplies both snapshots. The new opponent is simulated below.
+      const due = original?.selfAt && this.refreshDue?.(accountId, original.selfAt, at);
+      syncAttacker(saved.accounts[accountId], clean, at, enemyId, due);
       saved.accounts[accountId].enemies[enemyId] = {
         state: "ready", attemptedAt: saved.accounts[accountId].enemies[enemyId].attemptedAt,
         fetchedAt: this.now(), input: clean,

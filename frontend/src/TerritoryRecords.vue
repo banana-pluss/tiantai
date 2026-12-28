@@ -124,7 +124,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
   <template v-else>{{isDuel?(duel?.enabled?'今日暂无已预热对手':'暂无胜率数据'):'暂无战报'}}</template>
  </div>
  <table v-else-if="isDuel" aria-label="乐斗胜率估算">
-  <thead><tr><th>对手 / 最近巡检地块</th><th>胜率</th><th>状态</th><th>胜 / 平 / 负</th><th>场次</th><th>取样时间</th></tr></thead>
+  <thead><tr><th>对手 / 最近巡检地块</th><th>胜率</th><th>状态</th><th>胜 / 平 / 负</th><th>场次</th><th>模拟时间</th></tr></thead>
   <tbody>
    <tr v-for="r in visibleDuels" :key="r.enemyId" :class="duelGroup(r)">
     <td class="enemy">
@@ -140,7 +140,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
     <td class="state"><span class="tag">{{duelStatus(r)}}</span></td>
     <td class="record"><template v-if="r.state==='ready'"><strong>{{r.wins}}</strong> / {{r.draws}} / {{r.losses}}</template><template v-else>—</template></td>
     <td class="trials">{{r.state==='ready'?r.trials:'—'}}</td>
-    <td class="time" :title="fmt(r.snapshotAt)">{{timestamp(r.snapshotAt)}}</td>
+    <td class="time" :title="r.snapshotAt?'对手取样时间 '+fmt(r.snapshotAt):''">{{timestamp(r.simulatedAt)}}</td>
    </tr>
   </tbody>
  </table>
@@ -259,7 +259,7 @@ li p{color:var(--soft);white-space:pre-wrap}
  .record{grid-area:3/1}.record:before{content:'胜 / 平 / 负';margin-right:7px}
  .trials{grid-area:3/2;text-align:right}.trials:after{content:' 场'}
  tr:is(.pending,.failed) :is(.trials,.record){display:none}
- td.time{grid-area:4/1/5/3;text-align:left}.time:before{content:'取样 '}.battle .time:before{content:none}
+ td.time{grid-area:4/1/5/3;text-align:left}.time:before{content:'模拟 '}.battle .time:before{content:none}
  .summary{grid-template-columns:minmax(0,1fr) auto 18px;gap:7px;padding:13px 0}
  .location{grid-area:1/1}.location small{display:inline;margin-left:8px}
  .summary .time{grid-area:3/1;text-align:left}.rank{grid-area:3/2}

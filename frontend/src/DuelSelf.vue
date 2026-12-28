@@ -24,7 +24,7 @@ function submit(now:boolean){
  run(key,async()=>{
   await request('duel/control'+query(account),body)
   await refresh()
- },now?'自身配置已刷新':'刷新间隔已保存')
+ },now?'自身配置已刷新，已安排重算今日胜率':'刷新间隔已保存')
 }
 </script>
 <template>
@@ -40,10 +40,10 @@ function submit(now:boolean){
    <span>分钟</span>
    <el-button v-if="dirty" type="primary" :disabled="blocked||!Number.isInteger(minutes)||minutes<1||minutes>1440" @click="submit(false)">保存间隔</el-button>
   </div>
-  <small>默认每 30 分钟检查一次。复用当天对手配置，自身配置变化后在本地重新模拟。</small>
+  <small>默认每 30 分钟刷新一次。每次成功刷新后，即使属性未变，也会用今日已缓存的对手配置在本地重算胜率。</small>
   <small v-if="self.error" role="alert" class="danger">{{self.error}}</small>
   <div v-if="self.total" class="line progress" role="status">
-   <span>{{self.done===self.total?'上次重算完成': '重新模拟'}} · {{self.done}} / {{self.total}}</span>
+   <span>{{self.done===self.total?'今日胜率重算完成':'正在重算今日胜率'}} · {{self.done}} / {{self.total}}</span>
    <progress aria-label="重新模拟进度" :value="self.done" :max="self.total"/>
   </div>
  </section>
