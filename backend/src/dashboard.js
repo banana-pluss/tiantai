@@ -565,8 +565,7 @@ export class Dashboard {
         const target = this.users.findById(String(body.id || ""));
         if (!target) throw new Error("用户不存在");
         if (target.username === "admin" && !managesAllAccounts(user)) throw Error("不能修改主管理员");
-        const updated = await this.users.setNetwork(target.id, { proxy: body.proxy, bindIp: body.bindIp });
-        this.accountManager?.applyUserNetwork?.(updated.id, updated.network);
+        const updated = await this.accountManager.setUserNetwork(target, body);
         const network = this.networkView(updated.network);
         this.logger?.info("users", `管理员 ${user.username} 设置 ${target.username} 的网络出口：${network.summary}`);
         this.json(response, 200, { ok: true, user: { ...updated, network, networkSummary: network.summary } });
@@ -733,8 +732,7 @@ export class Dashboard {
           return;
         }
         const body = await readJsonBody(request);
-        const updated = await this.users.setNetwork(user.id, { proxy: body.proxy, bindIp: body.bindIp });
-        this.accountManager?.applyUserNetwork?.(updated.id, updated.network);
+        const updated = await this.accountManager.setUserNetwork(user, body);
         const network = this.networkView(updated.network);
         this.logger?.info("dashboard", `面板用户 ${user.username} 修改网络出口：${network.summary}`);
         this.json(response, 200, { ok: true, network });
@@ -755,6 +753,26 @@ export class Dashboard {
           return;
         }
         await this.handleAdmin(request, response, url, user, token);
+        return;
+      }
+      if (url.pathname === "/api/warehouse") {
+        const service = this.accountManager.warehouse;
+        if (method === "GET") {
+          this.json(response, 200, service.view(this.userAccounts(user)));
+          return;
+        }
+        if (method !== "POST" || this.preview) {
+          this.json(response, this.preview ? 403 : 405, { error: this.preview ? "只读预览" : "method not allowed" });
+          return;
+        }
+        const body = await readJsonBody(request, 65536);
+        const current = this.sessionFor(request);
+        if (!current) {
+          this.json(response, 401, { ok: false, error: "unauthorized" });
+          return;
+        }
+        service.start(this.userAccounts(current.user), body);
+        this.json(response, 200, { ok: true });
         return;
       }
       if (url.pathname === "/api/tower") {

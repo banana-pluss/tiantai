@@ -47,7 +47,8 @@ export interface Sign {
  id:string;name:string;enabled:boolean;busy:boolean;ready:boolean;title:string;progress:string;signed:boolean;last:number;message:string;next:number
  tournaments:{enabled:boolean;next:number;message:string;items:{id:string;name:string;done:boolean;message:string;last:number}[]}
 }
-export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'tower'|'lukeRaid'|'dungeon'|'furnace'|'network'|'logs'|'users'|'notify'
+export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'tower'|'warehouse'|'lukeRaid'|'dungeon'|'furnace'|'network'|'logs'|'users'|'notify'
+export const batchPage=(p:Page)=>['warehouse','dungeon','furnace','lukeRaid'].includes(p)
 export const me=ref<User>(),overview=shallowRef<Overview>(),detail=shallowRef<Detail>(),page=ref<Page>('overview'),selected=ref(''),online=ref(''),egress=ref<Network[]>([])
 export const accounts=computed(()=>overview.value?.accounts||[])
 export const current=computed(()=>accounts.value.find(a=>a.id===selected.value))
@@ -109,7 +110,7 @@ export async function refresh(){
  }catch(e){if(n===rev&&me.value)online.value=message(e)}
 }
 export function go(next:Page,id=selected.value){
- if(next==='overview'||next==='dungeon'||next==='furnace'||next==='lukeRaid')id=''
+ if(next==='overview'||batchPage(next))id=''
  if(!id&&['farm','territory','network','notify'].includes(next))id=accounts.value[0]?.id||''
  if(id!==selected.value||next!==page.value){detail.value=undefined;reportDay.value=''}
  if(next!==page.value)overview.value=undefined
@@ -125,7 +126,9 @@ export async function init(){
  if(!me.value)return
  try{
  const [p,id]=JSON.parse(sessionStorage.getItem('qpet-view-'+user.id)||'[]')
- if(['farm','territory','network','signin','boss','tower','dungeon','furnace','lukeRaid','logs','notify','overview',...(user.role==='admin'?['users']:[])].includes(p)&&(!id||accounts.value.some(a=>a.id===id)))go(p,id)
+ if(['farm','territory','network','signin','boss','tower','logs','notify','overview',...(user.role==='admin'?['users']:[])].includes(p)||batchPage(p)){
+  if(!id||accounts.value.some(a=>a.id===id))go(p,id)
+ }
  }catch{}
  try{egress.value=(await request<{options:Network[]}>('egress-options')).options||[]}catch{}
 }
