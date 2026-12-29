@@ -23,7 +23,7 @@ export interface Account {
    contribution:number|null;limit:number|null;books:number|null;inventoryBooks:number|null}
 }
 export interface LandIncome {earned:number;heldMs:number;partial:boolean;lastLoss?:{at:number;places:string[]}|null}
-export interface Skips {at:number;contribution:number;rate:number;missing:number;stamina:number;cooldown:number;budget:number}
+export interface Skips {at:number;contribution:number;rate:number;missing:number;stamina:number;cooldown:number;budget:number;expired?:number}
 export interface Holdings {checkedAt:number;stale:boolean;plots:{mapName:string;slotName:string;perHour:number|null}[]}
 export interface Job {name:string;status:string;nextAt:number;lastError?:string;detail?:{skips?:Skips|null;summary?:string;error?:string;holdings?:Holdings|null;attacksRemaining?:number|null;pendingRounds?:number}}
 export interface Base {tags?:Record<string,string>;unchanged?:string[];version?:string;service:string;pid:number;uptimeSec:number;serverTime:number;memoryMB:number;logCount:number}

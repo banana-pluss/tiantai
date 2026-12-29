@@ -1,5 +1,4 @@
 // 同出口共用官网限流冷却。爬塔独立并行，其余限速任务还共用读间隔和滚动写入额度。
-import { sleep } from "./utils.js";
 import { parseProxy } from "./net-client.js";
 
 function hostKey(host) {
@@ -65,23 +64,48 @@ export class Pacer {
     this.cooldownStartMs = Math.max(1000, Number(cooldownStartMs) || 5000);
     this.cooldownMaxMs = Math.max(this.cooldownStartMs, Number(cooldownMaxMs) || 60000);
     this.lastReadAt = -Infinity;
-    this.readChain = Promise.resolve();
     this.writeStamps = [];
     this.hits = 0;
     this.cooldownUntil = 0;
   }
 
-  /** 先占用读闸门（按调用方自己的间隔），再执行 task */
-  async paced(gapMs, task) {
+  #normalReads = [];
+  #urgentReads = [];
+  #lastUrgent = false;
+  #scheduled;
+  #timer;
+
+  /** 按调用方间隔限制请求的开始时间，不等待网络响应。 */
+  async paced(gapMs, task, { urgent = false } = {}) {
     const gap = Math.max(0, Number.isFinite(Number(gapMs)) ? Number(gapMs) : this.readGapMs);
-    const turn = this.readChain.then(async () => {
-      const wait = this.lastReadAt + gap - this.now();
-      if (wait > 0) await sleep(wait);
-      this.lastReadAt = this.now();
+    await new Promise(resolve => {
+      const queue = urgent ? this.#urgentReads : this.#normalReads;
+      queue.push({ gap, resolve });
+      this.#scheduleRead();
     });
-    this.readChain = turn.catch(() => {});
-    await turn;
     return task();
+  }
+
+  #scheduleRead() {
+    // 有限时报名复查时交替放行，两类请求各自保持先到先服务。
+    const urgent = this.#urgentReads.length > 0 && (!this.#lastUrgent || !this.#normalReads.length);
+    const queue = urgent ? this.#urgentReads : this.#normalReads;
+    const next = queue[0];
+    if (!next || next === this.#scheduled) return;
+    // 还在等间隔的普通请求可以让位，重新按上次实际放行时间计时。
+    clearTimeout(this.#timer);
+    this.#scheduled = next;
+    const start = () => {
+      this.#scheduled = undefined;
+      queue.shift();
+      this.lastReadAt = this.now();
+      this.#lastUrgent = urgent;
+      next.resolve();
+      this.#scheduleRead();
+    };
+    const wait = this.lastReadAt + next.gap - this.now();
+    if (wait > 0) this.#timer = setTimeout(start, wait);
+    else start();
   }
 
   #trim() {

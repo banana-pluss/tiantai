@@ -34,7 +34,7 @@ const status=computed(()=>{
 const income=computed(()=>props.data.territory.income)
 const hourly=computed(()=>held.value&&plots.value.some(p=>p.perHour!=null)?plots.value.reduce((n,p)=>n+(p.perHour??0),0):null)
 const skipped=computed(()=>props.job?.detail?.skips)
-const skipNames={contribution:'贡献不足',rate:'胜率不足',missing:'胜率未知',stamina:'体力不足',cooldown:'地块冷却',budget:'写入受限'}
+const skipNames={contribution:'贡献不足',rate:'胜率不足',missing:'胜率未知',stamina:'体力不足',cooldown:'地块冷却',budget:'写入受限',expired:'报名已截止'}
 const duration=computed(()=>{
  const minutes=Math.floor((income.value?.heldMs||0)/60000)
  return minutes>=60?Math.floor(minutes/60)+' 时 '+minutes%60+' 分':minutes+' 分'
@@ -91,7 +91,7 @@ const clock=(at:number)=>new Date(at).toLocaleTimeString('zh-CN',{timeZone:'Asia
  </div>
  <div v-if="income?.lastLoss" class="loss">上次发现地盘丢失 · {{income.lastLoss.places.join('、')}} · {{fmt(income.lastLoss.at)}}</div>
  <div v-if="skipped" class="skip"><b>最近一轮跳过 · {{clock(skipped.at)}}</b>
-  <span v-for="(name,k) in skipNames" :key="k" :class="{highlight:skipped[k]}">{{name}} {{skipped[k]}}</span>
+  <span v-for="(name,k) in skipNames" :key="k" :class="{highlight:skipped[k]}">{{name}} {{skipped[k] ?? 0}}</span>
  </div>
  <div v-if="accounts.length>1" class="holders">
   <button class="link" :aria-expanded="expanded" @click="expanded=!expanded">{{expanded?'收起总览':'多账号总览'}} · {{accounts.length}}</button>

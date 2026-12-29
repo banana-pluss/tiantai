@@ -241,6 +241,97 @@ test("ownership is rechecked before spending supplies and before retrying regist
   }
 });
 
+test("urgent reads share the same clock and cannot starve ordinary reads",async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:0});
+  const pacer=new Pacer(),starts=[];
+  const read=(id,gap,urgent=false)=>pacer.paced(gap,()=>starts.push([id,Date.now()]),{urgent});
+  await read("first",0);
+  const work=[read("a",1000),read("b",1000)];
+  t.mock.timers.tick(500);
+  work.push(read("u1",2000,true),read("u2",2000,true));
+  for(const ms of [1500,1000,2000,1000]){
+    t.mock.timers.tick(ms);
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  await Promise.all(work);
+  assert.deepEqual(starts,[["first",0],["u1",2000],["a",3000],["u2",5000],["b",6000]]);
+});
+
+test("a short registration window gets a fresh check at the next shared read interval",async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.parse("2026-12-29T12:00:00+08:00")});
+  const pacer=new Pacer(),slot=lottery(1),backlog=[],starts=[];
+  const f=fixture({pacer,config:{readGapMs:2000},slots:[slot]});
+  f.runner.api.nowMs=Date.now;
+  const get=f.runner.api.get;
+  let mapAt,delay;
+  f.runner.api.get=async path=>{
+    const result=await get(path);
+    if(path.endsWith("/map/a")){
+      mapAt=Date.now();
+      slot.contest.closesAt=mapAt+5000;
+      for(let i=0;i<5;i++)backlog.push(pacer.paced(2000,()=>starts.push([i,Date.now()-mapAt])));
+    }
+    if(path.endsWith("/my")&&mapAt)delay=Date.now()-mapAt;
+    return result;
+  };
+  const run=f.runner.runOnce();
+  for(let i=0;i<15;i++){
+    await new Promise(resolve=>setImmediate(resolve));
+    t.mock.timers.tick(2000);
+  }
+  await run;
+  await Promise.all(backlog);
+  assert.equal(delay,2000,f.runner.lastSummary);
+  assert.deepEqual(f.writes,["register"]);
+  assert.deepEqual(starts,[[0,4000],[1,6000],[2,8000],[3,10000],[4,12000]]);
+});
+
+test("one expired round does not abort other open targets or consume a write",async()=>{
+  let checks=0;
+  const slots=[lottery(1),lottery(2)];
+  const f=fixture({slots,config:{maxWritesPerTick:1},personal:()=>{
+    if(++checks===2)f.advance(6000);
+    return {mine:[]};
+  }});
+  slots[0].contest.closesAt=f.runner.nowMs()+5000;
+  slots[1].contest.closesAt=f.runner.nowMs()+20000;
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,["register"]);
+  assert.deepEqual(Object.keys(f.state.pendingRounds),["r2"]);
+  assert.deepEqual(Object.keys(f.state.lastRegisterAtByRound),["r2"]);
+  assert.equal(f.runner.skips.expired,1);
+  assert.equal(f.runner.skips.budget,0);
+  assert.match(f.runner.lastSummary,/报名窗口已截止 1/);
+});
+
+test("new ownership still stops the entire queue when a round expires during the check",async()=>{
+  let checks=0;
+  const slots=[lottery(1),lottery(2)];
+  const f=fixture({slots,personal:()=>{
+    if(++checks!==2)return {mine:[]};
+    f.advance(6000);
+    return held;
+  }});
+  slots[0].contest.closesAt=f.runner.nowMs()+5000;
+  await f.runner.runOnce();
+  assert.match(f.runner.lastSummary,/已有地盘/);
+  assert.deepEqual(f.writes,[]);
+  assert.deepEqual(f.state.pendingRounds,{});
+});
+
+test("a deadline reached during refill skips the item and counts the initial write",async()=>{
+  const slots=[lottery(1),lottery(2)];
+  const f=fixture({slots,target:20,config:{maxWritesPerTick:1},supply:{stamina_small:{quantity:1}},
+    personal:()=>{if(f.writes.length)f.advance(6000);return {mine:[]};}});
+  slots[0].contest.closesAt=f.runner.nowMs()+5000;
+  await f.runner.runOnce();
+  assert.deepEqual(f.uses,[]);
+  assert.deepEqual(f.writes,["register"]);
+  assert.deepEqual(f.state.pendingRounds,{});
+  assert.equal(f.runner.skips.expired,1);
+  assert.equal(f.runner.skips.budget,1);
+});
+
 test("the extra personal read must not push a registration past closing time",async()=>{
   let checks=0;
   const slot=lottery(1);
