@@ -29,7 +29,10 @@ function fixture(t) {
             return { success: true, data: { warehouse: { id: 77, itemCapacity: 20 }, items: [], members: [{ id: 1 }] } };
           }
           const items = [{ item_type: "bead", item_id: "bead_剑君_1", item_name: "剑君魂珠", quantity }];
-          if (owner === "two") items.push({ item_type: "material", item_id: "hidden", item_name: "私有材料", quantity: 1 });
+          if (owner === "two") items.push(
+            { item_type: "material", item_id: "hidden", item_name: "私有材料", quantity: 1 },
+            { item_type: "chest", item_id: "bound_box", item_name: "绑定礼盒", quantity: 3, metadata: { bound: true } },
+          );
           return { success: true, data: { items } };
         },
         async post(path, body) {
@@ -81,6 +84,29 @@ test("warehouse GET isolates account rows and inventory across panel roles witho
   assert.equal(mine.rows[0].counts.bead, 12);
   assert.doesNotMatch(JSON.stringify(mine), /私有材料|hidden|private-/);
   assert.equal(reads.length, before);
+  assert.deepEqual(writes, []);
+});
+
+test("restricted items are returned only on the owning row and GET never contacts the game", async t => {
+  const { call, refresh, reads, writes } = fixture(t);
+  await refresh("root", ["A", "B"]);
+  const before = reads.slice();
+  for (const user of ["two", "root"]) {
+    const { status, data } = await call(user);
+    assert.equal(status, 200);
+    const row = data.rows.find(r => r.id === "B");
+    assert.deepEqual(row.excluded, [{ name: "绑定礼盒", quantity: 3, reason: "物品已绑定" }]);
+    assert.deepEqual(row.counts, { bead: 12, "material:hidden": 1 });
+    assert.doesNotMatch(JSON.stringify(data.items), /绑定礼盒|bound_box/);
+    assert.doesNotMatch(JSON.stringify(data.rows.filter(r => r.id !== "B")), /绑定礼盒|hidden/);
+  }
+  for (const user of ["one", "ops"]) {
+    const { status, data } = await call(user);
+    assert.equal(status, 200);
+    assert.doesNotMatch(JSON.stringify(data), /绑定礼盒|bound_box|私有材料|hidden/);
+    assert.equal((await call(user, { action: "refresh", accounts: ["B"] })).status, 400);
+  }
+  assert.deepEqual(reads, before);
   assert.deepEqual(writes, []);
 });
 

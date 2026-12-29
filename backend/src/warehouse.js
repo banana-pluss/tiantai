@@ -176,7 +176,8 @@ export function warehouseService(accounts, users, pacers, { now = Date.now, gapM
       const changed = current.warehouseId !== destination;
       if (changed) s.retry = [];
       s.stacks = current.stacks;
-      Object.assign(row, { counts: current.counts, warehouseId: current.warehouseId, updatedAt: now() });
+      Object.assign(row, { counts: current.counts, excluded: current.excluded,
+        warehouseId: current.warehouseId, updatedAt: now() });
       snapshot = current;
       if (!refresh) {
         check(current.warehouseId, "请先在官网创建或绑定共享仓库");

@@ -30,17 +30,20 @@ const unavailable = new Set([
   "christmas_insight_talisman", "christmas_dragon_farm_bundle",
 ]);
 
-function eligible(item, shared) {
+function exclusionReason(item, shared) {
   const { item_type: type, item_id: id, metadata: meta = {} } = item;
   const key = type + ":" + id;
-  if (item.warehouseable === false || item.selfUseOnly || item.bound || item.is_bound) return false;
-  if (meta != null && typeof meta !== "object") return false;
-  if (meta?.warehouseable === false || meta?.selfUseOnly || meta?.bound || meta?.isBound) return false;
-  if (key === "consumable:christmas_realm_reset") return shared.canDepositRealmReset === true;
-  if (unavailable.has(id) || type === "furnace_foil" || /^tower_wanling_[1-6]$/.test(id)) return false;
-  if (type === "outfit" && Number(item.quantity) !== 1) return false;
-  if (id === "abyss_ticket" || warehouseOnly.has(key) || tradableExceptions.has(key)) return true;
-  return meta?.tradable !== false && meta?.auctionable !== false;
+  if (item.selfUseOnly || meta?.selfUseOnly) return "仅限自用";
+  if (item.bound || item.is_bound || meta?.bound || meta?.isBound) return "物品已绑定";
+  if (item.warehouseable === false || meta?.warehouseable === false) return "禁止存入仓库";
+  if (meta != null && typeof meta !== "object") return "物品信息不完整";
+  if (key === "consumable:christmas_realm_reset") return shared.canDepositRealmReset === true ? "" : "未满足境界要求";
+  if (unavailable.has(id) || type === "furnace_foil" || /^tower_wanling_[1-6]$/.test(id)) return "当前规则不支持存入";
+  if (type === "outfit" && Number(item.quantity) !== 1) return "时装数量异常";
+  if (id === "abyss_ticket" || warehouseOnly.has(key) || tradableExceptions.has(key)) return "";
+  if (meta?.tradable === false) return "不可交易";
+  if (meta?.auctionable === false) return "不可拍卖";
+  return "";
 }
 
 function selection(item, key) {
@@ -86,11 +89,16 @@ export function readInventory(bag, shared) {
     if (key) stored.set(key, (stored.get(key) || 0) + quantity(item.quantity));
   }
 
-  const stacks = new Map(), counts = {};
+  const stacks = new Map(), counts = {}, excluded = [];
   for (const item of bag.items) {
     const key = keyOf(item);
     const available = quantity(item?.quantity);
-    if (!key || !available || !eligible(item, shared)) continue;
+    if (!available) continue;
+    const reason = key ? exclusionReason(item, shared) : "物品标识不完整";
+    if (reason) {
+      excluded.push({ name: String(item.item_name || item.item_id || "未知物品"), quantity: available, reason });
+      continue;
+    }
     const group = selection(item, key);
     const stack = stacks.get(key) ?? {
       key, type: item.item_type, id: item.item_id, name: String(item.item_name || item.item_id),
@@ -102,5 +110,5 @@ export function readInventory(bag, shared) {
     stack.quantity += available;
     stacks.set(key, stack);
   }
-  return { warehouseId, stacks, counts, stored, capacity: quantity(shared.warehouse?.itemCapacity) };
+  return { warehouseId, stacks, counts, excluded, stored, capacity: quantity(shared.warehouse?.itemCapacity) };
 }

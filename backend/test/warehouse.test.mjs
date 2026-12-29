@@ -126,6 +126,98 @@ test("the catalog filters protected items and the live bag is checked again befo
   assert.ok(f.items([a]).includes("consumable:christmas_realm_reset"));
 });
 
+test("inventory rows track each account's current quantities independently of the shared catalog",async()=>{
+  const a=player("a",[stone(8),bead("剑君",1,3),bead("月璇",0,6)]);
+  const b=player("b",[item("consumable","flower","鲜花",9)]);
+  const f=fixture(a,b);
+  const fixed=["bead","bead-fragment"];
+  assert.deepEqual(f.items([a,b]),fixed);
+  assert.equal(a.reads.length,0);
+  await f.refresh();
+  const reads=[a.reads.length,b.reads.length],before=f.revisions();
+  assert.deepEqual(f.items([a,b]),[...fixed,"consumable:flower","material:forge_stone"]);
+  const {rows}=f.service.view([a,b]);
+  assert.deepEqual(rows.map(row=>row.id),["a","b"]);
+  assert.deepEqual(rows[0].counts,{bead:3,"bead-fragment":6,"material:forge_stone":8});
+  assert.deepEqual(rows[1].counts,{"consumable:flower":9});
+  assert.deepEqual(f.revisions(),before);
+  assert.deepEqual([a.reads.length,b.reads.length],reads);
+  assert.deepEqual([a.writes,b.writes],[[],[]]);
+
+  await f.run(deposit(["a"],["material:forge_stone"]));
+  assert.deepEqual(f.row(a).counts,{bead:3,"bead-fragment":6});
+  a.inventory.items.push(item("consumable","revive","还魂丹",12));
+  await f.refresh([a]);
+  assert.deepEqual(f.items([a,b]),[...fixed,"consumable:flower","consumable:revive"]);
+  assert.deepEqual(f.row(a).counts,{bead:3,"bead-fragment":6,"consumable:revive":12});
+  assert.deepEqual(f.row(b).counts,{"consumable:flower":9});
+  assert.equal(b.reads.length,reads[1]);
+  assert.deepEqual(b.writes,[]);
+});
+
+test("an unlinked account still reports its stock and restrictions without authorizing deposits",async()=>{
+  const a=player("a",[stone(20),item("material","ore","金矿",3,{bound:true})]),b=player("b",[stone(4)]);
+  a.shared.warehouse=null;
+  a.shared.members=[];
+  const f=fixture(a,b);
+  await f.refresh();
+  const {rows,items}=f.service.view([a,b]);
+  assert.equal(rows[0].warehouseId,null);
+  assert.equal(rows[0].counts["material:forge_stone"],20);
+  assert.deepEqual(rows[0].excluded,[{name:"金矿",quantity:3,reason:"物品已绑定"}]);
+  assert.deepEqual(rows[1].excluded,[]);
+  assert.ok(items.some(i=>i.id==="material:forge_stone"));
+  assert.throws(()=>f.start(deposit(["a"],["material:forge_stone"])));
+  await f.run(deposit(["b"],["material:forge_stone"]));
+  assert.deepEqual(a.writes,[]);
+  assert.deepEqual(b.writes.map(w=>[w.itemId,w.quantity]),[["forge_stone",4]]);
+});
+
+test("excluded stock is explained per account and cannot be submitted",async()=>{
+  const a=player("a",[
+    item("material","bound_ore","矿石","7",{bound:true}),
+    item("consumable","self_pill","丹药",5,{selfUseOnly:true}),
+    item("chest","private_box","礼盒",3,{warehouseable:false}),
+    item("material","empty","空材料",0,{bound:true}),
+    item("material","ore","金矿",2,{tradable:false}),
+  ]);
+  const b=player("b",[stone(2)]);
+  const f=fixture(a,b);
+  await f.refresh();
+  const {items,rows}=f.service.view([a,b]);
+  assert.deepEqual(rows[0].excluded,[
+    {name:"矿石",quantity:7,reason:"物品已绑定"},
+    {name:"丹药",quantity:5,reason:"仅限自用"},
+    {name:"礼盒",quantity:3,reason:"禁止存入仓库"},
+    {name:"金矿",quantity:2,reason:"不可交易"},
+  ]);
+  assert.deepEqual(items.map(i=>i.id).sort(),["bead","bead-fragment","material:forge_stone"]);
+  assert.deepEqual(rows[0].counts,{});
+  assert.deepEqual(rows[1].excluded,[]);
+  const before=a.reads.length;
+  assert.throws(()=>f.start(deposit(["a"],["bead","material:bound_ore"])));
+  assert.equal(a.reads.length,before);
+  assert.deepEqual(a.writes,[]);
+  a.inventory.items=[stone(4)];
+  await f.refresh([a]);
+  assert.deepEqual(f.row(a).excluded,[]);
+});
+
+test("the same item can be restricted on one account and transferable on another",async()=>{
+  const a=player("a",[item("material","forge_stone","锻造石",9,{bound:true})]);
+  const b=player("b",[stone(3)]);
+  const f=fixture(a,b);
+  await f.refresh();
+  const {rows}=f.service.view([a,b]);
+  assert.deepEqual(rows[0].excluded,[{name:"锻造石",quantity:9,reason:"物品已绑定"}]);
+  assert.deepEqual(rows[0].counts,{});
+  assert.deepEqual(rows[1].counts,{"material:forge_stone":3});
+  await f.run(deposit(["a","b"],["material:forge_stone"]));
+  assert.deepEqual(a.writes,[]);
+  assert.equal(a.inventory.items[0].quantity,9);
+  assert.deepEqual(b.writes.map(w=>[w.itemId,w.quantity]),[["forge_stone",3]]);
+});
+
 test("shards with bead names are grouped separately from other shard materials",async()=>{
   const a=player("a",[item("shard","bead_菜菜_3","3级菜菜魂珠碎片",6),
     item("shard","rune_3","符文碎片",9),bead("菜菜",3,2)]);

@@ -3,28 +3,35 @@ import {computed,onBeforeUnmount,onMounted,ref,shallowRef,watch} from 'vue'
 import {Archive,ExternalLink,PackageOpen,RefreshCw,Search,UsersRound} from 'lucide-vue-next'
 import {ElMessage} from 'element-plus'
 import {accounts,fmt,me,message,preview,request} from './core'
+import {unbound,warehouseCatalog,type WarehouseItem as Item,type ExcludedItem} from './warehouseCatalog'
 
-type Item={id:string;name:string;group:string}
 type Row={
  id:string;name:string;ready:boolean;revision:string;warehouseId:string|null;counts:Record<string,number>|null;updatedAt:number
  busy:boolean;status:'idle'|'refreshing'|'running'|'waiting'|'done'|'error';message:string;waitUntil:number
- success:number;failed:number;skipped:number;retryable:boolean;retryItems:string[]
+ success:number;failed:number;skipped:number;retryable:boolean;retryItems:string[];excluded?:ExcludedItem[]
 }
 type Snapshot={items:Item[];rows:Row[];serverTime:number}
 type Action='deposit'|'retry'
 type Confirmation={action:Action;targets:Row[];items:Item[]}
 const data=shallowRef<Snapshot>(),loading=ref(true),error=ref(''),posting=ref(false)
-const rows=computed(()=>data.value?.rows||[]),items=computed(()=>data.value?.items||[])
+const rows=computed(()=>data.value?.rows||[])
 const owners=computed(()=>new Map(accounts.value.map(a=>[a.id,a.ownerName])))
 const working=computed(()=>rows.value.filter(r=>r.busy).length)
 const disabled=computed(()=>preview.value||posting.value||!!error.value)
-const unbound=(r:Row)=>!!r.updatedAt&&!r.warehouseId
 const loaded=(r:Row)=>!!r.updatedAt&&!!r.warehouseId&&!!r.counts
 const eligible=computed(()=>rows.value.filter(r=>r.ready&&!unbound(r)))
+const pickedItems=picks('items'),pickedAccounts=picks('accounts')
+const catalog=computed(()=>warehouseCatalog(data.value?.items||[],rows.value,pickedAccounts.value))
+const selectedRows=computed(()=>catalog.value.picked)
+const items=computed(()=>catalog.value.items)
+const refreshRows=computed(()=>catalog.value.scope)
+const scopeLabel=computed(()=>selectedRows.value.length===1 ? selectedRows.value[0].name+' · '+selectedRows.value[0].id :
+ selectedRows.value.length?'已选 '+selectedRows.value.length+' 个账号合计':'全部可用账号合计')
 const search=ref(''),term=computed(()=>search.value.trim().toLowerCase())
 const filtered=computed(()=>items.value.filter(i=>(i.name+' '+i.group).toLowerCase().includes(term.value)))
+const excluded=computed(()=>catalog.value.excluded.filter(i=>(i.name+' '+i.reason).toLowerCase().includes(term.value)))
 const groups=computed(()=>{
- const groups=new Map<string,Item[]>()
+ const groups=new Map<string,typeof filtered.value>()
  for(const item of filtered.value){
   if(!groups.has(item.group))groups.set(item.group,[])
   groups.get(item.group)!.push(item)
@@ -46,10 +53,7 @@ function picks(kind:'items'|'accounts'){
  },{deep:true})
  return ids
 }
-const pickedItems=picks('items'),pickedAccounts=picks('accounts')
 const selectedItems=computed(()=>items.value.filter(i=>pickedItems.value.has(i.id)))
-const selectedRows=computed(()=>eligible.value.filter(r=>pickedAccounts.value.has(r.id)))
-const refreshRows=computed(()=>selectedRows.value.length?selectedRows.value:rows.value.filter(r=>r.ready))
 const canDeposit=computed(()=>!disabled.value&&selectedItems.value.length&&selectedRows.value.length&&
  !selectedRows.value.some(r=>r.busy||!loaded(r)))
 const toggle=(set:Set<string>,id:string)=>set.has(id)?set.delete(id):set.add(id)
@@ -67,7 +71,7 @@ const unknown=computed(()=>selectedRows.value.filter(r=>!loaded(r)).length)
 const labels={idle:'待执行',refreshing:'读取背包',running:'存入中',waiting:'等待中',done:'已完成',error:'未完成'}
 
 const now=ref(0)
-let offset=0,disposed=false,timer:number,clock:number,version=0,first=true
+let offset=0,disposed=false,timer:number,clock:number,version=0,first=true,selectionTimer:number
 function updateClock(){now.value=performance.now()+offset}
 function countdown(until:number){
  const seconds=Math.ceil((until-now.value)/1000)
@@ -86,8 +90,7 @@ async function load(){
   error.value=''
   if(first){
    first=false
-   const missing=result.rows.filter(r=>r.ready&&!r.updatedAt)
-   if(!preview.value&&!working.value&&missing.length)void submit('refresh',missing)
+   refreshInventory()
   }
  }catch(e){if(current===version)error.value=message(e)}
  finally{
@@ -107,10 +110,26 @@ onBeforeUnmount(()=>{
  version++
  document.removeEventListener('visibilitychange',load)
  clearTimeout(timer)
+ clearTimeout(selectionTimer)
  clearInterval(clock)
 })
 
 const confirmation=shallowRef<Confirmation>(),dialog=ref(false)
+function refreshInventory(){
+ if(disposed||preview.value||error.value||dialog.value)return
+ if(posting.value){
+  selectionTimer=window.setTimeout(refreshInventory,250)
+  return
+ }
+ const stale=refreshRows.value.filter(r=>!r.busy&&(!r.updatedAt||r.status!=='error'&&now.value-r.updatedAt>=30000))
+ if(stale.length)void submit('refresh',stale)
+}
+// Switching the scope uses the existing snapshots immediately. Debounce
+// consecutive changes so selecting several accounts needs only one refresh.
+watch(pickedAccounts,()=>{
+ clearTimeout(selectionTimer)
+ selectionTimer=window.setTimeout(refreshInventory,250)
+},{deep:true})
 function confirmDeposit(row?:Row){
  confirmation.value=row?{action:'retry',targets:[row],items:[]}:
   {action:'deposit',targets:selectedRows.value,items:selectedItems.value}
@@ -155,7 +174,11 @@ async function submit(action:Action|'refresh',targets:Row[],choices:Item[]=[]){
     <button class="link" :disabled="!pickedItems.size" @click="pickedItems.clear()">清空</button>
    </div>
   </div>
-  <p class="hint">魂珠和魂珠碎片分别勾选，各含全部等级。其他物品按已刷新背包中的可存种类展示。
+  <p class="hint" aria-live="polite"><strong class="bag-scope">{{scopeLabel}}</strong>
+   <span v-if="catalog.loaded<refreshRows.length">已读取 {{catalog.loaded}} / {{refreshRows.length}} 个背包，数量仅统计已读取的账号。</span>
+   <span v-else-if="refreshRows.some(r=>r.busy)">正在更新背包，当前显示上次读取的数量。</span>
+   <span v-else-if="refreshRows.some(r=>r.status==='error')">部分账号有操作未完成，数量以上次读取为准。可在下方刷新背包。</span>
+   <span v-else>在下方勾选账号，物品和数量随选择更新。魂珠与魂珠碎片分别勾选，各含全部等级。</span>
    <a class="link" href="https://www.duanwuqiufenmao.top/qpet/inventory" target="_blank" rel="noopener noreferrer">官网背包<ExternalLink/></a>
   </p>
   <div class="catalog" v-if="groups.size">
@@ -163,11 +186,17 @@ async function submit(action:Action|'refresh',targets:Row[],choices:Item[]=[]){
     <strong>{{name}}</strong>
     <div class="choices">
      <el-checkbox v-for="item in group" :key="item.id" :model-value="pickedItems.has(item.id)" border
-      :data-item="item.id" @change="toggle(pickedItems,item.id)">{{item.name}}</el-checkbox>
+      :data-item="item.id" @change="toggle(pickedItems,item.id)">{{item.name}}<b class="quantity">{{catalog.loaded?'× '+item.quantity:'—'}}</b></el-checkbox>
     </div>
    </section>
   </div>
-  <div class="muted" v-else>没有匹配的物品。<button class="link" @click="search=''">查看全部</button></div>
+  <div class="muted" v-else-if="!excluded.length">没有匹配的物品。<button class="link" @click="search=''">查看全部</button></div>
+  <details v-if="excluded.length" class="excluded" :open="!!term">
+   <summary>未列入存入清单（{{excluded.length}} 项）</summary>
+   <ul>
+    <li v-for="(i,index) in excluded" :key="index"><span>{{i.name}} × {{i.quantity}}</span><span>{{i.reason}}</span></li>
+   </ul>
+  </details>
  </section>
 
  <section class="panel warehouse">
@@ -258,6 +287,13 @@ async function submit(action:Action|'refresh',targets:Row[],choices:Item[]=[]){
 .tools,.counts,.quantities,.checkout{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px}
 .tools{min-width:0}
 .tools .el-input{width:210px}
+.bag-scope{color:var(--brand);margin-right:10px;overflow-wrap:anywhere}
+.quantity{margin-left:6px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.excluded{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+.excluded summary{color:var(--soft);font-size:13px}
+.excluded ul{margin:8px 0 0;padding:0;max-height:180px;overflow:auto}
+.excluded li{display:flex;justify-content:space-between;gap:12px;padding:6px 3px;overflow-wrap:anywhere}
+.excluded li span:last-child{color:var(--soft);text-align:right}
 .catalog{max-height:min(39dvh,360px);overflow:auto;padding-right:3px}
 .group{display:grid;grid-template-columns:90px 1fr;gap:10px}
 .group+.group{margin-top:10px}
