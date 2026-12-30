@@ -6,7 +6,7 @@ import {ElMessage} from 'element-plus'
 import {me,overview,preview,selected,accounts,detail,stats,current,page,online,init,request,reset,refresh,go,run,busy,ask,confirmAction,message,query,fmt,mode,batchPage,type Page} from './core'
 import Scenery from './Scenery.vue'
 import {theme} from './core'
-import {Castle,Layers,MountainSnow,Swords,Flame,Warehouse as WarehouseIcon} from 'lucide-vue-next'
+import {Castle,Layers,MountainSnow,Swords,Flame,Warehouse as WarehouseIcon,ArrowLeftRight} from 'lucide-vue-next'
 import ThemePicker from './ThemePicker.vue'
 import Mascot from './Mascot.vue'
 import Overview from './Overview.vue'
@@ -18,6 +18,7 @@ import Signin from './Signin.vue'
 import GangBoss from './GangBoss.vue'
 import Tower from './Tower.vue'
 import Warehouse from './Warehouse.vue'
+import GangTrade from './GangTrade.vue'
 import Dungeon from './Dungeon.vue'
 import Furnace from './Furnace.vue'
 import LukeRaid from './LukeRaid.vue'
@@ -30,6 +31,7 @@ const menu=[
  {id:'boss',title:'帮派 Boss',icon:Swords},
  {id:'tower',title:'自动爬塔',icon:Layers},
  {id:'warehouse',title:'共享仓库',icon:WarehouseIcon},
+ {id:'gangTrade',title:'帮派交易',icon:ArrowLeftRight},
  {id:'dungeon',title:'组队秘境',icon:Castle},
  {id:'furnace',title:'失落熔炉',icon:Flame},
  {id:'lukeRaid',title:'光暗核心攻坚',icon:Sun},
@@ -176,6 +178,7 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
      <GangBoss v-else-if="page==='boss'" :key="selected"/>
      <Tower v-else-if="page==='tower'" :key="selected"/>
      <Warehouse v-else-if="page==='warehouse'" :key="me.id"/>
+     <GangTrade v-else-if="page==='gangTrade'" :key="me.id"/>
      <Dungeon v-else-if="page==='dungeon'"/>
      <Furnace v-else-if="page==='furnace'"/>
      <LukeRaid v-else-if="page==='lukeRaid'"/>

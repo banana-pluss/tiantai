@@ -22,6 +22,7 @@ import { activityService } from "./activity.js";
 import { gangBossService } from "./gang-boss.js";
 import { towerService } from "./tower.js";
 import { warehouseService } from "./warehouse.js";
+import { gangTradeService } from "./gang-trade.js";
 import { dungeonService } from "./dungeon.js";
 import { raidAccounts } from "./raid-accounts.js";
 import { furnaceService } from "./furnace.js";
@@ -560,7 +561,9 @@ async function main() {
   }
 
   const activity = activityService(accounts,users,{pacer,timer:config.previewOnly!==true});
-  const warehouse = warehouseService(accounts, users, pacer);
+  const warehouse = warehouseService(accounts, users, pacer, { blocked: a => gangTrade.busy.has(a) });
+  const gangTrade = gangTradeService(accounts, users, pacer, { blocked: a => warehouse.busy.has(a) });
+  const inventoryBusy = a => warehouse.busy.has(a) || gangTrade.busy.has(a);
   const reservations=new Set();
   const available=user=>accounts.filter(a=>mayManageAccount(user,a));
   const linked=raidAccounts({users,available,apiBase:globalApiBase,reservations});
@@ -590,7 +593,7 @@ async function main() {
   async function transferAccounts(actor,target,count) {
     const owned = accounts.filter(a => a.owner === target.id);
     const defs = (config.accounts || []).filter(d => d.owner === target.id);
-    if (owned.length !== count || defs.length !== count || owned.some(a => a.legacy || dungeon.busy(a) || activity.busy.has(a) || gangBoss.busy.has(a) || tower.busy.has(a) || warehouse.busy.has(a)))
+    if (owned.length !== count || defs.length !== count || owned.some(a => a.legacy || dungeon.busy(a) || activity.busy.has(a) || gangBoss.busy.has(a) || tower.busy.has(a) || inventoryBusy(a)))
       throw Error("账号数量已变化或正在执行任务，请刷新后重新确认");
     const change = async (owner) => {
       if (!count) return;
@@ -626,7 +629,7 @@ async function main() {
     const acct=accountManager.ownedBy(user,id);
     const job=additions.then(async()=>{
       if(!acct||accountManager.ownedBy(user,id)!==acct)throw Error("账号不存在或已变更");
-      if(acct.savingExit||dungeon.busy(acct)||activity.busy.has(acct)||gangBoss.busy.has(acct)||tower.busy.has(acct)||warehouse.busy.has(acct))
+      if(acct.savingExit||dungeon.busy(acct)||activity.busy.has(acct)||gangBoss.busy.has(acct)||tower.busy.has(acct)||inventoryBusy(acct))
         throw Error("账号正在保存或执行任务，请稍后再试");
       acct.changing=true;
       try{return await action();}
@@ -661,6 +664,7 @@ async function main() {
     gangBoss,
     tower,
     warehouse,
+    gangTrade,
     duel,
     lukeRaid,
     furnace,
@@ -742,7 +746,7 @@ async function main() {
       const network = acct.doc?.localExit ? gameNetwork(acct) : networkForOwner(acct.owner || user.id);
       const secrets = await loginAndBind(apiBase, username, password, network,
         role => checkGameAccount(accounts, acct, username, role));
-      if (this.ownedBy(user,accountId) !== acct || dungeon.busy(acct)||tower.busy.has(acct)||warehouse.busy.has(acct)) throw Error("账号或任务状态已变化，请稍后重试");
+      if (this.ownedBy(user,accountId) !== acct || dungeon.busy(acct)||tower.busy.has(acct)||inventoryBusy(acct)) throw Error("账号或任务状态已变化，请稍后重试");
       const merged = { ...existing, ...secrets, updatedAt: Date.now(), createdAt: existing.createdAt || Date.now() };
       await writeJsonAtomic(acct.secretsPath, merged, 0o600);
       acct.username = username;
@@ -761,8 +765,8 @@ async function main() {
     },
     async setUserNetwork(user, { proxy, bindIp }) {
       const inherited = networkFollowers(user);
-      if (inherited.some(a => a.changing || a.savingExit || warehouse.busy.has(a)))
-        throw Error("账号正在更新或操作共享仓库，请稍后再改网络出口");
+      if (inherited.some(a => a.changing || a.savingExit || inventoryBusy(a)))
+        throw Error("账号正在更新、操作共享仓库或进行帮派交易，请稍后再改网络出口");
       for (const a of inherited) a.savingExit = true;
       try {
         const updated = await users.setNetwork(user.id, { proxy, bindIp });
@@ -776,7 +780,7 @@ async function main() {
     async setLocalExit(acct, exit) {
       if (acct.legacy || acct.savingExit || acct.changing) throw Error("旧版单账号或正在保存，暂不能更改");
       if (dungeon.busy(acct)) throw Error("组队任务中，请稍后再试");
-      if (warehouse.busy.has(acct)) throw Error("共享仓库操作中，请稍后重试");
+      if (inventoryBusy(acct)) throw Error("共享仓库或帮派交易操作中，请稍后重试");
       if (activity.busy.has(acct) || gangBoss.busy.has(acct)||tower.busy.has(acct)) throw Error("签到、帮派 Boss 或自动爬塔执行中，请稍后重试");
       acct.savingExit = true;
       const old = acct.doc.localExit;
@@ -897,7 +901,8 @@ async function main() {
     rootLogger.info("main", `收到 ${signal}，正在停止…`);
     const draining = Promise.allSettled([
       ...accounts.map(acct => acct.scheduler?.stop()), dashboard.close(),
-      backup?.stop(), activity.stop(), gangBoss.stop(), tower.stop(), warehouse.stop(), dungeon.stopAll(), furnace.stopAll(), lukeRaid.stopAll(), duel.stop(),
+      backup?.stop(), activity.stop(), gangBoss.stop(), tower.stop(), warehouse.stop(), gangTrade.stop(),
+      dungeon.stopAll(), furnace.stopAll(), lukeRaid.stopAll(), duel.stop(),
     ]);
     // Flush immediately, then capture anything completed by in-flight jobs.
     // Leave headroom within systemd's 30 second stop timeout.

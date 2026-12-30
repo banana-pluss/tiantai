@@ -32,7 +32,7 @@ function rejection(error) {
   return "官网拒绝存入，请检查物品资格和仓库容量";
 }
 
-export function warehouseService(accounts, users, pacers, { now = Date.now, gapMs = 650,
+export function warehouseService(accounts, users, pacers, { now = Date.now, gapMs = 650, blocked = () => false,
   wait = (ms, signal) => sleep(ms, undefined, { signal }) } = {}) {
   const states = new WeakMap(), busy = new Set(), jobs = new Set();
   const shutdown = new AbortController();
@@ -92,6 +92,7 @@ export function warehouseService(accounts, users, pacers, { now = Date.now, gapM
     // Validate the whole batch before any account starts, including a stale confirmation from another tab.
     for (const a of targets) {
       check(available(a) && !busy.has(a), "账号不可用或有仓库操作正在执行");
+      check(!blocked(a), "账号正在进行帮派交易，请稍后重试");
       if (action === "refresh") continue;
       const { row, retry } = state(a);
       check(confirm === true, "请确认存入操作");

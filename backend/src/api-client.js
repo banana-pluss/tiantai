@@ -61,7 +61,7 @@ export class ApiClient {
       params = {},
       body = null,
       timeoutMs = 20000,
-      retries = 0,
+      retries: requestedRetries = 0,
       retryDelayMs = 1500,
       headers: extraHeaders = {},
       timestamp = this.nowMs(),
@@ -69,7 +69,10 @@ export class ApiClient {
       label = "",
     } = options;
     const normalizedMethod = String(method).toUpperCase();
-    const effectiveBody = normalizedMethod === "GET" || normalizedMethod === "HEAD" ? null : body;
+    const readOnly = normalizedMethod === "GET" || normalizedMethod === "HEAD";
+    // A broken connection can lose an acknowledgement after the trade was accepted.
+    const retries = options.tradePool && !readOnly ? 0 : requestedRetries;
+    const effectiveBody = readOnly ? null : body;
     const url = this.buildUrl(path, params);
     const headers = prebuiltHeaders
       ? { ...prebuiltHeaders }
@@ -83,16 +86,20 @@ export class ApiClient {
 
     let lastError;
     for (let attempt = 0; attempt <= retries; attempt += 1) {
+      if (options.tradePool && this.network !== network) throw new ApiError("交易出口已变化，请重新检查");
       const startedAt = Date.now();
       const stats = this.getMetrics();
       stats.requests++;
       try {
+        if (options.tradePool) options.onTradeSend?.();
         const response = await requestUrl(url, {
           method: normalizedMethod,
           headers: finalHeaders,
           body: effectiveBody === null || effectiveBody === undefined ? undefined : JSON.stringify(effectiveBody),
           timeoutMs,
           readPool: options.readPool,
+          tradePool: options.tradePool,
+          tradeAccount: options.tradePool ? this : undefined,
           proxy: network.proxy,
           bindIp: network.bindIp,
         });
@@ -110,7 +117,7 @@ export class ApiClient {
             payload,
           });
         }
-        if (normalizedMethod !== "GET" && normalizedMethod !== "HEAD") {
+        if (!readOnly) {
           this.logger.debug("api", `${label || path} 成功 · 写请求 ${normalizedMethod} ${path} · HTTP ${response.status} · ${Date.now() - startedAt}ms`);
         }
         if (stats.issueAt<=startedAt) stats.lastIssue="";

@@ -134,6 +134,7 @@
  }
  :is([data-theme=workbench],[data-theme=pixel]) nav{display:flex;align-items:center;justify-content:space-between;flex:1;min-width:0;overflow-x:auto;padding:0 4px;height:100%;gap:5px}
  :is([data-theme=workbench],[data-theme=pixel]) nav button{width:auto;margin:0;padding:0 3px;gap:5px;font-size:14px}
+ :is([data-theme=workbench],[data-theme=pixel]) .collapsed nav button span{display:inline}
  :is([data-theme=workbench],[data-theme=pixel]) :is(nav small,.server,header strong,header .desktop.icon-btn){display:none}
  :is([data-theme=workbench],[data-theme=pixel]) header{padding-right:26px;gap:10px}
  :is([data-theme=workbench],[data-theme=pixel]) .person>div{max-width:78px}
@@ -143,14 +144,17 @@
  [data-theme=pixel] nav button{padding:0 5px;height:38px}
  [data-theme=pixel] nav button.active{background:#ffdc76;box-shadow:0 0 0 2px var(--ink),0 4px var(--ink);border-radius:6px}
 }
-@media(min-width:1360px) and (max-width:1919px){[data-theme=pixel] nav button svg{display:none}}
-@media(min-width:1360px) and (max-width:1599px){
+@media(min-width:1360px) and (max-width:2009px){[data-theme=pixel] nav button svg{display:none}}
+@media(min-width:1360px) and (max-width:1659px){
  :is([data-theme=workbench],[data-theme=pixel]) nav button{font-size:13px;padding-inline:3px}
  :is([data-theme=workbench],[data-theme=pixel]) aside .brand{padding-inline:4px}
 }
-@media(min-width:1360px) and (max-width:1440px){
+@media(min-width:1360px) and (max-width:1519px){
  :is([data-theme=workbench],[data-theme=pixel]) nav{gap:3px}
  :is([data-theme=workbench],[data-theme=pixel]) nav button{padding-inline:1px}
+}
+@media(min-width:1360px) and (max-width:1419px){
+ :is([data-theme=workbench],[data-theme=pixel]) aside .brand span{display:none}
 }
 [data-theme=workbench] .panel{border-radius:10px}
 [data-theme=workbench] .tiles{border:1px solid var(--line);background:white;border-radius:10px;gap:0;padding-block:19px}

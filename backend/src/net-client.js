@@ -172,6 +172,9 @@ function connectTlsDirect(host, port, { bindIp, timeoutMs, servername, ca }) {
 function wrapTls(rawSocket, host, { timeoutMs, servername, ca }) {
   const socket = tls.connect({
     socket: rawSocket,
+    // For IP targets there is no SNI. Verify the certificate against the
+    // requested host instead of the TLS wrapper's default ("localhost").
+    host,
     ...tlsOptions(host, ca, servername),
   });
   return awaitTls(socket, timeoutMs, `TLS ${host}`);
@@ -386,11 +389,58 @@ class EgressHttpsAgent extends https.Agent {
     const host = options.host || options.hostname;
     const servername = options.servername || (net.isIP(host) ? undefined : host);
     connectTlsTarget(host, Number(options.port) || 443, { ...this.egress, servername })
-      .then((socket) => callback(null, socket), (error) => callback(error));
+      .then((socket) => {
+        // A failed preflight may close the pool before its peer finishes TLS.
+        if (this.tradeClosed) {
+          socket.destroy();
+          return callback(new Error("交易连接已关闭"));
+        }
+        callback(null, socket);
+      }, (error) => callback(error));
   }
 }
 
-// Only explicitly opted-in HTTPS reads reuse a socket. Keep direct egress,
+// Each side of a single trade owns a separate pool. Bind it on first use
+// and never lend a warmed connection to the global read cache or other jobs.
+const tradeAgents = new WeakMap();
+export function createTradePool() {
+  const pool = {
+    close() {
+      const agent = tradeAgents.get(pool)?.agent;
+      tradeAgents.delete(pool);
+      if (agent) {
+        agent.tradeClosed = true;
+        agent.destroy();
+      }
+    },
+  };
+  tradeAgents.set(pool, {});
+  return pool;
+}
+
+function tradeAgent(url, egress, options, headers) {
+  const state = tradeAgents.get(options.tradePool);
+  if (!state) throw new Error("交易连接已关闭");
+  const header = name => {
+    const keys = Object.keys(headers).filter(key => key.toLowerCase() === name);
+    if (keys.length > 1) throw new Error("交易请求头重复");
+    return keys.length ? headers[keys[0]] : undefined;
+  };
+  if (!options.tradeAccount || header("host") !== url.host) throw new Error("交易账号或目标地址异常");
+  const route = [options.tradeAccount, header("authorization"), url.origin,
+    options.proxy, egress.bindIp, egress.ca, egress.proxyServername];
+  if (!state.agent) {
+    state.route = route;
+    state.agent = new EgressHttpsAgent(egress, true);
+  } else if (route.some((value, index) => value !== state.route[index])) {
+    throw new Error("交易账号、目标或网络出口已变化，请重新检查");
+  }
+  // New sockets use this request's connect timeout if the peer closed an idle one.
+  state.agent.egress.timeoutMs = egress.timeoutMs;
+  return state.agent;
+}
+
+// Outside a trade, only explicitly opted-in HTTPS reads reuse a socket. Keep direct egress,
 // account, origin and timeout isolated. Custom trust and tunnels stay one-shot.
 const readAgents = new Map();
 function httpsReadAgent(url, egress, account) {
@@ -450,6 +500,7 @@ function buildResponse(res, buffer) {
  */
 export async function requestUrl(urlInput, options = {}) {
   const url = urlInput instanceof URL ? urlInput : new URL(String(urlInput));
+  if (options.tradePool && url.protocol !== "https:") throw new Error("交易连接需要 HTTPS 地址");
   const method = String(options.method || "GET").toUpperCase();
   const timeoutMs = Math.max(1000, Number(options.timeoutMs) || DEFAULT_TIMEOUT_MS);
   const proxy = parseProxy(options.proxy);
@@ -485,7 +536,8 @@ export async function requestUrl(urlInput, options = {}) {
     let request;
     try {
       if (url.protocol === "https:") {
-        const agent = httpsReadAgent(url,egress,method === "GET" && options.readPool);
+        const agent = options.tradePool ? tradeAgent(url,egress,options,headers)
+          : httpsReadAgent(url,egress,method === "GET" && options.readPool);
         request = https.request(url, { method, headers, agent, timeout: timeoutMs }, onResponse);
       } else if (url.protocol === "http:") {
         if (proxy && proxy.type === "http") {
