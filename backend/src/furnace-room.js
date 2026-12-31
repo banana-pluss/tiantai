@@ -3,11 +3,18 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { auctionBook, rewardsFor } from "./furnace-auction.js";
 import { accepted, matchesRoom, leaveMember } from "./furnace-exit.js";
 import { redact } from "./utils.js";
-import { roomSnapshot } from "./furnace-history.js";
+import { requestRooms, roomSnapshot } from "./furnace-history.js";
 
 function requireState(ok, message) { if (!ok) throw Error(message); }
 const same = (a,b) => a != null && b != null && String(a) === String(b);
 const targets = {R1:"左门",R6:"右门",R8:"阿戈隆"};
+// One red team has three members. The official lobby has three team slots.
+const roomCapacity=9;
+function checkCapacity(value){
+  requireState(String(value)===String(roomCapacity),
+    "官网房间上限"+(Number.isSafeInteger(Number(value))&&value!=null?"为 "+Number(value)+" 人":"未确认")+
+    "，需要 9 人房，未开战");
+}
 
 function checkMode(room) {
   requireState(room?.id && room.gameType === "lost_furnace", "未确认失落熔炉房间");
@@ -76,7 +83,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
   let room, fault, started=false, prepared=false, boss=false, complete, auctionDone=false;
   let leaving=false, roomClosed=false;
   let target, battle, result, joinedCount=0, pendingJoin, pendingCreation=false;
-  let rejectedCreate=false, rejectedJoin=false, roomName, password, phase="连接大厅";
+  let rejectedCreate=false, rejectedJoin=false, checkingCapacity=false, roomName, password, phase="连接大厅";
   function rejection(i,event,p) {
     const raw=[p?.message,p?.msg,p?.reason,p?.error?.message,p?.error,p].find(v=>typeof v==="string"&&v.trim());
     const code=typeof p?.code==="string"&&/^[A-Z0-9_]{1,48}$/.test(p.code)?p.code:"";
@@ -304,7 +311,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
     password=party?.password??randomBytes(10).toString("base64url");
     roomName=party?.name??("天台熔炉-"+now().toString().slice(-6));
     phase="创建困难挑战密码房";
-    await save({stage:phase,creating:true,roomName});
+    await save({stage:phase,creating:true,roomName,requestedCapacity:roomCapacity});
     guard();
     pendingCreation=true;
     sockets[0].once("game_room_created",p=>{
@@ -316,12 +323,28 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
     });
     emit(0,"game_create_room",{userId:leader.userId,username:leader.username,
       roomName,gameType:"lost_furnace",betAmount:0,
-      maxPlayers:9,difficulty:"hard",furnaceMode:"challenge",roomPassword:password});
+      maxPlayers:roomCapacity,difficulty:"hard",furnaceMode:"challenge",roomPassword:password});
     await waitFor(()=>room,"建房结果未确认");
     await save({stage:"校验密码房和队员",roomId:room.id});
     pendingCreation=false;
     checkMode(room);
     if(!party)checkRoom(room,[leader]);
+    phase="核对官网房间上限";
+    let capacity=room.maxPlayers;
+    checkingCapacity=capacity!=null;
+    if(capacity==null){
+      const list=await requestRooms(sockets[0],leader);
+      guard();
+      const {row}=roomSnapshot(list,room.id,roomName);
+      if(row?.status==="waiting"&&same(row.hostId,leader.userId)){
+        capacity=row.maxPlayers;
+        checkingCapacity=row.currentPlayers===1&&!(row.currentSpectators>0);
+      }
+    }
+    await save({roomCapacity:Number.isSafeInteger(Number(capacity))&&capacity!=null?Number(capacity):null});
+    checkCapacity(capacity);
+    if(room.maxPlayers!=null)checkCapacity(room.maxPlayers);
+    checkingCapacity=false;
     for (let i=1;i<members.length;i++) {
       const m=members[i];
       phase="加入熔炉房间";
@@ -362,6 +385,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
     phase="准备开战";
     await save({stage:phase});
     checkRoom(room,members);
+    if(room.maxPlayers!=null)checkCapacity(room.maxPlayers);
     requireState(assigned(room.furnaceTeams,members) && members.slice(1).every(ready),"分队、队长或准备状态发生变化");
     party?.running();
     started=true;
@@ -539,8 +563,8 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
       }
       // A refused fixed-team join used to strand the host in a password room.
       // Only unwind this exact waiting room with the confirmed joined roster.
-      if(!party&&rejectedJoin&&pendingJoin===joinedCount&&!started&&room?.status==="waiting"&&
-          room.name===roomName&&room.players?.length===joinedCount){
+      if(!party&&(checkingCapacity||rejectedJoin&&pendingJoin===joinedCount)&&!started&&room?.status==="waiting"&&
+          room.name===roomName&&room.players?.length===joinedCount&&!(room.currentSpectators>0)){
         checkRoom(room,members.slice(0,joinedCount));
         pendingJoin=undefined;
         await leaveManaged(true);

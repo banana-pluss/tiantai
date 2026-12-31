@@ -75,7 +75,7 @@ async function begin(p:Party){
  <div class="free-room">
   <div class="fr-line"><strong><Users/>自由组队</strong>
    <template v-if="party">
-    <span>{{party.name}} · {{party.players.length}} / {{party.capacity}} 人</span>
+    <span>{{party.name}} · {{dungeon?'':'红队 '}}{{party.players.length}} / {{party.capacity}} 人</span>
     <span class="fr-state">{{phaseNames[party.phase]}}</span>
    </template>
    <template v-else>
@@ -117,7 +117,7 @@ async function begin(p:Party){
    </div>
    <div class="fr-note">
     <template v-if="dungeon">2–4 人同房连刷。官网玩家请自行补充体力和门票，每轮如需准备请在官网点击。</template>
-    <template v-else>困难挑战 · 3 人同队。官网玩家请在开战后开启跟随，结算时自行竞拍。</template>
+    <template v-else>困难挑战 · 9 人密码房，仅组 3 人红队。官网玩家请在开战后开启跟随，结算时自行竞拍。</template>
    </div>
    <div v-if="party" class="fr-players">
     <div v-for="(m,i) in party.players" :key="m.id" class="fr-player">

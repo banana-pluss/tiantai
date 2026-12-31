@@ -9,7 +9,7 @@ import {furnaceTotals,type FurnaceRun as Run} from './furnaceTotals'
 
 type Member={id:string;name:string;username:string;linked?:boolean;entry?:{reason:string;level?:number;remaining?:number;limit?:number;at:number}}
 type Team={name:string;members:string[]}
-type OldRoom={runId:string;roomId:string;memberId:string;team:string;name:string;host:string}
+type OldRoom={runId:string;roomId:string;memberId:string;team:string;name:string;host:string;maxPlayers?:number}
 type RoomCheck={at:number;rooms:OldRoom[];blocked:number;message?:string;error?:string;reviewRoom?:{runId:string;message:string}}
 const roomNames:Record<string,string>={R1:'左门',R6:'右门',R8:'阿戈隆'}
 type View={party?:Party;choices?:{id:string;name:string;username:string}[];members:Member[];fighter:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean;roomCheck?:RoomCheck;checking?:boolean}
@@ -115,7 +115,7 @@ function leaveOldRoom(r:OldRoom){
 <template>
 <section class="panel furnace">
  <header>
-  <div><h2><Flame/>失落熔炉</h2><p>困难挑战 · 三人红队 · 密码房 · {{data.mysql?'MySQL':'本地文件'}}</p></div>
+  <div><h2><Flame/>失落熔炉</h2><p>困难挑战 · 9 人密码房 · 3 人红队 · {{data.mysql?'MySQL':'本地文件'}}</p></div>
   <el-button :disabled="locked" :loading="data.refreshing" @click="call('refresh')"><RefreshCw/>刷新次数</el-button>
  </header>
  <FreeRoom kind="furnace" :party="data.party" :members="data.members" :disabled="locked||dirty" :busy="busy" :apply="call"/>
@@ -140,7 +140,7 @@ function leaveOldRoom(r:OldRoom){
    </p>
    <p v-if="data.roomCheck.message">{{data.roomCheck.message}}</p>
    <div v-for="r in data.roomCheck.rooms" :key="r.runId" class="bar">
-    <b>{{r.name}}</b> {{r.team}} · 房主 {{r.host}} · {{r.roomId}}
+    <b>{{r.name}}</b> {{r.team}} · 房主 {{r.host}} <span v-if="r.maxPlayers">· 1/{{r.maxPlayers}} 人</span> · {{r.roomId}}
     <el-button type="danger" plain :disabled="!canCheck" @click="leaveOldRoom(r)">退出此房间</el-button>
    </div>
   </template>
@@ -201,6 +201,7 @@ function leaveOldRoom(r:OldRoom){
   </div>
   <h3>运行记录</h3>
   <div v-for="r in data.history" :key="r.id" class="line"><b>{{r.team}} · {{r.stage}}</b>
+   <p v-if="r.roomName">{{r.roomName}}<template v-if="r.requestedCapacity"> · 申请 {{r.requestedCapacity}} 人房 · 官网上限 {{r.roomCapacity==null?'未确认':r.roomCapacity+' 人'}}</template></p>
    <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · <template v-if="r.bidderIndex===0">队长 {{r.names[0]}} · 队员 {{r.names[1]}} · 打手 {{r.names[2]}}{{r.fighterRewarded?'（结算包含打手奖励）':r.fighterExitConfirmed?'（已确认两人红队）':r.fighterDetached?'（仅确认本地断开）':''}}</template><template v-else>{{r.names.join(' / ')}}</template> {{r.state==='archived'?' · 已归档':''}}</p>
    <p v-if="r.fighterRedStatus">打手退房 · {{r.fighterExitSource||'未收到确认'}}　红队 · {{r.fighterRedStatus}}</p>
    <p v-else-if="r.fighterLeaveRequested">{{r.fighterExitConfirmed?'打手已主动退房':'打手主动退房或两人红队未确认'}}</p>

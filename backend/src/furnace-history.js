@@ -19,7 +19,7 @@ export function priorRooms(state){
   return records;
 }
 
-function requestRooms(socket,member){
+export function requestRooms(socket,member){
   return new Promise((resolve,reject)=>{
     function finish(rows){
       clearTimeout(timer);
@@ -70,7 +70,8 @@ export function roomSnapshot(list,roomId,roomName){
     !Number.isSafeInteger(row.currentPlayers)||row.currentPlayers<1)
     return {message:"原房间身份或人数未确认"};
   const status=row.status==="playing"?"游戏中":row.status==="waiting"?"等待中":"状态未知";
-  return {row,message:roomName+" · "+status+" · 大厅显示 "+row.currentPlayers+" 人"};
+  const cap=Number.isSafeInteger(row.maxPlayers)&&row.maxPlayers>=row.currentPlayers?"/"+row.maxPlayers:"";
+  return {row,message:roomName+" · "+status+" · 大厅显示 "+row.currentPlayers+cap+" 人"};
 }
 
 export async function scanHistory(records,socket,member){
@@ -92,7 +93,8 @@ export async function scanHistory(records,socket,member){
     const room=live.get(String(roomId));
     const host=eligibleHost(record,room);
     if(!host){blocked++;continue;}
-    rooms.push({runId,roomId,team,name:room.name,memberId:host.id,host:host.name});
+    rooms.push({runId,roomId,team,name:room.name,memberId:host.id,host:host.name,
+      maxPlayers:Number.isSafeInteger(room.maxPlayers)?room.maxPlayers:undefined});
   }
   return {rooms,blocked,reviewRoom};
 }

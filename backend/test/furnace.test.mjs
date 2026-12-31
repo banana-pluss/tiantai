@@ -140,6 +140,7 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
       assert.ok(password);
       assert.equal(p.furnaceMode,'challenge');
       assert.equal(p.maxPlayers,9);
+      room.maxPlayers=p.maxPlayers;
       room.name=p.roomName;
       room.status='waiting';
       assert.equal(p.difficulty,'hard');
@@ -183,6 +184,11 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
     });
     s.on('game_get_rooms',p=>{
       assert.deepEqual(p,{userId:leader,forceRefresh:true});
+      if(!detached){
+        const listed={...room,hostId:leader,currentPlayers:1,maxPlayers:9};
+        if(scenario==='wrongHost')listed.hostId=999;
+        return s.emit('game_rooms_list',{rooms:[listed]});
+      }
       assert.equal(moves,0);
       assert.equal(m.userId,leader);
       const active={...room,status:'playing',currentPlayers:2,hostId:leader,
@@ -309,8 +315,36 @@ for(const [scenario,reason] of [
   assert.equal(sim.moves,0);
   assert.deepEqual(sim.fighterExits,[3]);
   assert.deepEqual(sim.bids,[]);
-  if(scenario==='countOnly')assert.match(sim.saved.fighterLobbyStatus,/大厅显示 2 人/);
+  if(scenario==='countOnly')assert.match(sim.saved.fighterLobbyStatus,/大厅显示 2\/9 人/);
   if(scenario==='retained')assert.equal(sim.saved.fighterRedStatus,'仍包含打手');
+});
+
+for(const mode of ['removed','free3'])test('reject a three-seat lobby before any joins: '+mode,async()=>{
+  const sim=simulateRoom(mode,members,{waiting:true,create(s,room){
+    s.emit('game_room_created',{room:{...room,maxPlayers:3}});
+  },join:()=>assert.fail('joined an undersized room')});
+  await assert.rejects(sim.task,/上限为 3 人.*9 人房/);
+  assert.equal(sim.saved.requestedCapacity,9);
+  assert.equal(sim.saved.roomCapacity,3);
+  assert.deepEqual(sim.leaves,[1]);
+  assert.equal(sim.saved.roomClosed,true);
+  assert.deepEqual(sim.route,[]);
+});
+
+for(const scenario of ['removed','wrongHost'])test('missing room capacity requires an exact lobby match: '+scenario,async()=>{
+  const sim=simulateRoom(scenario,members,{waiting:scenario==='wrongHost',create(s,room){
+    delete room.maxPlayers;
+    s.emit('game_room_created',{room});
+  }});
+  if(scenario==='wrongHost'){
+    await assert.rejects(sim.task,/上限未确认/);
+    assert.deepEqual(sim.leaves,[]);
+    assert.deepEqual(sim.route,[]);
+  }else{
+    await sim.task;
+    assert.equal(sim.saved.roomCapacity,9);
+    assert.deepEqual(sim.route,['R1','R6','R8']);
+  }
 });
 
 test('finish inventory includes a final current lot whose result is missing',async()=>{
