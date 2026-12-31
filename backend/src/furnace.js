@@ -227,6 +227,13 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         }
         if (!party) await save({fighterRemainingBefore:before});
         const exit=await room({members,now,save,signal,party,
+          checkFighter:async()=>{
+            const entry=await query(id,members[2]);
+            entries.set(members[2].id,entry);
+            await save({fighterRemainingOnExit:entry.remaining??null});
+            check(entry.remaining!=null&&entry.remaining>=before,"打手退房后次数减少或未确认，未发起战斗，请核对官网次数");
+            check(!entry.reason,"打手退房后资格未确认，未发起战斗，请核对官网次数");
+          },
           recheck:async()=>{
             await sync(id,members);
             for(const m of members){
@@ -258,7 +265,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         const row=get(id).history[0];
         if (row?.id===run.id && row.state==="running") {
           const patch={state:row.creating?"review":"stopped",stage:errorMessage(e).slice(0,150)};
-          if (!party && row.battleRosters && !signal.aborted && !stopping && users.findById(id)?.enabled) {
+          if (!party && (row.battleRosters || row.fighterLeaveRequested) && !signal.aborted && !stopping && users.findById(id)?.enabled) {
             const entry=await query(id,members[2]);
             entries.set(members[2].id,entry);
             patch.fighterRemainingAfter=entry.remaining??null;
@@ -354,6 +361,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
           check(party.ids.every(key=>s.members.some(m=>m.id===key)),"请选择熔炉名单中的账号");
         }else {
           check(input.fighter&&input.fighter===fighterOf(s),"请刷新页面，确认固定打手和每队竞拍队长");
+          check(input.leaveFighter===true,"请刷新页面并确认打手主动退房可能被判负或扣次");
           check(input.bid===true,"请确认每件拍品最多出价 1 经验");
         }
         const teams=party?[{name:"自由组队",members:party.ids}]:input.index===undefined?s.teams:[s.teams[input.index]];

@@ -50,7 +50,7 @@ test('durable once per lot, never chase, ignore late snapshots',async()=>{
 });
 
 function simulateRoom(scenario, members, {persist,signal=new AbortController().signal,
-    settlement={auctionActive:true},leave,finish,beforeBossAck,beforeComplete,onSync,create,join,waiting=false,allowIncomplete=false,partyOverride}={}){
+    settlement={auctionActive:true},leave,checkFighter=async()=>{},finish,beforeBossAck,beforeComplete,onSync,create,join,waiting=false,allowIncomplete=false,partyOverride}={}){
   const [leader,member,fighter]=members.map(m=>m.userId);
   const size=scenario==='free1'?1:scenario==='free2'?2:3;
   const owned=members.slice(0,size);
@@ -63,7 +63,7 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
     const x=100*(i+1);
     return {id,status:'open',points:[[x-10,0],[x+10,0],[x+10,20],[x-10,20]]};
   });
-  const leaves=[];
+  const leaves=[],fighterExits=[];
   let password,clock=0,detached=false,moves=0,syncs=0;
   async function connect(m){
     const s=new EventEmitter();
@@ -71,10 +71,10 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
     const host=sockets[0];
     s.connected=true;
     s.on('game_leave_room',p=>{
-      leaves.push(p.userId);
       assert.equal(s.connected,true);
       assert.deepEqual(p,{roomId:room.id,userId:m.userId});
-      assert.ok(party || m.userId!==fighter);
+      if(!party && m.userId===fighter)return exitFighter(p);
+      leaves.push(p.userId);
       if(waiting)assert.equal(route.length,0);
       else {
         assert.ok(saved.rewards);
@@ -86,11 +86,33 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
     s.disconnect=()=>{
       s.connected=false;
       s.emit('disconnect','io client disconnect');
-      if(party || m.userId!==fighter || !host.connected || scenario==='earlyDisconnect')return;
+    };
+    function exitFighter(p){
+      fighterExits.push(p.userId);
+      assert.equal(fighterExits.length,1);
+      assert.ok(saved.fighterLeaveRequested);
       assert.ok(followState[fighter]);
       assert.ok(followState[member]);
       assert.equal(route.length,0);
       detached=true;
+      if(scenario==='refused')return s.emit('game_error',{message:'战斗中禁止退房'});
+      if(scenario==='badAck')return s.emit('game_left_room',{...p,success:false,message:'退出失败'});
+      if(scenario==='teamOnly'){
+        s.emit('game_left_room',{...p,userId:999});
+        s.emit('game_left_room',{...p,roomId:'unrelated'});
+        room.furnaceTeams.red.pop();
+        return;
+      }
+      if(scenario==='reversed'){
+        room.furnaceTeams.red.pop();
+        host.emit('furnace_team_updated',{teams:structuredClone(room.furnaceTeams)});
+        return setImmediate(()=>{
+          assert.equal(moves,0);
+          s.emit('game_left_room',p);
+        });
+      }
+      if(scenario!=='leftOnly')s.emit('game_left_room',p);
+      if(scenario==='delayed')s.disconnect();
       if(scenario==='leftOnly')host.emit('game_player_left',{roomId:room.id,playerId:3});
       if(['removed','returns','follows','included'].includes(scenario)){
         room.players.pop();
@@ -107,9 +129,12 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
       password=p.roomPassword;
       assert.ok(password);
       assert.equal(p.furnaceMode,'challenge');
+      assert.equal(p.maxPlayers,9);
+      room.name=p.roomName;
+      room.status='waiting';
       assert.equal(p.difficulty,'hard');
       room.players.push({id:m.userId,isHost:true});
-      if(create)return create(s,structuredClone(room),party);
+      if(create)return create(s,structuredClone(room),party,p);
       s.emit('game_room_created',{room:structuredClone(room)});
     });
     s.on('game_join_room',p=>{
@@ -149,7 +174,7 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
     s.on('furnace_move',p=>{
       moves++;
       if(scenario==='returns')host.emit('furnace_team_updated',{teams:{red:[...room.furnaceTeams.red,{userId:3}]}});
-      if(!party)assert.ok(detached && !sockets[2].connected && saved.fighterDetached);
+      if(!party)assert.ok(detached && !sockets[2].connected && saved.fighterExitConfirmed);
       const r=rooms.find((_,i)=>p.x===(i+1)*100);
       if(r)host.emit('furnace_positions',{players:members.slice(0,party||scenario==='follows'?3:2).map(x=>({...p,roomId:r.id,userId:x.userId}))});
     });
@@ -188,16 +213,16 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
     });
     return s;
   }
-  const task=runFurnace({members:owned,connect,party,recheck:async()=>assert.equal(owned.length,size),save:async p=>{
+  const task=runFurnace({members:owned,connect,party,checkFighter,recheck:async()=>assert.equal(owned.length,size),save:async p=>{
     Object.assign(saved,p);
     await persist?.(p);
   },signal,now:()=>clock,delay:async ms=>{clock+=ms;await tick();}});
-  return {task,party,owned,size,bidder,sockets,route,bids,saved,leaves,
+  return {task,party,owned,size,bidder,sockets,route,bids,saved,leaves,fighterExits,
     get password(){return password;},get detached(){return detached;},
     get moves(){return moves;},get syncs(){return syncs;}};
 }
 
-for(const scenario of ['retained','removed','delayed','leftOnly','returns','follows','included','earlyDisconnect','noFollow','lostMember','wrongTeam','free3','free2','free1'])
+for(const scenario of ['retained','removed','delayed','refused','badAck','teamOnly','reversed','leftOnly','returns','follows','included','earlyDisconnect','noFollow','lostMember','wrongTeam','free3','free2','free1'])
 test('furnace lobby, follow, fights and auction: '+scenario,async t=>{
   const sim=simulateRoom(scenario,members);
   const {task,party,owned,size,bidder,sockets,route,bids,saved}=sim;
@@ -210,14 +235,15 @@ test('furnace lobby, follow, fights and auction: '+scenario,async t=>{
     const p=party.view();
     party.control('begin-room',{partyId:p.id,rosterVersion:p.revision,confirm:true});
   }
-  const failure={retained:/未确认打手离队/,leftOnly:/未确认打手离队/,returns:/分队发生变化/,
+  const failure={refused:/打手主动退房.*禁止退房/,badAck:/打手主动退房.*退出失败/,teamOnly:/未确认打手离队/,
+    retained:/未确认打手离队/,leftOnly:/未确认打手离队/,returns:/分队发生变化/,
     follows:/打手仍在左门/,included:/左门.*打手参战/,earlyDisconnect:/n3 连接断开/,noFollow:/跟随未确认/,lostMember:/n2 连接断开/,wrongTeam:/有人离开队伍/}[scenario];
   if(failure){
     await assert.rejects(task,failure);
-    if(['retained','leftOnly'].includes(scenario)){
+    if(['retained','leftOnly','teamOnly'].includes(scenario)){
       assert.equal(sim.moves,0);
       assert.ok(sim.syncs>=2);
-      assert.ok(saved.fighterDetached && !saved.fighterExitConfirmed);
+      assert.ok(saved.fighterLeaveRequested && !saved.fighterExitConfirmed);
     }
     if(scenario==='included')assert.deepEqual(saved.battleRosters.R1,['n1','n2','n3']);
     assert.deepEqual(route,scenario==='included'?['R1']:[]);
@@ -228,6 +254,7 @@ test('furnace lobby, follow, fights and auction: '+scenario,async t=>{
   assert.equal((await task).roomClosed,true);
   assert.deepEqual(sim.leaves,party?owned.map(m=>m.userId).reverse():[2,1]);
   assert.equal(sim.detached,!party);
+  assert.deepEqual(sim.fighterExits,party?[]:[3]);
   if(!party){
     assert.equal(saved.fighterExitConfirmed,true);
     assert.deepEqual(saved.battleRosters.R8,['n1','n2']);
@@ -357,18 +384,75 @@ async function runFixedTeams(t,leave,options={}){
   const rooms=[];
   const service=await furnaceService({
     storage:{globalDoc:()=>({readDocument:async()=>data,writeDocument:async()=>{}})},
-    users:{findById:()=>user},networkForOwner:()=>({}),read:async()=>fresh,
-    room:async({members,save,signal})=>{
-      const sim=simulateRoom(rooms.length?'retained':'removed',members,{persist:save,signal,leave,...options});
+    users:{findById:()=>user},networkForOwner:()=>({}),read:options.read??(async()=>fresh),
+    room:async({members,save,signal,checkFighter})=>{
+      const sim=simulateRoom(rooms.length?'retained':'removed',members,{persist:save,signal,leave,checkFighter,...options});
       rooms.push(sim);
       return sim.task;
     }
   });
   t.after(()=>service.stopAll());
-  await service.operate(user,'start',{revision:'x',bid:true,fighter:'a3'});
+  await service.operate(user,'start',{revision:'x',bid:true,leaveFighter:true,fighter:'a3'});
   await t.waitFor(()=>assert.equal(service.view(user).active,false));
   return {user,service,rooms};
 }
+
+test('explicit host refusal is actionable and does not lock a nonexistent room',async t=>{
+  const {service,user,rooms}=await runFixedTeams(t,undefined,{create(s,room,party,p){
+    s.emit('game_error',{message:'您已经在其他房间，无法创建房间 '+p.roomPassword+' token=private-value'});
+  }});
+  const [row]=service.view(user).history;
+  assert.equal(rooms.length,1);
+  assert.equal(row.state,'stopped');
+  assert.equal(row.creating,false);
+  assert.match(row.stage,/n1.*创建困难挑战密码房.*已经在其他房间.*退出原房间/);
+  assert.ok(!row.stage.includes(rooms[0].password)&&!row.stage.includes('private-value'));
+  assert.deepEqual(rooms[0].leaves,[]);
+});
+
+for(const late of [false,true])test('uncertain creation keeps review, late success='+late,async t=>{
+  const {service,user,rooms}=await runFixedTeams(t,undefined,{create(s,room){
+    s.emit('game_error',late?{message:'无法创建房间'}:{code:'UNKNOWN'});
+    if(late)setImmediate(()=>s.emit('game_room_created',{room}));
+  }});
+  const [row]=service.view(user).history;
+  assert.equal(row.state,'review');
+  assert.equal(row.roomId,late?valid.id:undefined);
+  assert.deepEqual(rooms[0].leaves,[]);
+});
+
+for(const outcome of ['occupied','timeout','changed'])test('only clean up a verified waiting room after a refused join: '+outcome,async t=>{
+  const {service,user,rooms}=await runFixedTeams(t,undefined,{waiting:true,
+    create(s,room){
+      if(outcome==='changed')room.name='another room';
+      s.emit('game_room_created',{room});
+    },
+    join(s){
+      if(outcome!=='timeout')s.emit('game_error',{message:'您已在其他房间'});
+    }
+  });
+  const [row]=service.view(user).history;
+  assert.equal(row.state,outcome==='occupied'?'stopped':'review');
+  assert.equal(row.roomId,valid.id);
+  if(outcome!=='timeout')assert.match(row.stage,/n2.*加入熔炉房间.*已在其他房间/);
+  assert.deepEqual(rooms[0].leaves,outcome==='occupied'?[1]:[]);
+  assert.deepEqual(rooms[0].fighterExits,[]);
+});
+
+for(const remaining of [0,null])test('do not move or bid after fighter exit if quota is '+remaining,async t=>{
+  let checks=0;
+  const {service,user,rooms}=await runFixedTeams(t,undefined,{read:async({member})=>
+    member.id==='a3'&&checks++ ? {...fresh,dailyRemaining:remaining} : fresh});
+  const [row]=service.view(user).history;
+  assert.equal(rooms.length,1);
+  assert.equal(row.state,'review');
+  assert.equal(row.fighterExitConfirmed,true);
+  assert.equal(row.fighterRemainingOnExit,remaining);
+  assert.match(row.stage,/退房后次数/);
+  assert.deepEqual(rooms[0].fighterExits,[3]);
+  assert.equal(rooms[0].moves,0);
+  assert.deepEqual(rooms[0].bids,[]);
+});
 
 test('a missing host reply keeps the settlement for review and stops the next fixed team',async t=>{
   const {user,service,rooms}=await runFixedTeams(t,(s,p)=>{
@@ -382,7 +466,7 @@ test('a missing host reply keeps the settlement for review and stops the next fi
   assert.equal(row.roomId,valid.id);
   assert.equal(row.lots.filter(l=>l.settled).length,2);
   assert.equal(row.fighterRemainingAfter,1);
-  await assert.rejects(service.operate(user,'start',{revision:'x',bid:true,fighter:'a3'}),/请先核对上场房间/);
+  await assert.rejects(service.operate(user,'start',{revision:'x',bid:true,leaveFighter:true,fighter:'a3'}),/请先核对上场房间/);
 });
 
 test('team two cannot reuse team one exit confirmation for the shared fighter',async t=>{
@@ -417,7 +501,9 @@ test('if the final furnace write fails, only a reviewed archive can unblock the 
     }
   });
   t.after(()=>service.stopAll());
-  const opts={revision:'x',bid:true,fighter:'a3'};
+  const opts={revision:'x',bid:true,leaveFighter:true,fighter:'a3'};
+  await assert.rejects(service.operate(user,'start',{...opts,leaveFighter:undefined}),/主动退房/);
+  assert.equal(runs,0);
   await service.operate(user,'start',opts);
   await t.waitFor(()=>assert.equal(service.view(user).active,false));
   const {history,review}=service.view(user);
@@ -450,7 +536,7 @@ test('skip exhausted captain, stop on fighter quota loss, persist and isolate ru
   await assert.rejects(service.operate(user,'save',{fighter:'a1',revision:'x',teams}),/兼任固定打手/);
   const v=await service.operate(user,'save',{fighter:'a0',revision:'x',teams});
   await assert.rejects(service.operate(user,'start',{revision:v.revision,bid:true}),/刷新页面/);
-  await service.operate(user,'start',{revision:v.revision,bid:true,fighter:v.fighter});
+  await service.operate(user,'start',{revision:v.revision,bid:true,leaveFighter:true,fighter:v.fighter});
   for(let i=0;i<50 && service.view(user).active;i++) await tick();
   assert.equal(runs,1);
   assert.deepEqual(service.view(user).history.map(h=>h.state),['review','skipped']);
@@ -487,7 +573,7 @@ for (const [label,reward,expected] of [
       await save({creating:true,rewards:[{rewarded:true},{rewarded:true},{items:[],medals:[],...reward}]});
     }
   });
-  await service.operate(user,'start',{revision:'x',bid:true,fighter:'m0'});
+  await service.operate(user,'start',{revision:'x',bid:true,leaveFighter:true,fighter:'m0'});
   await t.waitFor(()=>assert.equal(service.view(user).active,false));
   assert.equal(rooms,expected);
   const row=service.view(user).history[0];
@@ -509,7 +595,7 @@ test('do not start team two after '+reason+' fighter quota',async t=>{
     read:async({member})=>member.id==='m0'?{...fresh,dailyLimit:3,dailyRemaining:remaining.shift()}:fresh,
     room:async({save})=>{rooms++;await save({creating:true});}
   });
-  await service.operate(user,'start',{revision:'x',bid:true,fighter:'m0'});
+  await service.operate(user,'start',{revision:'x',bid:true,leaveFighter:true,fighter:'m0'});
   await t.waitFor(()=>assert.equal(service.view(user).active,false));
   const row=service.view(user).history[0];
   assert.equal(rooms,1);
@@ -704,7 +790,7 @@ test('legacy saved groups rotate captains and recheck the same fighter before ea
     },
     room:async({members})=>calls.push(members.map(m=>m.id))
   });
-  await service.operate(user,'start',{revision:'old',bid:true,fighter:'m0'});
+  await service.operate(user,'start',{revision:'old',bid:true,leaveFighter:true,fighter:'m0'});
   await t.waitFor(()=>assert.equal(service.view(user).active,false));
   assert.deepEqual(calls,[['m1','m2','m0'],['m5','m6','m0']]);
   assert.deepEqual(checks,[0,1,1,1,2]);

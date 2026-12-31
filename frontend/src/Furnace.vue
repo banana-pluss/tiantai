@@ -105,7 +105,7 @@ async function confirm(action:string,body:string,input:Record<string,unknown>={}
 }
 function start(index?:number){
  const scope=index===undefined?'按顺序执行全部队伍':('执行「'+teams.value[index].name+'」')
- void confirm('start',scope+'。创建困难挑战密码房，通关会消耗官网次数。固定打手「'+name(data.value.fighter)+'」入图跟随后断开。各队队长对每件无人出价的拍品只出价 1 经验，不追价。未确认两人红队、打手获奖或次数减少时停止。',{bid:true,fighter:data.value.fighter,index,revision:revision.value})
+ void confirm('start',scope+'。固定打手「'+name(data.value.fighter)+'」入图跟随后将主动退房，官网可能判负或扣次，无法撤销。确认退房、两人红队和打手次数后才开打。通关会消耗官网次数。队长对每件无人出价的拍品只出价 1 经验，不追价。',{bid:true,leaveFighter:true,fighter:data.value.fighter,index,revision:revision.value})
 }
 function leaveOldRoom(r:OldRoom){
  void confirm('leave-old-room','确认让「'+r.host+'」退出「'+r.name+'」？仅在这间房仍是单人等待房、房主未变化时执行。待核对记录仍需单独归档。',
@@ -126,6 +126,7 @@ function leaveOldRoom(r:OldRoom){
   <div><small>任务状态</small><strong>{{data.review?'待核对':data.active?'运行中':'空闲'}}</strong></div>
  </div>
  <el-alert v-if="err" type="error" :title="err" :closable="false"/>
+ <el-alert v-if="!data.active&&latest?.state==='stopped'" type="warning" :closable="false" :title="latest.team+' · '+latest.stage"/>
  <div v-if="!preview&&(hasHistory||data.roomCheck?.message)" class="line">
   <header>
    <b>历史房间</b>
@@ -145,7 +146,8 @@ function leaveOldRoom(r:OldRoom){
   </template>
  </div>
  <div v-if="data.active||data.review" class="live">
-  <div><b>{{latest?.team}} · {{latest?.stage||'准备中'}}</b><p>房间 {{latest?.roomId||'待确认'}} · {{latest?.lots.length||0}} 件拍品</p></div>
+  <div><b>{{latest?.team}} · {{latest?.stage||'准备中'}}</b><p>房间 {{latest?.roomId||'待确认'}} · {{latest?.lots.length||0}} 件拍品</p>
+   <p v-if="data.review">请在游戏官网确认相关角色已退出原房间，并核对次数和出价。归档不会退房。</p></div>
   <el-button v-if="data.active&&data.party?.phase!=='waiting'" type="danger" :disabled="busy||preview" @click="confirm('stop','停止整个队列并断开连接，已提交的出价仍然有效。',{jobId:data.jobId})">停止并核对</el-button>
   <el-button v-else-if="data.review" :disabled="busy||preview" @click="confirm('review','请确认官网原房间已结束并核对出价。仅归档此记录，不重开房或重新出价。',{runId:latest?.id})">已核对，归档</el-button>
  </div>
@@ -190,7 +192,7 @@ function leaveOldRoom(r:OldRoom){
   <header><h3><ShieldCheck/>左门 → 右门 → 阿戈隆 → 翻牌与竞拍</h3>
    <el-button type="primary" :disabled="locked||dirty||data.refreshing||!data.teams.length" @click="start()"><Play/>按顺序启动</el-button>
   </header>
-  <p>三人入图，固定打手跟随后断开。服务器确认红队只剩队长和队员后才攻坚，只有队长出价。打手离队未确认、获得通关奖励、次数减少或无次数时停止整批。队长或队员无次数时跳过该组。</p>
+  <p>三人入图，固定打手跟随后主动退房，官网可能判负或扣次。确认退房、两人红队和打手剩余次数后才攻坚，只有队长出价。打手离队未确认、获得通关奖励、次数减少或无次数时停止整批。队长或队员无次数时跳过该组。</p>
   <p v-if="!data.teams.length||dirty">请先在队伍管理保存分组。</p>
   <div class="line" v-for="(t,i) in data.teams" :key="i">
    <header><div><b>{{t.name}}</b><p>队长（竞拍） {{name(t.members[0])}} · 队员 {{name(t.members[1])}} · 打手 {{name(data.fighter)}}</p></div>
@@ -199,7 +201,8 @@ function leaveOldRoom(r:OldRoom){
   <h3>运行记录</h3>
   <div v-for="r in data.history" :key="r.id" class="line"><b>{{r.team}} · {{r.stage}}</b>
    <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · <template v-if="r.bidderIndex===0">队长 {{r.names[0]}} · 队员 {{r.names[1]}} · 打手 {{r.names[2]}}{{r.fighterRewarded?'（结算包含打手奖励）':r.fighterExitConfirmed?'（已确认两人红队）':r.fighterDetached?'（仅确认本地断开）':''}}</template><template v-else>{{r.names.join(' / ')}}</template> {{r.state==='archived'?' · 已归档':''}}</p>
-   <p v-if="r.fighterRemainingBefore!=null">打手剩余次数 · 开始前 {{r.fighterRemainingBefore}}<template v-if="r.fighterRemainingAfter!==undefined"> → 复查 {{r.fighterRemainingAfter??'未确认'}}</template></p>
+   <p v-if="r.fighterLeaveRequested">{{r.fighterExitConfirmed?'打手已主动退房':'打手主动退房或两人红队未确认'}}</p>
+   <p v-if="r.fighterRemainingBefore!=null">打手剩余次数 · 开始前 {{r.fighterRemainingBefore}}<template v-if="r.fighterRemainingOnExit!==undefined"> → 退房后 {{r.fighterRemainingOnExit??'未确认'}}</template><template v-if="r.fighterRemainingAfter!==undefined"> → 复查 {{r.fighterRemainingAfter??'未确认'}}</template></p>
    <p v-if="r.cleanup">{{format(r.cleanup.at)}} · {{r.cleanup.message}}</p>
    <p v-for="(roster,key) in r.battleRosters" :key="key">{{roomNames[key]||key}}参战 · {{roster.join(' / ')||'未确认'}}</p>
   </div>
