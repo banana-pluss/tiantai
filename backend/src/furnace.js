@@ -143,7 +143,11 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         check(Array.isArray(input.exitIds)&&input.exitIds.length===expected.length&&
           expected.every((key,i)=>input.exitIds[i]===key),"请重新核对并确认所有退房成员及顺序");
       participants=expected.map(key=>target?.participants.find(m=>m.id===key));
-      check(participants.every(Boolean)&&target.hosts.some(m=>m.id===participants.at(-1).id),"历史成员已变化，请重新核对");
+      const soloFighter=selected.fighterHost&&expected.length===1&&target?.run.bidderIndex===0&&
+        target.run.ids[2]===expected[0];
+      if(soloFighter)check(input.confirmFighterHost===true,"请单独确认退出仅剩原打手的历史房间");
+      check(participants.every(Boolean)&&(soloFighter||target.hosts.some(m=>m.id===participants.at(-1).id)),
+        "历史成员已变化，请重新核对");
     }else{
       if(!records.length&&!s.history.some(r=>r.roomName&&!r.roomId)){
         roomChecks.set(id,{at:now(),rooms:[],blocked:0});
@@ -259,12 +263,14 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         }
         if (!party) await save({fighterRemainingBefore:before});
         const exit=await room({members,now,save,signal,party,
-          checkFighter:async()=>{
+          checkFighter:async key=>{
             const entry=await query(id,members[2]);
             entries.set(members[2].id,entry);
-            await save({fighterRemainingOnExit:entry.remaining??null});
-            check(entry.remaining!=null&&entry.remaining>=before,"打手退房后次数减少或未确认，未发起战斗，请核对官网次数");
-            check(!entry.reason,"打手退房后资格未确认，未发起战斗，请核对官网次数");
+            const phase=key==="R1"?"左门后":key==="R6"?"右门后":"退房后";
+            const field=key==="R1"?"fighterRemainingAfterLeft":key==="R6"?"fighterRemainingAfterRight":"fighterRemainingOnExit";
+            await save({[field]:entry.remaining??null});
+            check(entry.remaining!=null&&entry.remaining>=before,"打手"+phase+"次数减少或未确认，未发起后续战斗，请核对官网次数");
+            check(!entry.reason,"打手"+phase+"资格未确认，未发起后续战斗，请核对官网次数");
           },
           recheck:async()=>{
             await sync(id,members);

@@ -121,7 +121,7 @@ test('a changed lobby, third-party owner, fighter or multiplayer room blocks cle
     recordings.list=[{...room,...change}];
     await assert.rejects(cleanup(),/状态已变化/);
     const blocked=await scan();
-    if(change.hostId!==1)assert.equal(blocked.roomCheck.rooms.length,0);
+    if(![1,3].includes(change.hostId))assert.equal(blocked.roomCheck.rooms.length,0);
   }
   assert.deepEqual(recordings.leaves,[]);
   assert.deepEqual(recordings.disconnected,recordings.connections);
@@ -215,7 +215,7 @@ test('list blocked, missing and unlinked rooms separately with scoped account na
 
 test('explain all blocking conditions without authorizing an exit or inventing a roster',async t=>{
   const {scan,recordings}=await fixture(t);
-  for(const [change,reason] of [[{hostId:3},/打手/],[{hostId:4},/原托管队伍/],[{hostId:999},/托管名单/],
+  for(const [change,reason] of [[{hostId:3,currentPlayers:2},/打手/],[{hostId:4},/原托管队伍/],[{hostId:999},/托管名单/],
     [{hostId:null},/房主 ID/],[{players:[{id:1}]},/名单与房主/],[{currentPlayers:undefined},/人数/],
     [{status:'unknown'},/状态未确认/],[{hasPassword:false},/密码保护/],[{name:'other'},/房名/],
     [{difficulty:'easy'},/难度/],[{gameType:'raid'},/失落熔炉/],[{furnaceAssistMode:true},/挑战模式/]]){
@@ -254,6 +254,30 @@ test('an old solo game needs a separate loss confirmation and a fresh check of t
   assert.equal(after.roomCheck.blocked,0);
   assert.equal(after.history[0].roomClosed,true);
   assert.deepEqual(recordings.leaves,[{roomId:room.id,userId:2}]);
+});
+
+test('old solo fighter host can leave only the recorded room after explicit confirmation and repeat check',async t=>{
+  const {scan,service,recordings}=await fixture(t,{allowFighterExit:true,fighter:'u4'});
+  const solo={...room,status:'playing',hostId:3,maxPlayers:3};
+  const confirm={...leave,memberId:'u3',acceptLoss:true,confirmFighterHost:true,exitIds:['u3']};
+  const abandon=(input={})=>service.operate(user,'abandon-old-room',{...confirm,...input});
+  recordings.list=[solo];
+  const [row]=(await scan()).roomCheck.blockedRooms;
+  assert.equal(row.fighterHost,true);
+  assert.equal(row.canAbandon,true);
+  assert.deepEqual(recordings.connections,[1]);
+  await assert.rejects(abandon({confirmFighterHost:false}),/单独确认/);
+  await scan();
+  await assert.rejects(abandon({acceptLoss:false}),/判负/);
+  await scan();
+  recordings.list=[{...solo,currentPlayers:2,players:[{id:1},{id:3}]}];
+  await assert.rejects(abandon(),/状态已变化/);
+  assert.deepEqual(recordings.leaves,[]);
+  recordings.list=[solo];
+  await scan();
+  const after=await abandon();
+  assert.equal(after.history[0].roomClosed,true);
+  assert.deepEqual(recordings.leaves,[{roomId:room.id,userId:3}]);
 });
 
 test('generated password survives a restart for its owner only and is removed after cleanup',async t=>{

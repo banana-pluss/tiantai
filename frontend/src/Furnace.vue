@@ -11,7 +11,7 @@ type Member={id:string;name:string;username:string;linked?:boolean;entry?:{reaso
 type Team={name:string;members:string[]}
 type OldRoom={runId?:string;roomId:string;memberId?:string;team?:string;name?:string;host:string;maxPlayers?:number
  currentPlayers?:number;status:string;players:string[];rosterSource?:string;spectators?:number;reasons:string[];canAbandon?:boolean
- exitOrder?:{id:string;name:string}[]}
+ exitOrder?:{id:string;name:string}[];fighterHost?:boolean}
 type RoomCheck={at:number;rooms:OldRoom[];blocked:number;blockedRooms?:OldRoom[];missing?:OldRoom[];unmatched?:OldRoom[]
  message?:string;error?:string;reviewRoom?:{runId:string;message:string}}
 const roomNames:Record<string,string>={R1:'左门',R6:'右门',R8:'阿戈隆'}
@@ -137,12 +137,13 @@ async function confirm(action:string,body:string,input:Record<string,unknown>={}
 }
 function start(index?:number){
  const scope=index===undefined?'按顺序执行全部队伍':('执行「'+teams.value[index].name+'」')
- void confirm('start',scope+'。固定打手「'+name(data.value.fighter)+'」入图跟随后将主动退房，官网可能判负或扣次，无法撤销。确认退房、两人红队和打手次数后才开打。通关会消耗官网次数。队长对每件无人出价的拍品只出价 1 经验，不追价。',{bid:true,leaveFighter:true,fighter:data.value.fighter,index,revision:revision.value})
+ void confirm('start',scope+'。队员和固定打手「'+name(data.value.fighter)+'」跟随队长，开局后打手主动退房，可能判负或扣次，无法撤销。官网确认退房且次数未扣后继续，红队和战斗回执可能仍列出打手。队长每件无人出价的拍品只出价 1 经验。',{bid:true,leaveFighter:true,fighter:data.value.fighter,index,revision:revision.value})
 }
 function leaveOldRoom(r:OldRoom){
  if(!r.exitOrder?.length)return
- const target='从「'+r.name+'」（'+r.roomId+'）依次退出 '+r.exitOrder.map(m=>m.name).join(' → ')+'，房主最后退出。'
- const input={runId:r.runId,roomId:r.roomId,memberId:r.memberId,confirm:true,exitIds:r.exitOrder.map(m=>m.id)}
+ const target=r.fighterHost?'仅为退出旧房「'+r.name+'」（'+r.roomId+'）连接原打手「'+r.host+'」。仅在仍只剩该打手时退房。':
+  '从「'+r.name+'」（'+r.roomId+'）依次退出 '+r.exitOrder.map(m=>m.name).join(' → ')+'，房主最后退出。'
+ const input={runId:r.runId,roomId:r.roomId,memberId:r.memberId,confirm:true,exitIds:r.exitOrder.map(m=>m.id),confirmFighterHost:r.fighterHost}
  if(r.canAbandon){
   void confirm('abandon-old-room','游戏已经开始。'+target+'上述每个账号都可能丢失进度、判负或扣次，无法撤销。确认继续吗？',{...input,acceptLoss:true})
  }else void confirm('leave-old-room',target+'每次退出前都会复查名单，已退房的成员不会自动重新加入。确认继续吗？',input)
@@ -186,12 +187,13 @@ function leaveOldRoom(r:OldRoom){
      <div>房内角色 · {{r.players.join('、')||'未确认'}} <span v-if="r.rosterSource">（{{r.rosterSource}}）</span></div>
      <p v-if="run">{{run.team}} · {{format(run.at)}} · 原队伍 {{original}}</p>
      <p v-if="joined">曾确认入房 · {{joined}}{{run?.fighterExitConfirmed?' · 打手已确认退出':''}}</p>
-     <p v-if="r.reasons.length" class="blocked">无法解散 · {{r.reasons.join('；')}}</p>
+     <p v-if="r.fighterHost">旧房仅剩原打手担任房主，可单独确认退出。</p>
+     <p v-if="r.reasons.length" class="blocked">{{r.canAbandon?'退场提示':'无法解散'}} · {{r.reasons.join('；')}}</p>
      <p v-if="r.exitOrder?.length">退房顺序 · {{r.exitOrder.map(m=>m.name).join(' → ')}}（房主）</p>
      <div class="bar">
       <el-button v-if="run?.hasRoomPassword" plain @click="showPassword(run)">查看房间密码</el-button>
       <small v-else>{{run?.bidderIndex===1?'自由组队密码由建房人设置，天台未保存':'未保存房间密码，无法找回'}}</small>
-      <el-button v-if="r.exitOrder?.length" type="danger" plain :disabled="!canCheck" @click="leaveOldRoom(r)">{{r.canAbandon?'全员退出游戏（可能扣次）':'全员退出此房间'}}</el-button>
+      <el-button v-if="r.exitOrder?.length" type="danger" plain :disabled="!canCheck" @click="leaveOldRoom(r)">{{r.fighterHost?'原打手退出旧房':r.canAbandon?'全员退出游戏':'全员退出此房间'}}{{r.canAbandon?'（可能扣次）':''}}</el-button>
      </div>
     </article>
    </div>
@@ -251,7 +253,7 @@ function leaveOldRoom(r:OldRoom){
   <header><h3><ShieldCheck/>左门 → 右门 → 阿戈隆 → 翻牌与竞拍</h3>
    <el-button type="primary" :disabled="locked||dirty||data.refreshing||!data.teams.length" @click="start()"><Play/>按顺序启动</el-button>
   </header>
-  <p>三人入图，固定打手跟随后主动退房，官网可能判负或扣次。确认退房、两人红队和打手剩余次数后才攻坚，只有队长出价。打手离队未确认、获得通关奖励、次数减少或无次数时停止整批。队长或队员无次数时跳过该组。</p>
+  <p>队长建房，三人加入红队，队员和打手跟随队长。开局后打手主动退房，可能判负或扣次。退房已确认且次数未扣即可继续，红队和战斗回执可能保留原三人。双门各打完后复查次数。仅队长出价。打手次数减少、未确认或获得通关奖励时停止整批。</p>
   <p v-if="!data.teams.length||dirty">请先在队伍管理保存分组。</p>
   <div class="line" v-for="(t,i) in data.teams" :key="i">
    <header><div><b>{{t.name}}</b><p>队长（竞拍） {{name(t.members[0])}} · 队员 {{name(t.members[1])}} · 打手 {{name(data.fighter)}}</p></div>
@@ -261,11 +263,11 @@ function leaveOldRoom(r:OldRoom){
   <div v-for="r in data.history" :key="r.id" class="line"><b>{{r.team}} · {{r.stage}}</b>
    <el-button v-if="!preview&&r.hasRoomPassword" text type="primary" @click="showPassword(r)">查看房间密码</el-button>
    <p v-if="r.roomName">{{r.roomName}}<template v-if="r.requestedCapacity"> · 申请 {{r.requestedCapacity}} 人房 · 官网上限 {{r.roomCapacity==null?'未确认':r.roomCapacity+' 人'}}</template></p>
-   <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · <template v-if="r.bidderIndex===0">队长 {{r.names[0]}} · 队员 {{r.names[1]}} · 打手 {{r.names[2]}}{{r.fighterRewarded?'（结算包含打手奖励）':r.fighterExitConfirmed?'（已确认两人红队）':r.fighterDetached?'（仅确认本地断开）':''}}</template><template v-else>{{r.names.join(' / ')}}</template> {{r.state==='archived'?' · 已归档':''}}</p>
+   <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · <template v-if="r.bidderIndex===0">队长 {{r.names[0]}} · 队员 {{r.names[1]}} · 打手 {{r.names[2]}}{{r.fighterRewarded?'（结算包含打手奖励）':r.fighterExitConfirmed?'（已确认退房）':r.fighterDetached?'（仅确认本地断开）':''}}</template><template v-else>{{r.names.join(' / ')}}</template> {{r.state==='archived'?' · 已归档':''}}</p>
    <p v-if="r.fighterRedStatus">打手退房 · {{r.fighterExitSource||'未收到确认'}}　红队 · {{r.fighterRedStatus}}</p>
-   <p v-else-if="r.fighterLeaveRequested">{{r.fighterExitConfirmed?'打手已主动退房':'打手主动退房或两人红队未确认'}}</p>
+   <p v-else-if="r.fighterLeaveRequested">{{r.fighterExitConfirmed?'打手已主动退房':'打手退房未确认'}}</p>
    <p v-if="r.fighterLobbyStatus">退房核对时 · {{r.fighterLobbyStatus}}</p>
-   <p v-if="r.fighterRemainingBefore!=null">打手剩余次数 · 开始前 {{r.fighterRemainingBefore}}<template v-if="r.fighterRemainingOnExit!==undefined"> → 退房后 {{r.fighterRemainingOnExit??'未确认'}}</template><template v-if="r.fighterRemainingAfter!==undefined"> → 复查 {{r.fighterRemainingAfter??'未确认'}}</template></p>
+   <p v-if="r.fighterRemainingBefore!=null">打手剩余次数 · 开始前 {{r.fighterRemainingBefore}}<template v-if="r.fighterRemainingOnExit!==undefined"> → 退房后 {{r.fighterRemainingOnExit??'未确认'}}</template><template v-if="r.fighterRemainingAfterLeft!==undefined"> → 左门后 {{r.fighterRemainingAfterLeft??'未确认'}}</template><template v-if="r.fighterRemainingAfterRight!==undefined"> → 右门后 {{r.fighterRemainingAfterRight??'未确认'}}</template><template v-if="r.fighterRemainingAfter!==undefined"> → 复查 {{r.fighterRemainingAfter??'未确认'}}</template></p>
    <p v-if="r.cleanup">{{format(r.cleanup.at)}} · {{r.cleanup.message}}</p>
    <p v-for="(roster,key) in r.battleRosters" :key="key">{{roomNames[key]||key}}参战 · {{roster.join(' / ')||'未确认'}}</p>
   </div>

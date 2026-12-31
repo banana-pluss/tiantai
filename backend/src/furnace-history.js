@@ -17,8 +17,8 @@ export function priorRooms(state,includeUnmanaged=false){
     if(!r.id||!r.roomId||r.roomClosed||r.state==="running"||!Array.isArray(r.ids))continue;
     const ids=r.bidderIndex===0?r.ids.slice(0,2):r.bidderIndex===1&&r.roomName?r.ids:[];
     const hosts=ids.map(key=>members.get(key)).filter(Boolean);
-    // The fighter may leave as a member only on an explicitly confirmed
-    // historical roster. Never use the fighter as an observer or host.
+    // A fighter is never an observer. A former fighter left alone as host
+    // can exit only through a separately confirmed historical cleanup.
     const participants=r.ids.map(id=>state.members.find(m=>m.id===id&&m.userId)).filter(Boolean);
     if(hosts.length||includeUnmanaged)records.push({run:r,hosts,participants});
   }
@@ -60,7 +60,9 @@ function inspect({run,hosts,participants=[]},room,members){
     return details;
   }
   const people=Array.isArray(room.players)?room.players:[];
-  const trusted=hosts.find(m=>same(m.userId,room.hostId));
+  const soloFighter=room.currentPlayers===1&&run.bidderIndex===0&&run.ids?.[2]&&
+    participants.find(m=>m.id===run.ids[2]&&same(m.userId,room.hostId));
+  const trusted=soloFighter||hosts.find(m=>same(m.userId,room.hostId));
   const find=id=>members.find(m=>same(m.userId,id));
   const managedHost=find(room.hostId);
   const display=(id,p)=>{
@@ -111,6 +113,7 @@ function inspect({run,hosts,participants=[]},room,members){
   if(room.status!=="waiting")reasons.push(room.status==="playing"?"游戏已开始，不能按等待房解散":status+"，不是等待房");
   if(eligible&&(room.status==="waiting"||room.status==="playing")){
     details.memberId=trusted.id;
+    details.fighterHost=!!soloFighter;
     details.canAbandon=room.status==="playing";
     details.exitOrder=[...others,trusted].map(m=>({id:m.id,name:account(m)}));
   }
@@ -182,7 +185,7 @@ export async function verifyHistoryOrder(record,{socket,member},selected){
   const list=await requestRooms(socket,member);
   const live=roomsById(list).get(String(record.run.roomId));
   const verified=inspect(record,live,record.participants);
-  if(verified.memberId!==selected.memberId||verified.canAbandon!==selected.canAbandon||
+  if(verified.memberId!==selected.memberId||verified.canAbandon!==selected.canAbandon||verified.fighterHost!==selected.fighterHost||
     live.name!==selected.name)throw Error("房名、房主、人数或房间状态已变化，未执行退房");
   return verified.exitOrder;
 }

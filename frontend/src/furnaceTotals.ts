@@ -5,7 +5,7 @@ export type FurnaceRun={bidderIndex?:number;fighterDetached?:boolean;fighterExit
  requestedCapacity?:number;roomCapacity?:number|null;hasRoomPassword?:boolean;joinedIds?:string[]
  fighterExitSource?:string;fighterRedStatus?:string;fighterLobbyStatus?:string;roomName?:string
  roomClosed?:boolean;cleanup?:{at:number;message:string};fighterLeaveRequested?:boolean;fighterRemainingOnExit?:number|null
- fighterRemainingBefore?:number;fighterRemainingAfter?:number|null;battleRosters?:Record<string,string[]>
+ fighterRemainingBefore?:number;fighterRemainingAfter?:number|null;fighterRemainingAfterLeft?:number|null;fighterRemainingAfterRight?:number|null;battleRosters?:Record<string,string[]>
  ids?:string[];id:string;roomId?:string;at:number;team:string;names:string[];stage:string;state:string;lots:Lot[]
  rewards:{name:string;confirmed:boolean;rewarded?:boolean;items:Item[];medals:Item[]}[]}
 
