@@ -95,6 +95,16 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
       assert.ok(followState[member]);
       assert.equal(route.length,0);
       detached=true;
+      if(['noRoomId','noPayload','peer','conflictingId','degraded','countOnly'].includes(scenario)){
+        room.furnaceTeams.red.pop();
+        if(scenario==='noRoomId')s.emit('game_left_room',{success:true});
+        if(scenario==='noPayload')s.emit('game_left_room');
+        if(scenario==='peer')sockets[1].emit('game_player_left',{roomId:room.id,playerId:fighter});
+        if(scenario==='conflictingId')s.emit('game_left_room',{...p,room:{id:'other'}});
+        if(scenario==='degraded')s.emit('game_left_room',{degraded:true});
+        return;
+      }
+      if(scenario==='lobbyRoster'||scenario==='badLobby')return;
       if(scenario==='refused')return s.emit('game_error',{message:'战斗中禁止退房'});
       if(scenario==='badAck')return s.emit('game_left_room',{...p,success:false,message:'退出失败'});
       if(scenario==='teamOnly'){
@@ -171,6 +181,16 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
       }
       host.emit('furnace_sync_state',{gameRoomId:room.id,teams:structuredClone(room.furnaceTeams)});
     });
+    s.on('game_get_rooms',p=>{
+      assert.deepEqual(p,{userId:leader,forceRefresh:true});
+      assert.equal(moves,0);
+      assert.equal(m.userId,leader);
+      const active={...room,status:'playing',currentPlayers:2,hostId:leader,
+        players:room.players.slice(0,2),furnaceTeams:{red:room.furnaceTeams.red.slice(0,2)}};
+      if(scenario==='countOnly')delete active.players;
+      if(scenario==='badLobby')active.name='another';
+      if(['countOnly','lobbyRoster','badLobby'].includes(scenario))s.emit('game_rooms_list',{rooms:[active]});
+    });
     s.on('furnace_move',p=>{
       moves++;
       if(scenario==='returns')host.emit('furnace_team_updated',{teams:{red:[...room.furnaceTeams.red,{userId:3}]}});
@@ -235,8 +255,8 @@ test('furnace lobby, follow, fights and auction: '+scenario,async t=>{
     const p=party.view();
     party.control('begin-room',{partyId:p.id,rosterVersion:p.revision,confirm:true});
   }
-  const failure={refused:/打手主动退房.*禁止退房/,badAck:/打手主动退房.*退出失败/,teamOnly:/未确认打手离队/,
-    retained:/未确认打手离队/,leftOnly:/未确认打手离队/,returns:/分队发生变化/,
+  const failure={refused:/打手主动退房.*禁止退房/,badAck:/打手主动退房.*退出失败/,teamOnly:/未收到打手退房确认/,
+    retained:/已确认打手退房.*仍包含打手/,leftOnly:/已确认打手退房.*仍包含打手/,returns:/分队发生变化/,
     follows:/打手仍在左门/,included:/左门.*打手参战/,earlyDisconnect:/n3 连接断开/,noFollow:/跟随未确认/,lostMember:/n2 连接断开/,wrongTeam:/有人离开队伍/}[scenario];
   if(failure){
     await assert.rejects(task,failure);
@@ -267,6 +287,30 @@ test('furnace lobby, follow, fights and auction: '+scenario,async t=>{
   assert.equal(saved.rewards[1].items[0].count,150);
   assert.ok(sockets.every(s=>!s.connected));
   assert.ok(!JSON.stringify(saved).includes(sim.password));
+});
+
+for(const scenario of ['noRoomId','noPayload','peer','lobbyRoster'])
+test('a verified two-person red team can use alternate leave evidence: '+scenario,async()=>{
+  const sim=simulateRoom(scenario,members);
+  await sim.task;
+  assert.deepEqual(sim.fighterExits,[3]);
+  assert.deepEqual(sim.route,['R1','R6','R8']);
+  assert.equal(sim.saved.fighterRedStatus,'仅队长和队员');
+  assert.equal(sim.saved.fighterExitSource,scenario==='peer'?'原房间离开通知':scenario==='lobbyRoster'?'大厅两人名单':'打手退房回执');
+});
+
+for(const [scenario,reason] of [
+  ['degraded',/game_left_room/],['conflictingId',/未收到打手退房确认/],
+  ['countOnly',/未收到打手退房确认/],['badLobby',/未收到打手退房确认/],
+  ['retained',/已确认打手退房.*仍包含打手/]
+])test('incomplete or conflicting exit evidence does not launch combat: '+scenario,async()=>{
+  const sim=simulateRoom(scenario,members);
+  await assert.rejects(sim.task,reason);
+  assert.equal(sim.moves,0);
+  assert.deepEqual(sim.fighterExits,[3]);
+  assert.deepEqual(sim.bids,[]);
+  if(scenario==='countOnly')assert.match(sim.saved.fighterLobbyStatus,/大厅显示 2 人/);
+  if(scenario==='retained')assert.equal(sim.saved.fighterRedStatus,'仍包含打手');
 });
 
 test('finish inventory includes a final current lot whose result is missing',async()=>{
@@ -477,7 +521,7 @@ test('team two cannot reuse team one exit confirmation for the shared fighter',a
   assert.equal(first.fighterExitConfirmed,true);
   assert.deepEqual(rooms[0].route,['R1','R6','R8']);
   assert.equal(second.state,'review');
-  assert.match(second.stage,/未确认打手离队/);
+  assert.match(second.stage,/已确认打手退房.*仍包含打手/);
   assert.equal(rooms[1].moves,0);
   assert.deepEqual(rooms[1].route,[]);
   assert.deepEqual(rooms[1].bids,[]);

@@ -57,10 +57,34 @@ function roomsById(list){
   return live;
 }
 
+// A lobby summary is a point-in-time observation. Absence from the list
+// does not establish that a particular character left or that a room closed.
+export function roomSnapshot(list,roomId,roomName){
+  const live=roomsById(list);
+  const key=String(roomId);
+  if(!live.has(key))return {message:"大厅列表未显示原房间，无法据此确认退房"};
+  const row=live.get(key);
+  if(!row||!roomName||row.name!==roomName||row.gameType!=="lost_furnace"||row.hasPassword!==true||
+    row.furnaceMode!=="challenge"||row.furnacePractice||row.furnaceAssistMode||row.practice||row.assistMode||
+    (row.furnaceDifficulty??row.difficulty??"hard")!=="hard"||
+    !Number.isSafeInteger(row.currentPlayers)||row.currentPlayers<1)
+    return {message:"原房间身份或人数未确认"};
+  const status=row.status==="playing"?"游戏中":row.status==="waiting"?"等待中":"状态未知";
+  return {row,message:roomName+" · "+status+" · 大厅显示 "+row.currentPlayers+" 人"};
+}
+
 export async function scanHistory(records,socket,member){
   const list=await requestRooms(socket,member);
   const live=roomsById(list);
   const rooms=[];
+  const pending=records.find(r=>r.run.state==="review");
+  let reviewRoom;
+  if(pending){
+    const {run,hosts}=pending;
+    const {row,message}=roomSnapshot(list,run.roomId,run.roomName);
+    const host=hosts.find(m=>row?.hostId!=null&&String(m.userId)===String(row.hostId));
+    reviewRoom={runId:run.id,message:message+(host?" · 房主 "+host.name:"")};
+  }
   let blocked=0;
   for(const record of records){
     const {id:runId,roomId,team}=record.run;
@@ -70,7 +94,7 @@ export async function scanHistory(records,socket,member){
     if(!host){blocked++;continue;}
     rooms.push({runId,roomId,team,name:room.name,memberId:host.id,host:host.name});
   }
-  return {rooms,blocked};
+  return {rooms,blocked,reviewRoom};
 }
 
 export async function leaveHistory(record,socket,member,guard,expectedName){

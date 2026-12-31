@@ -86,6 +86,20 @@ test('a personal receipt without a closure event triggers an independent lobby r
   assert.match(after.history[0].cleanup.message,/大厅已无/);
 });
 
+test('review reports the matching lobby without equating an absent room or one occupant with a confirmed exit',async t=>{
+  const {scan,recordings}=await fixture(t,{history:[{...run,state:'review',roomName:room.name}]});
+  recordings.list=[{...room,status:'playing'}];
+  const view=await scan();
+  assert.match(view.roomCheck.reviewRoom.message,/游戏中.*1 人.*房主 player2/);
+  assert.equal(view.roomCheck.rooms.length,0);
+  assert.equal(view.review,true);
+  recordings.list=[{...room,id:'other'}];
+  assert.match((await scan()).roomCheck.reviewRoom.message,/未显示原房间/);
+  recordings.list=[{...room,name:'another room'}];
+  assert.match((await scan()).roomCheck.reviewRoom.message,/身份或人数未确认/);
+  assert.deepEqual(recordings.leaves,[]);
+});
+
 test('require a matching scoped scan, confirmation and revision',async t=>{
   const {scan,cleanup,recordings}=await fixture(t);
   await assert.rejects(cleanup(),/先核对/);

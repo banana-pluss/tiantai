@@ -10,7 +10,7 @@ import {furnaceTotals,type FurnaceRun as Run} from './furnaceTotals'
 type Member={id:string;name:string;username:string;linked?:boolean;entry?:{reason:string;level?:number;remaining?:number;limit?:number;at:number}}
 type Team={name:string;members:string[]}
 type OldRoom={runId:string;roomId:string;memberId:string;team:string;name:string;host:string}
-type RoomCheck={at:number;rooms:OldRoom[];blocked:number;message?:string;error?:string}
+type RoomCheck={at:number;rooms:OldRoom[];blocked:number;message?:string;error?:string;reviewRoom?:{runId:string;message:string}}
 const roomNames:Record<string,string>={R1:'左门',R6:'右门',R8:'阿戈隆'}
 type View={party?:Party;choices?:{id:string;name:string;username:string}[];members:Member[];fighter:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean;roomCheck?:RoomCheck;checking?:boolean}
 const data=ref<View>({members:[],teams:[],fighter:'',revision:'',active:false,review:false,history:[],refreshing:false,mysql:false})
@@ -147,6 +147,7 @@ function leaveOldRoom(r:OldRoom){
  </div>
  <div v-if="data.active||data.review" class="live">
   <div><b>{{latest?.team}} · {{latest?.stage||'准备中'}}</b><p>房间 {{latest?.roomId||'待确认'}} · {{latest?.lots.length||0}} 件拍品</p>
+   <p v-if="data.review&&latest&&data.roomCheck?.reviewRoom?.runId===latest.id">上次核对 · {{data.roomCheck.reviewRoom.message}}</p>
    <p v-if="data.review">请在游戏官网确认相关角色已退出原房间，并核对次数和出价。归档不会退房。</p></div>
   <el-button v-if="data.active&&data.party?.phase!=='waiting'" type="danger" :disabled="busy||preview" @click="confirm('stop','停止整个队列并断开连接，已提交的出价仍然有效。',{jobId:data.jobId})">停止并核对</el-button>
   <el-button v-else-if="data.review" :disabled="busy||preview" @click="confirm('review','请确认官网原房间已结束并核对出价。仅归档此记录，不重开房或重新出价。',{runId:latest?.id})">已核对，归档</el-button>
@@ -201,7 +202,9 @@ function leaveOldRoom(r:OldRoom){
   <h3>运行记录</h3>
   <div v-for="r in data.history" :key="r.id" class="line"><b>{{r.team}} · {{r.stage}}</b>
    <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · <template v-if="r.bidderIndex===0">队长 {{r.names[0]}} · 队员 {{r.names[1]}} · 打手 {{r.names[2]}}{{r.fighterRewarded?'（结算包含打手奖励）':r.fighterExitConfirmed?'（已确认两人红队）':r.fighterDetached?'（仅确认本地断开）':''}}</template><template v-else>{{r.names.join(' / ')}}</template> {{r.state==='archived'?' · 已归档':''}}</p>
-   <p v-if="r.fighterLeaveRequested">{{r.fighterExitConfirmed?'打手已主动退房':'打手主动退房或两人红队未确认'}}</p>
+   <p v-if="r.fighterRedStatus">打手退房 · {{r.fighterExitSource||'未收到确认'}}　红队 · {{r.fighterRedStatus}}</p>
+   <p v-else-if="r.fighterLeaveRequested">{{r.fighterExitConfirmed?'打手已主动退房':'打手主动退房或两人红队未确认'}}</p>
+   <p v-if="r.fighterLobbyStatus">退房核对时 · {{r.fighterLobbyStatus}}</p>
    <p v-if="r.fighterRemainingBefore!=null">打手剩余次数 · 开始前 {{r.fighterRemainingBefore}}<template v-if="r.fighterRemainingOnExit!==undefined"> → 退房后 {{r.fighterRemainingOnExit??'未确认'}}</template><template v-if="r.fighterRemainingAfter!==undefined"> → 复查 {{r.fighterRemainingAfter??'未确认'}}</template></p>
    <p v-if="r.cleanup">{{format(r.cleanup.at)}} · {{r.cleanup.message}}</p>
    <p v-for="(roster,key) in r.battleRosters" :key="key">{{roomNames[key]||key}}参战 · {{roster.join(' / ')||'未确认'}}</p>

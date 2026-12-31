@@ -178,7 +178,8 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         row.cleanup={at,message:result.message};
         if(result.roomClosed)row.roomClosed=true;
       });
-      roomChecks.set(id,{...last,rooms:last.rooms.filter(r=>r.roomId!==target.run.roomId),message:result.message});
+      roomChecks.set(id,{...last,rooms:last.rooms.filter(r=>r.roomId!==target.run.roomId),
+        reviewRoom:last.reviewRoom?.runId===target.run.id?undefined:last.reviewRoom,message:result.message});
     }finally{
       socket?.disconnect();
       locks.delete(key);
