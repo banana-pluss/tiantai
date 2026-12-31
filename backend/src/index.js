@@ -23,6 +23,7 @@ import { gangBossService } from "./gang-boss.js";
 import { towerService } from "./tower.js";
 import { warehouseService } from "./warehouse.js";
 import { gangTradeService } from "./gang-trade.js";
+import { cultivationService } from "./cultivation.js";
 import { dungeonService } from "./dungeon.js";
 import { raidAccounts } from "./raid-accounts.js";
 import { furnaceService } from "./furnace.js";
@@ -562,8 +563,13 @@ async function main() {
 
   const activity = activityService(accounts,users,{pacer,timer:config.previewOnly!==true});
   const warehouse = warehouseService(accounts, users, pacer, { blocked: a => gangTrade.busy.has(a) });
-  const gangTrade = gangTradeService(accounts, users, pacer, { blocked: a => warehouse.busy.has(a) });
-  const inventoryBusy = a => warehouse.busy.has(a) || gangTrade.busy.has(a);
+  const gangTrade = gangTradeService(accounts, users, pacer, {
+    blocked: a => warehouse.busy.has(a) || cultivation.busy.has(a),
+  });
+  const cultivation = cultivationService(accounts, users, pacer, {
+    timer: config.previewOnly !== true, blocked: a => gangTrade.busy.has(a),
+  });
+  const inventoryBusy = a => warehouse.busy.has(a) || gangTrade.busy.has(a) || cultivation.busy.has(a);
   const reservations=new Set();
   const available=user=>accounts.filter(a=>mayManageAccount(user,a));
   const linked=raidAccounts({users,available,apiBase:globalApiBase,reservations});
@@ -665,6 +671,7 @@ async function main() {
     tower,
     warehouse,
     gangTrade,
+    cultivation,
     duel,
     lukeRaid,
     furnace,
@@ -673,6 +680,7 @@ async function main() {
       activity.paused = true;
       gangBoss.paused = true;
       tower.paused = true;
+      cultivation.paused = true;
       try {
         const count=await users.deletePanelUser(actorId,body,transferAccounts);
         await dungeon.removeUser(body.id);
@@ -680,7 +688,7 @@ async function main() {
         await lukeRaid.removeUser(body.id);
         return count;
       }
-      finally { activity.paused = false; gangBoss.paused = false; tower.paused = false; }
+      finally { activity.paused = false; gangBoss.paused = false; tower.paused = false; cultivation.paused = false; }
     },
     ownedBy(user, accountId) {
       if (!user || !accountId) return null;
@@ -766,7 +774,7 @@ async function main() {
     async setUserNetwork(user, { proxy, bindIp }) {
       const inherited = networkFollowers(user);
       if (inherited.some(a => a.changing || a.savingExit || inventoryBusy(a)))
-        throw Error("账号正在更新、操作共享仓库或进行帮派交易，请稍后再改网络出口");
+        throw Error("账号正在更新或执行仓库、交易、紫府悟道任务，请稍后再改网络出口");
       for (const a of inherited) a.savingExit = true;
       try {
         const updated = await users.setNetwork(user.id, { proxy, bindIp });
@@ -780,7 +788,7 @@ async function main() {
     async setLocalExit(acct, exit) {
       if (acct.legacy || acct.savingExit || acct.changing) throw Error("旧版单账号或正在保存，暂不能更改");
       if (dungeon.busy(acct)) throw Error("组队任务中，请稍后再试");
-      if (inventoryBusy(acct)) throw Error("共享仓库或帮派交易操作中，请稍后重试");
+      if (inventoryBusy(acct)) throw Error("共享仓库、帮派交易或紫府悟道执行中，请稍后重试");
       if (activity.busy.has(acct) || gangBoss.busy.has(acct)||tower.busy.has(acct)) throw Error("签到、帮派 Boss 或自动爬塔执行中，请稍后重试");
       acct.savingExit = true;
       const old = acct.doc.localExit;
@@ -901,7 +909,7 @@ async function main() {
     rootLogger.info("main", `收到 ${signal}，正在停止…`);
     const draining = Promise.allSettled([
       ...accounts.map(acct => acct.scheduler?.stop()), dashboard.close(),
-      backup?.stop(), activity.stop(), gangBoss.stop(), tower.stop(), warehouse.stop(), gangTrade.stop(),
+      backup?.stop(), activity.stop(), gangBoss.stop(), tower.stop(), warehouse.stop(), gangTrade.stop(), cultivation.stop(),
       dungeon.stopAll(), furnace.stopAll(), lukeRaid.stopAll(), duel.stop(),
     ]);
     // Flush immediately, then capture anything completed by in-flight jobs.

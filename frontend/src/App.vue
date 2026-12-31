@@ -6,7 +6,7 @@ import {ElMessage} from 'element-plus'
 import {me,overview,preview,selected,accounts,detail,stats,current,page,online,init,request,reset,refresh,go,run,busy,ask,confirmAction,message,query,fmt,mode,batchPage,type Page} from './core'
 import Scenery from './Scenery.vue'
 import {theme} from './core'
-import {Castle,Layers,MountainSnow,Swords,Flame,Warehouse as WarehouseIcon,ArrowLeftRight} from 'lucide-vue-next'
+import {Castle,Layers,MountainSnow,Swords,Flame,Warehouse as WarehouseIcon,ArrowLeftRight,Flower2} from 'lucide-vue-next'
 import ThemePicker from './ThemePicker.vue'
 import Mascot from './Mascot.vue'
 import Overview from './Overview.vue'
@@ -17,6 +17,7 @@ import Access from './Access.vue'
 import Signin from './Signin.vue'
 import GangBoss from './GangBoss.vue'
 import Tower from './Tower.vue'
+import Cultivation from './Cultivation.vue'
 import Warehouse from './Warehouse.vue'
 import GangTrade from './GangTrade.vue'
 import Dungeon from './Dungeon.vue'
@@ -30,6 +31,7 @@ const menu=[
  {id:'signin',title:'活动签到',icon:CalendarCheck},
  {id:'boss',title:'帮派 Boss',icon:Swords},
  {id:'tower',title:'自动爬塔',icon:Layers},
+ {id:'cultivation',title:'紫府悟道',icon:Flower2},
  {id:'warehouse',title:'共享仓库',icon:WarehouseIcon},
  {id:'gangTrade',title:'帮派交易',icon:ArrowLeftRight},
  {id:'dungeon',title:'组队秘境',icon:Castle},
@@ -177,6 +179,7 @@ function logout(){run('logout',async()=>{await request('logout',{});reset()})}
      <Signin v-else-if="page==='signin'"/>
      <GangBoss v-else-if="page==='boss'" :key="selected"/>
      <Tower v-else-if="page==='tower'" :key="selected"/>
+     <Cultivation v-else-if="page==='cultivation'" :key="me.id"/>
      <Warehouse v-else-if="page==='warehouse'" :key="me.id"/>
      <GangTrade v-else-if="page==='gangTrade'" :key="me.id"/>
      <Dungeon v-else-if="page==='dungeon'"/>

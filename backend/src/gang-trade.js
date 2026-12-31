@@ -42,7 +42,7 @@ export function gangTradeService(accounts, users, pacers, { now = Date.now, bloc
     const { a, userId, owner, username, api } = p;
     check(owns(users.findById(userId), a) && owner === ownerOf(a) && available(a) &&
       username === a.username && api === a.api, "账号或权限已变化，请重新选择");
-    check(!blocked(a), "账号正在操作共享仓库，请稍后重试");
+    check(!blocked(a), "账号正在操作共享仓库或执行紫府悟道，请稍后重试");
   }
 
   function actor(user, id) {

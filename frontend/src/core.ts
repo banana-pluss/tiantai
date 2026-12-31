@@ -47,8 +47,8 @@ export interface Sign {
  id:string;name:string;enabled:boolean;busy:boolean;ready:boolean;title:string;progress:string;signed:boolean;last:number;message:string;next:number
  tournaments:{enabled:boolean;next:number;message:string;items:{id:string;name:string;done:boolean;message:string;last:number}[]}
 }
-export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'tower'|'warehouse'|'gangTrade'|'lukeRaid'|'dungeon'|'furnace'|'network'|'logs'|'users'|'notify'
-export const batchPage=(p:Page)=>['warehouse','gangTrade','dungeon','furnace','lukeRaid'].includes(p)
+export type Page='overview'|'farm'|'territory'|'signin'|'boss'|'tower'|'cultivation'|'warehouse'|'gangTrade'|'lukeRaid'|'dungeon'|'furnace'|'network'|'logs'|'users'|'notify'
+export const batchPage=(p:Page)=>['cultivation','warehouse','gangTrade','dungeon','furnace','lukeRaid'].includes(p)
 export const me=ref<User>(),overview=shallowRef<Overview>(),detail=shallowRef<Detail>(),page=ref<Page>('overview'),selected=ref(''),online=ref(''),egress=ref<Network[]>([])
 export const accounts=computed(()=>overview.value?.accounts||[])
 export const current=computed(()=>accounts.value.find(a=>a.id===selected.value))

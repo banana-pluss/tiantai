@@ -144,17 +144,21 @@
  [data-theme=pixel] nav button{padding:0 5px;height:38px}
  [data-theme=pixel] nav button.active{background:#ffdc76;box-shadow:0 0 0 2px var(--ink),0 4px var(--ink);border-radius:6px}
 }
-@media(min-width:1360px) and (max-width:2009px){[data-theme=pixel] nav button svg{display:none}}
-@media(min-width:1360px) and (max-width:1659px){
+@media(min-width:1360px) and (max-width:2109px){[data-theme=pixel] nav button svg{display:none}}
+@media(min-width:1360px) and (max-width:1739px){
  :is([data-theme=workbench],[data-theme=pixel]) nav button{font-size:13px;padding-inline:3px}
  :is([data-theme=workbench],[data-theme=pixel]) aside .brand{padding-inline:4px}
 }
-@media(min-width:1360px) and (max-width:1519px){
+@media(min-width:1360px) and (max-width:1589px){
  :is([data-theme=workbench],[data-theme=pixel]) nav{gap:3px}
  :is([data-theme=workbench],[data-theme=pixel]) nav button{padding-inline:1px}
 }
-@media(min-width:1360px) and (max-width:1419px){
+@media(min-width:1360px) and (max-width:1489px){
  :is([data-theme=workbench],[data-theme=pixel]) aside .brand span{display:none}
+}
+@media(min-width:1360px) and (max-width:1429px){
+ :is([data-theme=workbench],[data-theme=pixel]) aside{width:calc(100% - 333px)}
+ :is([data-theme=workbench],[data-theme=pixel]) header .sync{display:none}
 }
 [data-theme=workbench] .panel{border-radius:10px}
 [data-theme=workbench] .tiles{border:1px solid var(--line);background:white;border-radius:10px;gap:0;padding-block:19px}

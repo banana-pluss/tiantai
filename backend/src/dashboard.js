@@ -755,6 +755,26 @@ export class Dashboard {
         await this.handleAdmin(request, response, url, user, token);
         return;
       }
+      if (url.pathname === "/api/cultivation") {
+        const service = this.accountManager.cultivation;
+        if (method === "GET") {
+          this.json(response, 200, service.view(user, url.searchParams.get("mode")));
+          return;
+        }
+        if (method !== "POST" || this.preview) {
+          this.json(response, this.preview ? 403 : 405, { error: this.preview ? "只读预览" : "method not allowed" });
+          return;
+        }
+        const body = await readJsonBody(request);
+        const current = this.sessionFor(request);
+        if (!current) {
+          this.json(response, 401, {ok:false, error:"unauthorized"});
+          return;
+        }
+        await service.operate(current.user, body);
+        this.json(response, 200, {ok:true});
+        return;
+      }
       if (url.pathname === "/api/gang-trade") {
         const service = this.accountManager.gangTrade;
         if (method === "GET") {
