@@ -10,7 +10,8 @@ import {furnaceTotals,type FurnaceRun as Run} from './furnaceTotals'
 type Member={id:string;name:string;username:string;linked?:boolean;entry?:{reason:string;level?:number;remaining?:number;limit?:number;at:number}}
 type Team={name:string;members:string[]}
 type OldRoom={runId?:string;roomId:string;memberId?:string;team?:string;name?:string;host:string;maxPlayers?:number
- currentPlayers?:number;status:string;players:string[];rosterSource?:string;spectators?:number;reasons:string[];canAbandon?:boolean}
+ currentPlayers?:number;status:string;players:string[];rosterSource?:string;spectators?:number;reasons:string[];canAbandon?:boolean
+ exitOrder?:{id:string;name:string}[]}
 type RoomCheck={at:number;rooms:OldRoom[];blocked:number;blockedRooms?:OldRoom[];missing?:OldRoom[];unmatched?:OldRoom[]
  message?:string;error?:string;reviewRoom?:{runId:string;message:string}}
 const roomNames:Record<string,string>={R1:'左门',R6:'右门',R8:'阿戈隆'}
@@ -139,11 +140,12 @@ function start(index?:number){
  void confirm('start',scope+'。固定打手「'+name(data.value.fighter)+'」入图跟随后将主动退房，官网可能判负或扣次，无法撤销。确认退房、两人红队和打手次数后才开打。通关会消耗官网次数。队长对每件无人出价的拍品只出价 1 经验，不追价。',{bid:true,leaveFighter:true,fighter:data.value.fighter,index,revision:revision.value})
 }
 function leaveOldRoom(r:OldRoom){
- const target='「'+r.host+'」退出「'+r.name+'」（'+r.roomId+'）'
- const input={runId:r.runId,roomId:r.roomId,memberId:r.memberId,confirm:true}
+ if(!r.exitOrder?.length)return
+ const target='从「'+r.name+'」（'+r.roomId+'）依次退出 '+r.exitOrder.map(m=>m.name).join(' → ')+'，房主最后退出。'
+ const input={runId:r.runId,roomId:r.roomId,memberId:r.memberId,confirm:true,exitIds:r.exitOrder.map(m=>m.id)}
  if(r.canAbandon){
-  void confirm('abandon-old-room','游戏已经开始。确认让'+target+'？主动退出可能丢失进度、判负或扣除次数，无法撤销。仅在官网仍显示单人游戏且房主未变时执行。',{...input,acceptLoss:true})
- }else void confirm('leave-old-room','确认让'+target+'？仅在这间房仍是单人等待房、房主未变化时执行。待核对记录仍需单独归档。',input)
+  void confirm('abandon-old-room','游戏已经开始。'+target+'上述每个账号都可能丢失进度、判负或扣次，无法撤销。确认继续吗？',{...input,acceptLoss:true})
+ }else void confirm('leave-old-room',target+'每次退出前都会复查名单，已退房的成员不会自动重新加入。确认继续吗？',input)
 }
 </script>
 <template>
@@ -152,7 +154,7 @@ function leaveOldRoom(r:OldRoom){
   <div><h2><Flame/>失落熔炉</h2><p>困难挑战 · 9 人密码房 · 3 人红队 · {{data.mysql?'MySQL':'本地文件'}}</p></div>
   <el-button :disabled="locked" :loading="data.refreshing" @click="call('refresh')"><RefreshCw/>刷新次数</el-button>
  </header>
- <FreeRoom kind="furnace" :party="data.party" :members="data.members" :disabled="locked||dirty" :busy="busy" :apply="call"/>
+ <FreeRoom kind="furnace" :party="data.party" :members="data.members" :fighter="data.fighter" :disabled="locked||dirty" :busy="busy" :apply="call"/>
  <div class="metrics">
   <div><small>可挑战 / 已录入</small><strong>{{eligible}} / {{data.members.length}}</strong></div>
   <div><small>固定打手{{dirty?'（待保存）':''}}</small><strong>{{name(fighter)}}</strong></div>
@@ -166,7 +168,7 @@ function leaveOldRoom(r:OldRoom){
    <b>历史房间</b>
    <el-button :disabled="!canCheck" :loading="checking||data.checking" @click="checkRooms">核对历史房间</el-button>
   </header>
-  <p>按官网大厅快照核对。托管房主独自在房时可直接退房，无需输入房间密码。原队伍只供对照。</p>
+  <p>按官网大厅核对，无需房间密码。全员可托管时，队员先退，房主最后退。非托管玩家请先在官网退出。原队伍只供对照。</p>
   <template v-if="data.roomCheck">
    <p v-if="data.roomCheck.error">{{data.roomCheck.error}}</p>
    <p v-else>上次核对 {{format(data.roomCheck.at)}} · 可退出的等待房 {{data.roomCheck.rooms.length}} 间
@@ -185,11 +187,11 @@ function leaveOldRoom(r:OldRoom){
      <p v-if="run">{{run.team}} · {{format(run.at)}} · 原队伍 {{original}}</p>
      <p v-if="joined">曾确认入房 · {{joined}}{{run?.fighterExitConfirmed?' · 打手已确认退出':''}}</p>
      <p v-if="r.reasons.length" class="blocked">无法解散 · {{r.reasons.join('；')}}</p>
-     <p v-else>单人等待房，可由房主退出。</p>
+     <p v-if="r.exitOrder?.length">退房顺序 · {{r.exitOrder.map(m=>m.name).join(' → ')}}（房主）</p>
      <div class="bar">
       <el-button v-if="run?.hasRoomPassword" plain @click="showPassword(run)">查看房间密码</el-button>
       <small v-else>{{run?.bidderIndex===1?'自由组队密码由建房人设置，天台未保存':'未保存房间密码，无法找回'}}</small>
-      <el-button v-if="r.memberId" type="danger" plain :disabled="!canCheck" @click="leaveOldRoom(r)">{{r.canAbandon?'退出游戏（可能扣次）':'退出此房间'}}</el-button>
+      <el-button v-if="r.exitOrder?.length" type="danger" plain :disabled="!canCheck" @click="leaveOldRoom(r)">{{r.canAbandon?'全员退出游戏（可能扣次）':'全员退出此房间'}}</el-button>
      </div>
     </article>
    </div>

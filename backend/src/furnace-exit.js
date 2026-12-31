@@ -11,9 +11,9 @@ export async function leaveMember(socket,member,roomId,{closed=()=>false,now=Dat
   if(!roomId||!member.userId||!socket?.connected)throw Error(reason);
   let result;
   const left=p=>{
-    const userId=p?.userId??p?.playerId??p?.player?.userId??p?.player?.id;
-    if(!matchesRoom(p,roomId)||(userId!=null&&!same(userId,member.userId)))return;
-    result??=accepted(p)?"left":"failed";
+    if(!matchesRoom(p,roomId)||[p?.roomId,p?.gameRoomId,p?.lobbyRoomId,p?.room?.id].some(id=>id!=null&&!same(id,roomId))||
+       [p?.userId,p?.playerId,p?.player?.userId,p?.player?.id].some(id=>id!=null&&!same(id,member.userId)))return;
+    result??=accepted(p)&&!p.degraded?"left":"failed";
   };
   const disbanded=p=>{if(matchesRoom(p,roomId)&&accepted(p))result="closed";};
   const rejected=p=>{if(matchesRoom(p,roomId))result??="failed";};

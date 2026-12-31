@@ -10,7 +10,7 @@ import {Users,ChevronDown,ChevronUp,Crown,Play} from 'lucide-vue-next'
 import {confirmAction} from './core'
 
 const props=defineProps<{
- kind:'dungeon'|'furnace';party?:Party;busy:boolean;disabled:boolean
+ kind:'dungeon'|'furnace';party?:Party;busy:boolean;disabled:boolean;fighter?:string
  members:{id:string;name?:string;displayName?:string;username:string;ready?:boolean}[]
  types?:Record<string,string>;difficulties?:Record<string,string>
  apply:(action:string,body:Record<string,unknown>)=>Promise<unknown>
@@ -22,7 +22,8 @@ const roomName=ref(dungeon?'天台秘境':'天台熔炉')
 const password=ref(''),createdId=ref(''),type=ref('sequence'),difficulty=ref(dungeon?'normal':'hard')
 const selected=computed(()=>ids.value.map(id=>props.members.find(m=>m.id===id)))
 const label=(m:typeof props.members[number])=>m.displayName||m.name||m.username
-const formReady=computed(()=>ids.value.length>=1&&selected.value.every(m=>m&&m.ready!==false)
+const fighterFirst=computed(()=>!dungeon&&!!props.fighter&&ids.value[0]===props.fighter)
+const formReady=computed(()=>!fighterFirst.value&&ids.value.length>=1&&selected.value.every(m=>m&&m.ready!==false)
  &&roomName.value.trim()&&password.value.trim()&&password.value===password.value.trim())
 const hint=computed(()=>{
  const p=props.party
@@ -99,7 +100,7 @@ async function begin(p:Party){
     <label>房间密码 · 请提前记下<el-input v-model="password" maxlength="20" show-password type="password" autocomplete="new-password" :disabled="disabled"/></label>
     <label class="fr-full">托管账号 · 第一个为房主兼队长
      <el-select v-model="ids" multiple filterable :multiple-limit="max" :disabled="disabled" placeholder="按顺序选择，给官网玩家留出空位">
-      <el-option v-for="m in members" :key="m.id" :value="m.id" :label="label(m)" :disabled="m.ready===false"/>
+      <el-option v-for="m in members" :key="m.id" :value="m.id" :label="label(m)+(m.id===fighter?'（固定打手）':'')" :disabled="m.ready===false||(!ids.length&&m.id===fighter)"/>
      </el-select>
     </label>
     <label v-if="dungeon">秘境类型
@@ -117,7 +118,10 @@ async function begin(p:Party){
    </div>
    <div class="fr-note">
     <template v-if="dungeon">2–4 人同房连刷。官网玩家请自行补充体力和门票，每轮如需准备请在官网点击。</template>
-    <template v-else>困难挑战 · 9 人密码房，仅组 3 人红队。官网玩家请在开战后开启跟随，结算时自行竞拍。</template>
+    <template v-else>
+     <strong v-if="fighterFirst">请重新选择房主，固定打手不能排第一位。</strong>
+     困难挑战 · 9 人密码房，仅组 3 人红队。固定打手不能当房主。官网玩家请在开战后开启跟随，结算时自行竞拍，结束或取消组队时请先退房。
+    </template>
    </div>
    <div v-if="party" class="fr-players">
     <div v-for="(m,i) in party.players" :key="m.id" class="fr-player">

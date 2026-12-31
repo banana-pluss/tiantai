@@ -12,7 +12,7 @@ const room={id:'room1',hostId:2,currentPlayers:1,gameType:'lost_furnace',hasPass
 const check={revision:'v'};
 const leave={...check,confirm:true,memberId:'u2',roomId:room.id,runId:run.id};
 
-async function fixture(t,{history=[run],fighter='u3',roomKeys,members=roster}={}){
+async function fixture(t,{history=[run],fighter='u3',roomKeys,members=roster,allowFighterExit=false}={}){
   const state={revision:'v',history,teams:[],members,fighter};
   let data=structuredClone({owner:{...state,roomKeys},other:{...state,history:[{...run,id:'other',roomId:'otherRoom'}]}});
   const recordings={connections:[],leaves:[],reads:[],disconnected:[],list:[room],reply:'game_room_disbanded'};
@@ -23,7 +23,7 @@ async function fixture(t,{history=[run],fighter='u3',roomKeys,members=roster}={}
     s.on('authenticate',({userId})=>{
       identity=userId;
       recordings.connections.push(identity);
-      assert.notEqual(userId,3,'must never connect the fighter');
+      if(!allowFighterExit)assert.notEqual(userId,3,'must never connect the fighter');
       s.emit('authenticated',{success:true,userId:recordings.mismatch?222:userId});
     });
     s.on('game_get_rooms',p=>{
@@ -34,6 +34,7 @@ async function fixture(t,{history=[run],fighter='u3',roomKeys,members=roster}={}
     s.on('game_leave_room',p=>{
       recordings.leaves.push(p);
       assert.equal(p.userId,identity);
+      if(recordings.onLeave)return recordings.onLeave(s,p);
       if(recordings.reply==='game_left_room')recordings.list=[];
       s.emit(recordings.reply,{...p,success:!recordings.reject});
     });
@@ -203,7 +204,7 @@ test('list blocked, missing and unlinked rooms separately with scoped account na
   assert.match(playing.reasons.join(),/游戏已开始/);
   assert.match(playing.rosterSource,/推断/);
   assert.deepEqual(busy.players,['player2（login2）','player1（login1）']);
-  assert.match(busy.reasons.join(),/2 人.*1 人观战/);
+  assert.match(busy.reasons.join(),/1 人观战/);
   assert.equal(busy.memberId,undefined);
   assert.deepEqual(c.missing.map(d=>d.roomId),['gone']);
   assert.deepEqual(c.unmatched.map(d=>d.roomId),['unlinked']);
@@ -264,4 +265,70 @@ test('generated password survives a restart for its owner only and is removed af
   assert.deepEqual(await service.operate(user,'room-password',request),{roomPassword:'generated-key'});
   await cleanup();
   await assert.rejects(service.operate(user,'room-password',request),/没有可查看/);
+});
+
+for(const status of ['waiting','playing'])test('exact original roster exits fighter, member, host in order: '+status,async t=>{
+  const {scan,service,recordings}=await fixture(t,{allowFighterExit:true});
+  const full={...room,status,currentPlayers:3,hostId:1,players:[{id:1,isHost:true},{userId:3},{id:2}]};
+  recordings.list=[full];
+  const action=status==='waiting'?'leave-old-room':'abandon-old-room';
+  const request={...leave,memberId:'u1',acceptLoss:true,exitIds:['u3','u2','u1']};
+  const {roomCheck:c}=await scan();
+  const row=(status==='waiting'?c.rooms:c.blockedRooms)[0];
+  assert.deepEqual(row.exitOrder.map(p=>p.id),request.exitIds);
+  assert.deepEqual(recordings.connections,[1]);
+  await assert.rejects(service.operate(user,action,{...request,exitIds:['u2','u1']}),/所有退房成员/);
+  if(status==='playing'){
+    await scan();
+    await assert.rejects(service.operate(user,action,{...request,acceptLoss:false}),/判负/);
+  }
+  assert.deepEqual(recordings.leaves,[]);
+  await scan();
+  recordings.onLeave=(s,p)=>{
+    if(p.userId===1){
+      assert.equal(full.currentPlayers,1);
+      return s.emit('game_room_disbanded',p);
+    }
+    full.players=full.players.filter(x=>(x.id??x.userId)!==p.userId);
+    full.currentPlayers--;
+    s.emit('game_left_room',p);
+  };
+  const after=await service.operate(user,action,request);
+  assert.deepEqual(recordings.reads.slice(-3),[3,2,1]);
+  assert.deepEqual(recordings.leaves.map(e=>e.userId),[3,2,1]);
+  assert.equal(after.history[0].roomClosed,true);
+  assert.equal(after.roomCheck.blocked,0);
+  assert.deepEqual(recordings.connections,recordings.disconnected);
+});
+
+test('unrecognized, absent, duplicate or conflicting lobby members prevent multi-exit',async t=>{
+  const {scan,recordings}=await fixture(t);
+  for(const players of [undefined,[{id:2}],[{id:2},{id:4}],[{id:2},{id:2}],
+      [{id:2},{id:1,isHost:true}],[{id:2},{id:1,userId:9}]]){
+    recordings.list=[{...room,currentPlayers:2,players}];
+    const {roomCheck:c}=await scan();
+    assert.equal(c.rooms.length,0);
+    assert.equal(c.blockedRooms[0].exitOrder,undefined);
+  }
+  assert.deepEqual(recordings.leaves,[]);
+});
+
+for(const scenario of ['rosterChanged','guestJoined','denied','hostChanged','closed'])
+test('no host exit after failed or changed member cleanup: '+scenario,async t=>{
+  const {scan,cleanup,recordings}=await fixture(t);
+  const full={...room,currentPlayers:2,players:[{id:1},{id:2}]};
+  recordings.list=[full];
+  await scan();
+  if(scenario==='rosterChanged')full.players[0].id=3;
+  recordings.onLeave=(s,p)=>{
+    if(scenario==='closed')return s.emit('game_room_closed',p);
+    if(scenario==='guestJoined')full.players[0].id=4;
+    if(scenario==='hostChanged')full.hostId=1;
+    s.emit('game_left_room',{...p,success:scenario!=='denied'});
+  };
+  const task=cleanup({...leave,exitIds:['u1','u2']});
+  if(scenario==='closed')assert.equal((await task).history[0].roomClosed,true);
+  else await assert.rejects(task,/状态已变化|退房未确认/);
+  assert.deepEqual(recordings.leaves.map(p=>p.userId),scenario==='rosterChanged'?[]:[1]);
+  assert.deepEqual(recordings.connections,recordings.disconnected);
 });

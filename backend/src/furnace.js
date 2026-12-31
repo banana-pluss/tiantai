@@ -6,7 +6,7 @@ import {readGameStatus} from "./luke-entry.js";
 import {io} from "./luke-socket-client.js";
 import {connectLobby} from "./game-lobby.js";
 import {runFurnace} from "./furnace-room.js";
-import {priorRooms,scanHistory,leaveHistory,observers} from "./furnace-history.js";
+import {priorRooms,scanHistory,leaveHistory,observers,verifyHistoryOrder} from "./furnace-history.js";
 
 function check(condition,reason) { if (!condition) throw Error(reason); }
 const count = n => typeof n==="number" && Number.isSafeInteger(n) && n>=0 ? n : null;
@@ -131,33 +131,38 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     const last=roomChecks.get(id);
     const abandon=action==="abandon-old-room";
     const cleanup=action==="leave-old-room"||abandon;
-    let target,member,selected;
+    let target,participants,selected;
     if(cleanup){
       const candidates=abandon?last?.blockedRooms:last?.rooms;
       selected=candidates?.find(r=>r.runId===input.runId&&r.roomId===input.roomId&&r.memberId===input.memberId);
       if(abandon)check(input.acceptLoss===true&&selected?.canAbandon,"请重新核对并确认可能判负或扣次");
-      check(input.confirm===true&&selected,"请先核对并确认要退出的历史房间");
+      check(input.confirm===true&&selected?.memberId&&selected.exitOrder?.length,"请先核对并确认要退出的历史房间");
       target=records.find(r=>r.run.id===selected.runId&&r.run.roomId===selected.roomId);
-      member=target?.hosts.find(m=>m.id===selected.memberId);
-      check(member,"历史成员已变化，请重新核对");
+      const expected=selected.exitOrder.map(p=>p.id);
+      if(expected.length>1||input.exitIds!==undefined)
+        check(Array.isArray(input.exitIds)&&input.exitIds.length===expected.length&&
+          expected.every((key,i)=>input.exitIds[i]===key),"请重新核对并确认所有退房成员及顺序");
+      participants=expected.map(key=>target?.participants.find(m=>m.id===key));
+      check(participants.every(Boolean)&&target.hosts.some(m=>m.id===participants.at(-1).id),"历史成员已变化，请重新核对");
     }else{
       if(!records.length&&!s.history.some(r=>r.roomName&&!r.roomId)){
         roomChecks.set(id,{at:now(),rooms:[],blocked:0});
         return;
       }
       // One observer is sufficient for the whole list. Do not log in the roster.
-      member=[...records.flatMap(r=>r.hosts),...observers(s)].find(m=>!locks.has(String(m.userId))&&(m.accountId||m.token));
+      const member=[...records.flatMap(r=>r.hosts),...observers(s)].find(m=>!locks.has(String(m.userId))&&(m.accountId||m.token));
       check(member,"没有可用于核对的已登录托管角色");
+      participants=[member];
     }
     roomChecks.delete(id);
-    const key=String(member.userId);
-    check(!locks.has(key),"角色正在参加其他熔炉任务");
-    const release=linked?.reserve([member]);
-    locks.add(key);
-    let socket;
-    try{
+    const keys=participants.map(m=>String(m.userId));
+    check(new Set(keys).size===keys.length&&!keys.some(key=>locks.has(key)),"角色重复或正在参加其他熔炉任务");
+    const release=linked?.reserve(participants);
+    keys.forEach(key=>locks.add(key));
+    const connections=[];
+    async function connect(member){
       const m=structuredClone(member);
-      let authenticated;
+      let authenticated,socket;
       const factory=(...args)=>{
         const connection=socketFactory(...args);
         connection.once("authenticated",reply=>{if(reply?.success)authenticated=reply.userId;});
@@ -166,15 +171,29 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       try{
         socket=m.accountId?await linked.connect(id,m,factory):await connectLobby(apiBase,m,network(id),factory,true);
       }catch{throw Error(m.name+" 无法连接大厅，请检查登录状态和网络后重新核对");}
+      connections.push({member:m,socket});
       guard();
-      check(authenticated!=null&&String(authenticated)===key,"大厅角色与原成员不符，已停止");
+      check(authenticated!=null&&String(authenticated)===String(m.userId),"大厅角色与原成员不符，已停止");
+    }
+    try{
+      await connect(participants.at(-1));
       if(!cleanup){
-        const result=await scanHistory(records,socket,m,s.members);
+        const {socket,member}=connections[0];
+        const result=await scanHistory(records,socket,member,s.members);
         guard();
         roomChecks.set(id,{...result,at:now()});
         return;
       }
-      const result=await leaveHistory(target,socket,m,guard,selected.name,abandon);
+      if(participants.length>1){
+        // Recheck with the host first, before connecting anyone who may
+        // already have left since the confirmation dialog was opened.
+        const order=await verifyHistoryOrder(target,connections[0],selected);
+        guard();
+        check(order.length===participants.length&&order.every((p,i)=>p.id===participants[i].id),
+          "房间状态已变化，请重新核对成员");
+        for(const participant of participants.slice(0,-1))await connect(participant);
+      }
+      const result=await leaveHistory(target,[...connections.slice(1),connections[0]],guard,selected);
       const at=now();
       await update(id,d=>{
         const row=d.history.find(r=>r.id===target.run.id&&r.roomId===target.run.roomId);
@@ -188,8 +207,8 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         blockedRooms,blocked:blockedRooms.length,
         reviewRoom:last.reviewRoom?.runId===target.run.id?undefined:last.reviewRoom,message:result.message});
     }finally{
-      socket?.disconnect();
-      locks.delete(key);
+      for(const {socket} of connections)socket.disconnect();
+      keys.forEach(key=>locks.delete(key));
       release?.();
     }
   }
@@ -379,6 +398,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
         const party=action==="open-room"?freeRoom(input,"furnace"):null;
         if(party){
           check(party.ids.every(key=>s.members.some(m=>m.id===key)),"请选择熔炉名单中的账号");
+          check(party.ids[0]!==fighterOf(s),"固定打手不能担任房主，请调整托管账号顺序");
         }else {
           check(input.fighter&&input.fighter===fighterOf(s),"请刷新页面，确认固定打手和每队竞拍队长");
           check(input.leaveFighter===true,"请刷新页面并确认打手主动退房可能被判负或扣次");

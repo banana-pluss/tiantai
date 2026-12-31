@@ -50,7 +50,7 @@ test('durable once per lot, never chase, ignore late snapshots',async()=>{
 });
 
 function simulateRoom(scenario, members, {persist,signal=new AbortController().signal,
-    settlement={auctionActive:true},leave,checkFighter=async()=>{},finish,beforeBossAck,beforeComplete,onSync,create,join,waiting=false,allowIncomplete=false,partyOverride}={}){
+    settlement={auctionActive:true},leave,checkFighter=async()=>{},finish,beforeBossAck,beforeComplete,onSync,create,join,waiting=false,allowIncomplete=false,partyOverride,exitLobby}={}){
   const [leader,member,fighter]=members.map(m=>m.userId);
   const size=scenario==='free1'?1:scenario==='free2'?2:3;
   const owned=members.slice(0,size);
@@ -184,6 +184,10 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
     });
     s.on('game_get_rooms',p=>{
       assert.deepEqual(p,{userId:leader,forceRefresh:true});
+      if(saved.rewards||waiting&&scenario!=='wrongHost'){
+        const solo={...room,hostId:leader,currentPlayers:1,players:room.players.slice(0,1)};
+        return s.emit('game_rooms_list',{rooms:[exitLobby?exitLobby(solo):solo]});
+      }
       if(!detached){
         const listed={...room,hostId:leader,currentPlayers:1,maxPlayers:9};
         if(scenario==='wrongHost')listed.hostId=999;
@@ -293,6 +297,64 @@ test('furnace lobby, follow, fights and auction: '+scenario,async t=>{
   assert.equal(saved.rewards[1].items[0].count,150);
   assert.ok(sockets.every(s=>!s.connected));
   assert.ok(!JSON.stringify(saved).includes(sim.password));
+});
+
+test('free groups reject the saved fighter as host before starting a task',async t=>{
+  const user={id:'owner',enabled:true};
+  const data={owner:{members,fighter:'a3',revision:'x',teams:[],history:[]}};
+  const service=await furnaceService({
+    storage:{globalDoc:()=>({readDocument:async()=>data,writeDocument:async()=>assert.fail()})},
+    users:{findById:()=>user},networkForOwner:()=>({}),room:assert.fail
+  });
+  t.after(()=>service.stopAll());
+  await assert.rejects(service.operate(user,'open-room',{revision:'x',ids:['a3','a1'],roomName:'free',password:'test'}),/打手不能担任房主/);
+  assert.equal(service.view(user).active,false);
+});
+
+for(const kind of ['created','joined','changed','updated'])
+test('a fighter cannot become host before or during combat: '+kind,async()=>{
+  const sim=simulateRoom('removed',members,{
+    create(s,room){
+      if(kind==='created')room.hostId=3;
+      s.emit('game_room_created',{room});
+    },
+    join(s,room){
+      if(kind==='joined'&&room.players.length===3){
+        room.players[0].isHost=false;
+        room.players[2].isHost=true;
+      }
+      s.emit('game_room_joined',{room});
+    },
+    beforeBossAck([s]){
+      if(kind==='changed')s.emit('game_host_changed',{roomId:valid.id,newHostId:3});
+      if(kind==='updated')s.emit('game_room_updated',{room:{id:valid.id,hostId:3}});
+    }
+  });
+  await assert.rejects(sim.task,/房主/);
+  if(kind==='created'||kind==='joined')assert.deepEqual(sim.route,[]);
+  assert.deepEqual(sim.bids,[]);
+  assert.deepEqual(sim.leaves,[]);
+});
+
+for(const scenario of ['removed','free2'])test('the last host waits when another player remains: '+scenario,async t=>{
+  const sim=simulateRoom(scenario,members,{exitLobby:solo=>({...solo,currentPlayers:2,players:[...solo.players,{id:3}]})});
+  if(sim.party){
+    await t.waitFor(()=>assert.equal(sim.party.view().phase,'waiting'));
+    sim.sockets[0].emit('game_player_joined',{roomId:valid.id,player:{id:3,username:'guest',isReady:true}});
+    const p=sim.party.view();
+    sim.party.control('begin-room',{partyId:p.id,rosterVersion:p.revision,confirm:true});
+  }
+  await assert.rejects(sim.task,/未确认其他成员全部离开/);
+  assert.deepEqual(sim.leaves,[2]);
+});
+
+test('a host transfer during cleanup blocks the host even after a personal receipt',async()=>{
+  const sim=simulateRoom('removed',members,{leave(s,p,host){
+    host.emit('game_host_changed',{roomId:p.roomId,newHostId:3});
+    s.emit('game_left_room',p);
+  }});
+  await assert.rejects(sim.task,/房主/);
+  assert.deepEqual(sim.leaves,[2]);
 });
 
 for(const scenario of ['noRoomId','noPayload','peer','lobbyRoster'])
@@ -439,6 +501,8 @@ for(const [label,options,reason] of [
 for(const [label,reply] of [
   ['explicit failure',(s,p)=>s.emit('game_left_room',{...p,success:false})],
   ['failed numeric receipt',(s,p)=>s.emit('game_left_room',{...p,success:0})],
+  ['degraded receipt',(s,p)=>s.emit('game_left_room',{...p,degraded:true})],
+  ['conflicting receipt',(s,p)=>s.emit('game_left_room',{...p,playerId:3})],
   ['nested player mismatch',(s,p)=>s.emit('game_left_room',{roomId:p.roomId,player:{id:999}})],
   ['disconnect',s=>s.disconnect()],
   ['mismatched replies',(s,p)=>{

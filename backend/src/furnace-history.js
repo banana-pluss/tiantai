@@ -17,7 +17,10 @@ export function priorRooms(state,includeUnmanaged=false){
     if(!r.id||!r.roomId||r.roomClosed||r.state==="running"||!Array.isArray(r.ids))continue;
     const ids=r.bidderIndex===0?r.ids.slice(0,2):r.bidderIndex===1&&r.roomName?r.ids:[];
     const hosts=ids.map(key=>members.get(key)).filter(Boolean);
-    if(hosts.length||includeUnmanaged)records.push({run:r,hosts});
+    // The fighter may leave as a member only on an explicitly confirmed
+    // historical roster. Never use the fighter as an observer or host.
+    const participants=r.ids.map(id=>state.members.find(m=>m.id===id&&m.userId)).filter(Boolean);
+    if(hosts.length||includeUnmanaged)records.push({run:r,hosts,participants});
   }
   return records;
 }
@@ -47,8 +50,8 @@ const account=m=>m.username&&m.name!==m.username?m.name+"（"+m.username+"）":m
 const number=n=>Number.isSafeInteger(n)&&n>=0?n:undefined;
 
 // Use the same rules for the explanation and the independent pre-exit check.
-// A playing host can only abandon a solo game via the separate risk prompt.
-function inspect({run,hosts},room,members){
+// All non-hosts must be positively identified on the current room roster.
+function inspect({run,hosts,participants=[]},room,members){
   const reasons=[];
   const details={runId:run.id,roomId:run.roomId,team:run.team,name:run.roomName,
     host:"未确认",status:"未确认",players:[],reasons};
@@ -91,16 +94,25 @@ function inspect({run,hosts},room,members){
   else if(!trusted)reasons.push(!managedHost?"房主不在当前托管名单":
     !run.ids.includes(managedHost.id)?"房主不在原托管队伍":
     run.bidderIndex===0||run.bidderIndex===1&&run.roomName?"房主为当前或历史固定打手，禁止重连":"缺少原房主记录");
-  if(current!==1)reasons.push(current==null?"大厅未确认人数":"房内有 "+current+" 人，须只剩房主");
-  if(people.length&&(people.length!==current||hostPlayer==null||hostPlayer?.isHost===false))
+  const occupants=new Set(people.map(p=>String(playerId(p))));
+  if(!current)reasons.push("大厅未确认人数");
+  else if(current>1&&people.length!==current)reasons.push("房内有 "+current+" 人，大厅未提供完整名单，不能只退房主");
+  if(people.length&&(people.length!==current||occupants.size!==current||hostPlayer==null||hostPlayer?.isHost===false||
+    people.some(p=>p?.isHost&&!same(playerId(p),room.hostId)||
+      p?.id!=null&&p?.userId!=null&&!same(p.id,p.userId))))
     reasons.push("大厅名单与房主或人数不符");
   if(room.players!=null&&!Array.isArray(room.players))reasons.push("大厅成员名单格式未确认");
   if(room.currentSpectators>0)reasons.push("仍有 "+room.currentSpectators+" 人观战");
-  const solo=trusted&&!reasons.length;
+  const others=participants.filter(m=>m.id!==trusted?.id&&occupants.has(String(m.userId))).reverse();
+  if(current>1&&people.length===current&&(others.length!==current-1||
+      new Set(others.map(m=>String(m.userId))).size!==others.length))
+    reasons.push("有非原队托管成员或身份未确认，请由其先在官网退房");
+  const eligible=trusted&&!reasons.length;
   if(room.status!=="waiting")reasons.push(room.status==="playing"?"游戏已开始，不能按等待房解散":status+"，不是等待房");
-  if(solo&&(room.status==="waiting"||room.status==="playing")){
+  if(eligible&&(room.status==="waiting"||room.status==="playing")){
     details.memberId=trusted.id;
     details.canAbandon=room.status==="playing";
+    details.exitOrder=[...others,trusted].map(m=>({id:m.id,name:account(m)}));
   }
   return details;
 }
@@ -166,20 +178,46 @@ export async function scanHistory(records,socket,member,members){
   return {rooms,blocked:blockedRooms.length,blockedRooms,missing,unmatched,reviewRoom};
 }
 
-export async function leaveHistory(record,socket,member,guard,expectedName,abandon=false){
-  const {roomId}=record.run;
+export async function verifyHistoryOrder(record,{socket,member},selected){
   const list=await requestRooms(socket,member);
-  const live=roomsById(list).get(String(roomId));
-  const verified=inspect(record,live,record.hosts);
-  if(verified.memberId!==member.id||verified.canAbandon!==abandon||live.name!==expectedName)
-    throw Error("房名、房主、人数或房间状态已变化，未执行退房");
-  guard();
-  if(await leaveMember(socket,member,roomId))return {roomClosed:true,message:"原房间已解散"};
+  const live=roomsById(list).get(String(record.run.roomId));
+  const verified=inspect(record,live,record.participants);
+  if(verified.memberId!==selected.memberId||verified.canAbandon!==selected.canAbandon||
+    live.name!==selected.name)throw Error("房名、房主、人数或房间状态已变化，未执行退房");
+  return verified.exitOrder;
+}
+
+export async function leaveHistory(record,connections,guard,selected){
+  const {roomId}=record.run;
+  const departed=[];
+  for(const [i,{socket,member}] of connections.entries()){
+    try{
+      const remaining=connections.slice(i);
+      for(let attempt=0;;attempt++){
+        guard();
+        const order=await verifyHistoryOrder(record,connections[i],selected);
+        if(order.length===remaining.length&&order.every((p,j)=>p.id===remaining[j].member.id))break;
+        // Only retry a stale pre-exit roster, never repeat a leave request.
+        if(!i||attempt>=3||order.length!==remaining.length+1||
+           !order.every((p,j)=>p.id===connections[i-1+j].member.id))
+          throw Error("房名、房主、人数或房间状态已变化，未继续退房");
+        await sleep(500);
+      }
+      guard();
+      if(await leaveMember(socket,member,roomId))return {roomClosed:true,message:"官网已确认原房间已解散"};
+      departed.push(member.name);
+    }catch(e){
+      if(!departed.length)throw e;
+      throw Error(departed.join("、")+" 已退房，停止后续操作，请重新核对。"+e.message);
+    }
+  }
+  const {socket,member}=connections.at(-1);
+  const prefix=connections.length>1?"全体成员已按顺序退房":"房主已退房";
   // A personal receipt can precede removal from the lobby list.
   await sleep(1500);
   if(socket.connected){
     const after=await requestRooms(socket,member).catch(()=>null);
-    if(after&&!roomsById(after).has(String(roomId)))return {message:"房主已退房，大厅已无此房间"};
+    if(after&&!roomsById(after).has(String(roomId)))return {message:prefix+"，大厅已无此房间"};
   }
-  return {message:"房主已退房，房间关闭未确认，请重新核对"};
+  return {message:prefix+"，房间关闭未确认，请重新核对"};
 }
