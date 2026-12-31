@@ -239,9 +239,9 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
     });
     return s;
   }
-  const task=runFurnace({members:owned,connect,party,checkFighter,recheck:async()=>assert.equal(owned.length,size),save:async p=>{
+  const task=runFurnace({members:owned,connect,party,checkFighter,recheck:async()=>assert.equal(owned.length,size),save:async (p,key)=>{
     Object.assign(saved,p);
-    await persist?.(p);
+    await persist?.(p,key);
   },signal,now:()=>clock,delay:async ms=>{clock+=ms;await tick();}});
   return {task,party,owned,size,bidder,sockets,route,bids,saved,leaves,fighterExits,
     get password(){return password;},get detached(){return detached;},
@@ -515,6 +515,16 @@ for(const outcome of ['occupied','timeout','changed'])test('only clean up a veri
   if(outcome!=='timeout')assert.match(row.stage,/n2.*加入熔炉房间.*已在其他房间/);
   assert.deepEqual(rooms[0].leaves,outcome==='occupied'?[1]:[]);
   assert.deepEqual(rooms[0].fighterExits,[]);
+  const request={runId:row.id,roomId:row.roomId};
+  assert.ok(!JSON.stringify(service.view(user)).includes(rooms[0].password));
+  assert.equal(row.hasRoomPassword,outcome!=='occupied');
+  if(outcome==='occupied')await assert.rejects(service.operate(user,'room-password',request),/没有可查看/);
+  else{
+    assert.deepEqual(row.joinedIds,['a1']);
+    assert.deepEqual(await service.operate(user,'room-password',request),{roomPassword:rooms[0].password});
+    await assert.rejects(service.operate({id:'other'},'room-password',request),/没有可查看/);
+    await assert.rejects(service.operate(user,'room-password',{...request,roomId:'other'}),/没有可查看/);
+  }
 });
 
 for(const remaining of [0,null])test('do not move or bid after fighter exit if quota is '+remaining,async t=>{

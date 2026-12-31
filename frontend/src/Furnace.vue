@@ -9,8 +9,10 @@ import {furnaceTotals,type FurnaceRun as Run} from './furnaceTotals'
 
 type Member={id:string;name:string;username:string;linked?:boolean;entry?:{reason:string;level?:number;remaining?:number;limit?:number;at:number}}
 type Team={name:string;members:string[]}
-type OldRoom={runId:string;roomId:string;memberId:string;team:string;name:string;host:string;maxPlayers?:number}
-type RoomCheck={at:number;rooms:OldRoom[];blocked:number;message?:string;error?:string;reviewRoom?:{runId:string;message:string}}
+type OldRoom={runId?:string;roomId:string;memberId?:string;team?:string;name?:string;host:string;maxPlayers?:number
+ currentPlayers?:number;status:string;players:string[];rosterSource?:string;spectators?:number;reasons:string[];canAbandon?:boolean}
+type RoomCheck={at:number;rooms:OldRoom[];blocked:number;blockedRooms?:OldRoom[];missing?:OldRoom[];unmatched?:OldRoom[]
+ message?:string;error?:string;reviewRoom?:{runId:string;message:string}}
 const roomNames:Record<string,string>={R1:'左门',R6:'右门',R8:'阿戈隆'}
 type View={party?:Party;choices?:{id:string;name:string;username:string}[];members:Member[];fighter:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean;roomCheck?:RoomCheck;checking?:boolean}
 const data=ref<View>({members:[],teams:[],fighter:'',revision:'',active:false,review:false,history:[],refreshing:false,mysql:false})
@@ -21,7 +23,36 @@ const teams=ref<Team[]>([]),fighter=ref(''),revision=ref(''),dirty=ref(false)
 const latest=computed(()=>data.value.history[0])
 const locked=computed(()=>preview.value||busy.value||data.value.active||data.value.review||!!data.value.checking)
 const canCheck=computed(()=>!preview.value&&!busy.value&&!data.value.active&&!data.value.refreshing&&!data.value.checking&&!dirty.value)
-const hasHistory=computed(()=>data.value.history.some(r=>r.roomId&&!r.roomClosed))
+const hasHistory=computed(()=>data.value.history.some(r=>(r.roomId||r.roomName)&&!r.roomClosed))
+const runs=computed(()=>new Map(data.value.history.map(r=>[r.id,r])))
+const missing=computed(()=>(data.value.roomCheck?.missing??[]).map(r=>({r,run:r.runId?runs.value.get(r.runId):undefined})))
+const roomList=computed(()=>{
+ const check=data.value.roomCheck
+ return [...check?.rooms??[],...check?.blockedRooms??[],...check?.unmatched??[]].map(r=>{
+  const run=r.runId?runs.value.get(r.runId):undefined
+  const original=run?.names.map((n,i)=>{
+   const m=data.value.members.find(x=>x.id===run.ids?.[i])
+   const role=run.bidderIndex===0?['队长','队员','打手'][i]:''
+   const login=m?.username&&m.username!==n?'（'+m.username+'）':''
+   return (role?role+' ':'')+n+login
+  })
+  const joined=run?.names.filter((_,i)=>run.joinedIds?.includes(run.ids?.[i]??''))
+  return {r,run,original:original?.join('、'),joined:joined?.join('、')}
+ })
+})
+const secret=ref<{name:string;password:string}>()
+async function showPassword(run:Run){
+ if(preview.value||!run.hasRoomPassword)return
+ try{
+  const result=await request<{roomPassword:string}>('furnace',{action:'room-password',runId:run.id,roomId:run.roomId})
+  if(!disposed&&result.roomPassword)secret.value={name:run.roomName||String(run.roomId),password:result.roomPassword}
+ }catch(e){ElMessage.error(message(e))}
+}
+async function copyPassword(){
+ if(!secret.value)return
+ try{await navigator.clipboard.writeText(secret.value.password);ElMessage.success('已复制房间密码')}
+ catch{ElMessage.warning('浏览器不允许复制，请选中密码手动复制')}
+}
 const checking=ref(false)
 const eligible=computed(()=>data.value.members.filter(m=>m.entry&&!m.entry.reason).length)
 const members=computed(()=>data.value.members.filter(m=>m.id!==fighter.value))
@@ -108,8 +139,11 @@ function start(index?:number){
  void confirm('start',scope+'。固定打手「'+name(data.value.fighter)+'」入图跟随后将主动退房，官网可能判负或扣次，无法撤销。确认退房、两人红队和打手次数后才开打。通关会消耗官网次数。队长对每件无人出价的拍品只出价 1 经验，不追价。',{bid:true,leaveFighter:true,fighter:data.value.fighter,index,revision:revision.value})
 }
 function leaveOldRoom(r:OldRoom){
- void confirm('leave-old-room','确认让「'+r.host+'」退出「'+r.name+'」？仅在这间房仍是单人等待房、房主未变化时执行。待核对记录仍需单独归档。',
-   {runId:r.runId,roomId:r.roomId,memberId:r.memberId,confirm:true})
+ const target='「'+r.host+'」退出「'+r.name+'」（'+r.roomId+'）'
+ const input={runId:r.runId,roomId:r.roomId,memberId:r.memberId,confirm:true}
+ if(r.canAbandon){
+  void confirm('abandon-old-room','游戏已经开始。确认让'+target+'？主动退出可能丢失进度、判负或扣除次数，无法撤销。仅在官网仍显示单人游戏且房主未变时执行。',{...input,acceptLoss:true})
+ }else void confirm('leave-old-room','确认让'+target+'？仅在这间房仍是单人等待房、房主未变化时执行。待核对记录仍需单独归档。',input)
 }
 </script>
 <template>
@@ -132,17 +166,39 @@ function leaveOldRoom(r:OldRoom){
    <b>历史房间</b>
    <el-button :disabled="!canCheck" :loading="checking||data.checking" @click="checkRooms">核对历史房间</el-button>
   </header>
-  <p>仅核对本账号有记录的熔炉房间。托管房主独自在密码房等候时，可逐间确认退房。</p>
+  <p>按官网大厅快照核对。托管房主独自在房时可直接退房，无需输入房间密码。原队伍只供对照。</p>
   <template v-if="data.roomCheck">
    <p v-if="data.roomCheck.error">{{data.roomCheck.error}}</p>
-   <p v-else>上次核对 {{format(data.roomCheck.at)}} · 可退房 {{data.roomCheck.rooms.length}} 间
-    <span v-if="data.roomCheck.blocked"> · {{data.roomCheck.blocked}} 间不满足退房条件，请在官网查看</span>
+   <p v-else>上次核对 {{format(data.roomCheck.at)}} · 可退出的等待房 {{data.roomCheck.rooms.length}} 间
+    <span v-if="data.roomCheck.blocked"> · {{data.roomCheck.blocked}} 间不能按等待房解散</span>
+    <span v-if="data.roomCheck.unmatched?.length"> · {{data.roomCheck.unmatched.length}} 间未匹配历史房号</span>
    </p>
    <p v-if="data.roomCheck.message">{{data.roomCheck.message}}</p>
-   <div v-for="r in data.roomCheck.rooms" :key="r.runId" class="bar">
-    <b>{{r.name}}</b> {{r.team}} · 房主 {{r.host}} <span v-if="r.maxPlayers">· 1/{{r.maxPlayers}} 人</span> · {{r.roomId}}
-    <el-button type="danger" plain :disabled="!canCheck" @click="leaveOldRoom(r)">退出此房间</el-button>
+   <div class="room-list">
+    <article v-for="{r,run,original,joined} in roomList" :key="r.runId||r.roomId">
+     <header><b>{{r.name||'房名未确认'}}</b>
+      <el-tag :type="r.reasons.length?'warning':'success'">{{r.status}} · {{r.currentPlayers??'?'}}/{{r.maxPlayers??'?'}} 人</el-tag>
+     </header>
+     <p>房号 <code>{{r.roomId}}</code> <span v-if="r.spectators"> · {{r.spectators}} 人观战</span></p>
+     <div>房主 · {{r.host}}</div>
+     <div>房内角色 · {{r.players.join('、')||'未确认'}} <span v-if="r.rosterSource">（{{r.rosterSource}}）</span></div>
+     <p v-if="run">{{run.team}} · {{format(run.at)}} · 原队伍 {{original}}</p>
+     <p v-if="joined">曾确认入房 · {{joined}}{{run?.fighterExitConfirmed?' · 打手已确认退出':''}}</p>
+     <p v-if="r.reasons.length" class="blocked">无法解散 · {{r.reasons.join('；')}}</p>
+     <p v-else>单人等待房，可由房主退出。</p>
+     <div class="bar">
+      <el-button v-if="run?.hasRoomPassword" plain @click="showPassword(run)">查看房间密码</el-button>
+      <small v-else>{{run?.bidderIndex===1?'自由组队密码由建房人设置，天台未保存':'未保存房间密码，无法找回'}}</small>
+      <el-button v-if="r.memberId" type="danger" plain :disabled="!canCheck" @click="leaveOldRoom(r)">{{r.canAbandon?'退出游戏（可能扣次）':'退出此房间'}}</el-button>
+     </div>
+    </article>
    </div>
+   <details v-if="missing.length">
+    <summary>大厅未列出 {{missing.length}} 间，无法确认是否已解散</summary>
+    <p v-for="{r,run} in missing" :key="r.runId">{{r.team}} · {{r.name||'原房间'}} · {{r.roomId}} · 原队伍 {{run?.names.join('、')}}
+     <el-button v-if="run?.hasRoomPassword" text @click="showPassword(run)">查看房间密码</el-button>
+    </p>
+   </details>
   </template>
  </div>
  <div v-if="data.active||data.review" class="live">
@@ -201,6 +257,7 @@ function leaveOldRoom(r:OldRoom){
   </div>
   <h3>运行记录</h3>
   <div v-for="r in data.history" :key="r.id" class="line"><b>{{r.team}} · {{r.stage}}</b>
+   <el-button v-if="!preview&&r.hasRoomPassword" text type="primary" @click="showPassword(r)">查看房间密码</el-button>
    <p v-if="r.roomName">{{r.roomName}}<template v-if="r.requestedCapacity"> · 申请 {{r.requestedCapacity}} 人房 · 官网上限 {{r.roomCapacity==null?'未确认':r.roomCapacity+' 人'}}</template></p>
    <p>{{format(r.at)}} · 房间 {{r.roomId||'—'}} · <template v-if="r.bidderIndex===0">队长 {{r.names[0]}} · 队员 {{r.names[1]}} · 打手 {{r.names[2]}}{{r.fighterRewarded?'（结算包含打手奖励）':r.fighterExitConfirmed?'（已确认两人红队）':r.fighterDetached?'（仅确认本地断开）':''}}</template><template v-else>{{r.names.join(' / ')}}</template> {{r.state==='archived'?' · 已归档':''}}</p>
    <p v-if="r.fighterRedStatus">打手退房 · {{r.fighterExitSource||'未收到确认'}}　红队 · {{r.fighterRedStatus}}</p>
@@ -247,6 +304,12 @@ function leaveOldRoom(r:OldRoom){
    </div>
   </template>
  </div>
+ <el-dialog :model-value="!!secret" title="自动房密码" width="min(420px,92vw)" destroy-on-close @close="secret=undefined">
+  <template v-if="secret"><p>{{secret.name}}</p>
+   <div class="bar"><code class="room-key">{{secret.password}}</code><el-button @click="copyPassword">复制密码</el-button></div>
+   <p>仅用于此房间。游戏中的房间可能不允许重新加入。</p>
+  </template>
+ </el-dialog>
  <el-dialog v-model="dialog" title="录入熔炉账号" width="min(440px,92vw)" @closed="form.password=''">
   <form class="stack" @submit.prevent="call('add',form)">
    <el-input v-model="form.name" placeholder="备注（可选）" maxlength="40"/>
@@ -269,6 +332,13 @@ small,p{display:block;color:var(--muted,#75819a);line-height:1.65;margin:3px 0}
 .metrics>div,.live{background:var(--surface-2,#f7f8fc)}
 strong{font-size:20px}
 .live{border-left:4px solid #ed9244}
+.room-list{max-height:540px;overflow:auto;margin-top:8px}
+article,details{border-top:1px solid var(--line,#e6e8f1);padding:12px 0;line-height:1.65}
+article .bar{margin-top:8px}
+article .blocked{color:var(--el-color-danger);font-weight:500}
+summary{cursor:pointer}
+code{user-select:all}
+.room-key{font-size:19px;letter-spacing:1px}
 nav{border-bottom:1px solid var(--line,#e6e8f1);padding-bottom:0}
 nav button{width:auto;margin:0;border-radius:0;font:inherit;cursor:pointer;background:none;border:none;color:inherit;padding:10px 12px;border-bottom:3px solid transparent}
 nav .chosen{color:var(--primary,#6957db);border-color:currentColor;font-weight:650}

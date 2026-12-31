@@ -3,18 +3,21 @@ import {accepted,leaveMember} from "./furnace-exit.js";
 
 // A matching display name is not evidence of ownership. Only persisted
 // lobby IDs and the original roster of this panel user can qualify.
-export function priorRooms(state){
+export function observers(state){
   const excluded=new Set([state.fighter??state.captain]);
   for(const r of state.history){
     if(r.bidderIndex===0)excluded.add(r.ids?.[2]);
   }
-  const members=new Map(state.members.filter(m=>m.userId&&!excluded.has(m.id)).map(m=>[m.id,m]));
+  return state.members.filter(m=>m.userId&&!excluded.has(m.id));
+}
+export function priorRooms(state,includeUnmanaged=false){
+  const members=new Map(observers(state).map(m=>[m.id,m]));
   const records=[];
   for(const r of state.history){
     if(!r.id||!r.roomId||r.roomClosed||r.state==="running"||!Array.isArray(r.ids))continue;
     const ids=r.bidderIndex===0?r.ids.slice(0,2):r.bidderIndex===1&&r.roomName?r.ids:[];
     const hosts=ids.map(key=>members.get(key)).filter(Boolean);
-    if(hosts.length)records.push({run:r,hosts});
+    if(hosts.length||includeUnmanaged)records.push({run:r,hosts});
   }
   return records;
 }
@@ -37,14 +40,69 @@ export function requestRooms(socket,member){
   });
 }
 
-function eligibleHost({run,hosts},room){
-  const difficulty=room?.furnaceDifficulty??room?.difficulty;
-  if(!room||String(room.id)!==String(run.roomId)||room.gameType!=="lost_furnace"||room.status!=="waiting"||
-    room.currentPlayers!==1||room.hasPassword!==true||room.furnaceMode!=="challenge"||
-    room.furnacePractice||room.practice||room.furnaceAssistMode||room.assistMode||room.currentSpectators>0||
-    (difficulty!=null&&difficulty!=="hard")||
-    (run.roomName?room.name!==run.roomName:!/^天台熔炉-\d{6}$/.test(room.name)))return;
-  return hosts.find(m=>String(m.userId)===String(room.hostId));
+const same=(a,b)=>a!=null&&b!=null&&String(a)===String(b);
+const playerId=p=>typeof p==="object"?p?.id??p?.userId:p;
+const label=value=>typeof value==="string"?value.trim().slice(0,60):"";
+const account=m=>m.username&&m.name!==m.username?m.name+"（"+m.username+"）":m.name;
+const number=n=>Number.isSafeInteger(n)&&n>=0?n:undefined;
+
+// Use the same rules for the explanation and the independent pre-exit check.
+// A playing host can only abandon a solo game via the separate risk prompt.
+function inspect({run,hosts},room,members){
+  const reasons=[];
+  const details={runId:run.id,roomId:run.roomId,team:run.team,name:run.roomName,
+    host:"未确认",status:"未确认",players:[],reasons};
+  if(!room){
+    reasons.push(room===null?"大厅返回重复房号，无法确认房间身份":"大厅未列出此房，无法确认是否已解散");
+    return details;
+  }
+  const people=Array.isArray(room.players)?room.players:[];
+  const trusted=hosts.find(m=>same(m.userId,room.hostId));
+  const find=id=>members.find(m=>same(m.userId,id));
+  const managedHost=find(room.hostId);
+  const display=(id,p)=>{
+    const m=find(id);
+    return m?account(m):label(p?.nickname)||label(p?.username)||label(p?.name)||
+      (typeof id==="string"||typeof id==="number"?"角色 ID "+String(id).slice(0,64):"未知角色");
+  };
+  const hostPlayer=people.find(p=>same(playerId(p),room.hostId));
+  const host=room.hostId==null?label(room.hostName)||"未确认":
+    display(room.hostId,hostPlayer??{name:room.hostName??room.hostUsername});
+  const current=number(room.currentPlayers);
+  const status=room.status==="waiting"?"等待中":room.status==="playing"?"游戏中":
+    room.status==="finished"?"已结束":"状态未确认";
+  Object.assign(details,{name:label(room.name)||run.roomName,host,status,currentPlayers:current,
+    maxPlayers:number(room.maxPlayers),spectators:number(room.currentSpectators)});
+  if(people.length){
+    details.players=people.slice(0,9).map(p=>display(playerId(p),p));
+    details.rosterSource=people.length===current?"大厅名单":"大厅名单与人数不一致";
+  }else if(current===1&&room.hostId!=null){
+    details.players=[host];
+    details.rosterSource="按人数和房主推断，大厅未返回名单";
+  }else details.rosterSource="大厅未返回名单";
+  if(!same(room.id,run.roomId))reasons.push("房号与记录不符");
+  if(run.roomName?room.name!==run.roomName:!/^天台熔炉-\d{6}$/.test(room.name))reasons.push("房名与原记录不符或未确认");
+  if(room.gameType!=="lost_furnace")reasons.push("未确认是失落熔炉");
+  if(room.hasPassword!==true)reasons.push("未确认密码保护");
+  if(room.furnaceMode!=="challenge"||room.furnacePractice||room.practice||room.furnaceAssistMode||room.assistMode)
+    reasons.push("非普通挑战或挑战模式未确认");
+  if((room.furnaceDifficulty??room.difficulty??"hard")!=="hard")reasons.push("非困难难度");
+  if(room.hostId==null)reasons.push("大厅未返回房主 ID");
+  else if(!trusted)reasons.push(!managedHost?"房主不在当前托管名单":
+    !run.ids.includes(managedHost.id)?"房主不在原托管队伍":
+    run.bidderIndex===0||run.bidderIndex===1&&run.roomName?"房主为当前或历史固定打手，禁止重连":"缺少原房主记录");
+  if(current!==1)reasons.push(current==null?"大厅未确认人数":"房内有 "+current+" 人，须只剩房主");
+  if(people.length&&(people.length!==current||hostPlayer==null||hostPlayer?.isHost===false))
+    reasons.push("大厅名单与房主或人数不符");
+  if(room.players!=null&&!Array.isArray(room.players))reasons.push("大厅成员名单格式未确认");
+  if(room.currentSpectators>0)reasons.push("仍有 "+room.currentSpectators+" 人观战");
+  const solo=trusted&&!reasons.length;
+  if(room.status!=="waiting")reasons.push(room.status==="playing"?"游戏已开始，不能按等待房解散":status+"，不是等待房");
+  if(solo&&(room.status==="waiting"||room.status==="playing")){
+    details.memberId=trusted.id;
+    details.canAbandon=room.status==="playing";
+  }
+  return details;
 }
 
 function roomsById(list){
@@ -74,7 +132,7 @@ export function roomSnapshot(list,roomId,roomName){
   return {row,message:roomName+" · "+status+" · 大厅显示 "+row.currentPlayers+cap+" 人"};
 }
 
-export async function scanHistory(records,socket,member){
+export async function scanHistory(records,socket,member,members){
   const list=await requestRooms(socket,member);
   const live=roomsById(list);
   const rooms=[];
@@ -86,24 +144,34 @@ export async function scanHistory(records,socket,member){
     const host=hosts.find(m=>row?.hostId!=null&&String(m.userId)===String(row.hostId));
     reviewRoom={runId:run.id,message:message+(host?" · 房主 "+host.name:"")};
   }
-  let blocked=0;
+  const blockedRooms=[],missing=[];
   for(const record of records){
-    const {id:runId,roomId,team}=record.run;
-    if(!live.has(String(roomId)))continue;
-    const room=live.get(String(roomId));
-    const host=eligibleHost(record,room);
-    if(!host){blocked++;continue;}
-    rooms.push({runId,roomId,team,name:room.name,memberId:host.id,host:host.name,
-      maxPlayers:Number.isSafeInteger(room.maxPlayers)?room.maxPlayers:undefined});
+    const room=live.get(String(record.run.roomId));
+    const details=inspect(record,room,members);
+    if(room===undefined)missing.push(details);
+    else if(details.reasons.length)blockedRooms.push(details);
+    else rooms.push(details);
   }
-  return {rooms,blocked,reviewRoom};
+  // Failed creation acknowledgements can leave rooms with no saved ID. Only
+  // show a hint for a matching managed host. Never offer an exit by prefix.
+  const known=new Set(records.map(r=>String(r.run.roomId)));
+  const unmatched=[];
+  for(const [id,row] of live){
+    if(!row||known.has(id)||row.gameType!=="lost_furnace"||!/^天台熔炉-\d{6}$/.test(row.name)||
+      !members.some(m=>same(m.userId,row.hostId)))continue;
+    const hint=inspect({run:{roomId:row.id,ids:[]},hosts:[]},row,members);
+    hint.reasons=["托管账号为房主，但没有对应的历史房号，不能仅凭房名退房"];
+    unmatched.push(hint);
+  }
+  return {rooms,blocked:blockedRooms.length,blockedRooms,missing,unmatched,reviewRoom};
 }
 
-export async function leaveHistory(record,socket,member,guard,expectedName){
+export async function leaveHistory(record,socket,member,guard,expectedName,abandon=false){
   const {roomId}=record.run;
   const list=await requestRooms(socket,member);
   const live=roomsById(list).get(String(roomId));
-  if(eligibleHost(record,live)?.id!==member.id||live.name!==expectedName)
+  const verified=inspect(record,live,record.hosts);
+  if(verified.memberId!==member.id||verified.canAbandon!==abandon||live.name!==expectedName)
     throw Error("房名、房主、人数或房间状态已变化，未执行退房");
   guard();
   if(await leaveMember(socket,member,roomId))return {roomClosed:true,message:"原房间已解散"};

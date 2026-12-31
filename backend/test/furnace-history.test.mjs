@@ -12,9 +12,9 @@ const room={id:'room1',hostId:2,currentPlayers:1,gameType:'lost_furnace',hasPass
 const check={revision:'v'};
 const leave={...check,confirm:true,memberId:'u2',roomId:room.id,runId:run.id};
 
-async function fixture(t,{history=[run],fighter='u3'}={}){
-  const state={revision:'v',history,teams:[],members:roster,fighter};
-  let data=structuredClone({owner:state,other:{...state,history:[{...run,id:'other',roomId:'otherRoom'}]}});
+async function fixture(t,{history=[run],fighter='u3',roomKeys,members=roster}={}){
+  const state={revision:'v',history,teams:[],members,fighter};
+  let data=structuredClone({owner:{...state,roomKeys},other:{...state,history:[{...run,id:'other',roomId:'otherRoom'}]}});
   const recordings={connections:[],leaves:[],reads:[],disconnected:[],list:[room],reply:'game_room_disbanded'};
   function socketFactory(){
     const s=new EventEmitter();
@@ -185,4 +185,83 @@ test('numeric lobby IDs can be matched to stored strings with a second independe
   assert.equal((await scan()).roomCheck.rooms.length,1);
   await cleanup({...leave,roomId:'12345'});
   assert.deepEqual(recordings.leaves,[{roomId:'12345',userId:2}]);
+});
+
+test('list blocked, missing and unlinked rooms separately with scoped account names and specific reasons',async t=>{
+  const members=roster.map(m=>({...m,username:'login'+m.userId}));
+  const history=[run,{...run,id:'absent',roomId:'gone'},{...run,id:'second',roomId:'busy'}];
+  const {scan,recordings}=await fixture(t,{history,members});
+  recordings.list=[{...room,status:'playing',maxPlayers:9},
+    {...room,id:'busy',maxPlayers:3,currentPlayers:2,players:[{id:2},{userId:1,token:'private'}],currentSpectators:1},
+    {...room,id:'unlinked'},{...room,id:'foreign',hostId:987}];
+  const {roomCheck:c}=await scan();
+  assert.equal(c.rooms.length,0);
+  assert.equal(c.blocked,2);
+  const [playing,busy]=c.blockedRooms;
+  assert.deepEqual([playing.host,playing.status,playing.currentPlayers,playing.maxPlayers],
+    ['player2（login2）','游戏中',1,9]);
+  assert.match(playing.reasons.join(),/游戏已开始/);
+  assert.match(playing.rosterSource,/推断/);
+  assert.deepEqual(busy.players,['player2（login2）','player1（login1）']);
+  assert.match(busy.reasons.join(),/2 人.*1 人观战/);
+  assert.equal(busy.memberId,undefined);
+  assert.deepEqual(c.missing.map(d=>d.roomId),['gone']);
+  assert.deepEqual(c.unmatched.map(d=>d.roomId),['unlinked']);
+  assert.equal(c.unmatched[0].memberId,undefined);
+  assert.ok(!JSON.stringify(c).includes('private'));
+  assert.deepEqual(recordings.leaves,[]);
+});
+
+test('explain all blocking conditions without authorizing an exit or inventing a roster',async t=>{
+  const {scan,recordings}=await fixture(t);
+  for(const [change,reason] of [[{hostId:3},/打手/],[{hostId:4},/原托管队伍/],[{hostId:999},/托管名单/],
+    [{hostId:null},/房主 ID/],[{players:[{id:1}]},/名单与房主/],[{currentPlayers:undefined},/人数/],
+    [{status:'unknown'},/状态未确认/],[{hasPassword:false},/密码保护/],[{name:'other'},/房名/],
+    [{difficulty:'easy'},/难度/],[{gameType:'raid'},/失落熔炉/],[{furnaceAssistMode:true},/挑战模式/]]){
+    recordings.list=[{...room,...change}];
+    const [row]=(await scan()).roomCheck.blockedRooms;
+    assert.match(row.reasons.join(),reason);
+    assert.equal(row.memberId,undefined);
+  }
+  recordings.list=[room,room];
+  assert.match((await scan()).roomCheck.blockedRooms[0].reasons.join(),/重复/);
+  recordings.list=[{...room,currentPlayers:2}];
+  assert.deepEqual((await scan()).roomCheck.blockedRooms[0].players,[]);
+});
+
+test('an old solo game needs a separate loss confirmation and a fresh check of the exact game',async t=>{
+  const {scan,cleanup,recordings,service}=await fixture(t);
+  const playing={...room,status:'playing'};
+  const abandon=(data={})=>service.operate(user,'abandon-old-room',{...leave,acceptLoss:true,...data});
+  recordings.list=[playing];
+  await scan();
+  await assert.rejects(cleanup(),/先核对/);
+  await scan();
+  await assert.rejects(abandon({acceptLoss:false}),/判负/);
+  await scan();
+  await assert.rejects(abandon({memberId:'u3'}),/核对/);
+  for(const change of [{status:'waiting'},{hostId:1},{currentPlayers:2},{players:[{id:1}]},{currentSpectators:1}]){
+    recordings.list=[playing];
+    await scan();
+    recordings.list=[{...playing,...change}];
+    await assert.rejects(abandon(),/状态已变化/);
+  }
+  assert.deepEqual(recordings.leaves,[]);
+  recordings.list=[playing];
+  await scan();
+  const after=await abandon();
+  assert.equal(after.roomCheck.blocked,0);
+  assert.equal(after.history[0].roomClosed,true);
+  assert.deepEqual(recordings.leaves,[{roomId:room.id,userId:2}]);
+});
+
+test('generated password survives a restart for its owner only and is removed after cleanup',async t=>{
+  const roomKeys={event:{roomId:room.id,password:'generated-key'}};
+  const {service,scan,cleanup}=await fixture(t,{roomKeys});
+  const request={runId:run.id,roomId:room.id};
+  assert.equal((await scan()).history[0].hasRoomPassword,true);
+  assert.ok(!JSON.stringify(service.view(user)).includes('generated-key'));
+  assert.deepEqual(await service.operate(user,'room-password',request),{roomPassword:'generated-key'});
+  await cleanup();
+  await assert.rejects(service.operate(user,'room-password',request),/没有可查看/);
 });

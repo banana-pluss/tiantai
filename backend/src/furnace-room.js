@@ -325,7 +325,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
       roomName,gameType:"lost_furnace",betAmount:0,
       maxPlayers:roomCapacity,difficulty:"hard",furnaceMode:"challenge",roomPassword:password});
     await waitFor(()=>room,"建房结果未确认");
-    await save({stage:"校验密码房和队员",roomId:room.id});
+    await save({stage:"校验密码房和队员",roomId:room.id},party?undefined:password);
     pendingCreation=false;
     checkMode(room);
     if(!party)checkRoom(room,[leader]);
@@ -341,7 +341,8 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
         checkingCapacity=row.currentPlayers===1&&!(row.currentSpectators>0);
       }
     }
-    await save({roomCapacity:Number.isSafeInteger(Number(capacity))&&capacity!=null?Number(capacity):null});
+    await save({roomCapacity:Number.isSafeInteger(Number(capacity))&&capacity!=null?Number(capacity):null,
+      ...(!party?{joinedIds:[leader.id]}:{})});
     checkCapacity(capacity);
     if(room.maxPlayers!=null)checkCapacity(room.maxPlayers);
     checkingCapacity=false;
@@ -361,7 +362,11 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
       pendingJoin=i;
       emit(i,"game_join_room",{userId:m.userId,username:m.username,experience:m.experience,roomPassword:password});
       await waitFor(()=>joined,"队员入房未确认");
-      if(!party)checkRoom(room,members.slice(0,i+1));
+      if(!party){
+        const joinedMembers=members.slice(0,i+1);
+        checkRoom(room,joinedMembers);
+        await save({joinedIds:joinedMembers.map(m=>m.id)});
+      }
     }
     if(party){
       checkMode(room);
@@ -558,7 +563,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
         // for review even if we cannot safely confirm that the host may leave.
         const deadline=now()+5000;
         while(!room&&sockets[0].connected&&now()<deadline)await delay(100);
-        if(room)await save({roomId:room.id});
+        if(room)await save({roomId:room.id},party?undefined:password);
         else if(rejectedCreate&&sockets[0].connected)await save({creating:false});
       }
       // A refused fixed-team join used to strand the host in a password room.

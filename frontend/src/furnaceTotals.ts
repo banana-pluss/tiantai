@@ -2,7 +2,7 @@ type Item={name:string;count:number|null}
 type Lot={lotId:string;item:string;quantity:number|null;at:number;bidder:string;requestedAt?:number;reserved?:boolean
  winner?:string;price?:number;won?:boolean;status:string;dividends?:{name:string;amount:number;memberIndex?:number}[]}
 export type FurnaceRun={bidderIndex?:number;fighterDetached?:boolean;fighterExitConfirmed?:boolean;fighterRewarded?:boolean
- requestedCapacity?:number;roomCapacity?:number|null
+ requestedCapacity?:number;roomCapacity?:number|null;hasRoomPassword?:boolean;joinedIds?:string[]
  fighterExitSource?:string;fighterRedStatus?:string;fighterLobbyStatus?:string;roomName?:string
  roomClosed?:boolean;cleanup?:{at:number;message:string};fighterLeaveRequested?:boolean;fighterRemainingOnExit?:number|null
  fighterRemainingBefore?:number;fighterRemainingAfter?:number|null;battleRosters?:Record<string,string[]>

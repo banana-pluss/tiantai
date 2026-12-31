@@ -6,7 +6,7 @@ import {readGameStatus} from "./luke-entry.js";
 import {io} from "./luke-socket-client.js";
 import {connectLobby} from "./game-lobby.js";
 import {runFurnace} from "./furnace-room.js";
-import {priorRooms,scanHistory,leaveHistory} from "./furnace-history.js";
+import {priorRooms,scanHistory,leaveHistory,observers} from "./furnace-history.js";
 
 function check(condition,reason) { if (!condition) throw Error(reason); }
 const count = n => typeof n==="number" && Number.isSafeInteger(n) && n>=0 ? n : null;
@@ -78,7 +78,8 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       members:s.members.map(m=>({id:m.id,name:m.name,username:m.username,linked:!!m.accountId,entry:entries.get(m.id)})),
       teams:s.teams,fighter:fighterOf(s),revision:s.revision,
       roomCheck:roomChecks.get(user.id),checking:checking.has(user.id),
-      history:s.history.map(row=>fighterRewarded(row)?{...row,fighterRewarded:true}:row),
+      history:s.history.map(row=>({...row,...(fighterRewarded(row)?{fighterRewarded:true}:{}),
+        hasRoomPassword:!!(row.roomId&&!row.roomClosed&&s.roomKeys?.[row.id]?.roomId===row.roomId)})),
       active:active.has(user.id),jobId:active.get(user.id)?.id,refreshing:refreshing.has(user.id),
       mysql:!!doc,review:s.history[0]?.state==="review"
     };
@@ -123,26 +124,29 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
   }
   async function checkHistory(id,action,input){
     const s=get(id);
-    const records=priorRooms(s);
+    const records=priorRooms(s,true);
     const guard=()=>check(!stopping&&users.findById(id)?.enabled&&get(id)===s&&!active.has(id),"任务或账号已变化，未执行退房");
     guard();
     check(input.revision===s.revision,"账号或分队已变化，请刷新");
     const last=roomChecks.get(id);
-    const cleanup=action==="leave-old-room";
+    const abandon=action==="abandon-old-room";
+    const cleanup=action==="leave-old-room"||abandon;
     let target,member,selected;
     if(cleanup){
-      selected=last?.rooms.find(r=>r.runId===input.runId&&r.roomId===input.roomId&&r.memberId===input.memberId);
+      const candidates=abandon?last?.blockedRooms:last?.rooms;
+      selected=candidates?.find(r=>r.runId===input.runId&&r.roomId===input.roomId&&r.memberId===input.memberId);
+      if(abandon)check(input.acceptLoss===true&&selected?.canAbandon,"请重新核对并确认可能判负或扣次");
       check(input.confirm===true&&selected,"请先核对并确认要退出的历史房间");
       target=records.find(r=>r.run.id===selected.runId&&r.run.roomId===selected.roomId);
       member=target?.hosts.find(m=>m.id===selected.memberId);
       check(member,"历史成员已变化，请重新核对");
     }else{
-      if(!records.length){
+      if(!records.length&&!s.history.some(r=>r.roomName&&!r.roomId)){
         roomChecks.set(id,{at:now(),rooms:[],blocked:0});
         return;
       }
       // One observer is sufficient for the whole list. Do not log in the roster.
-      member=records.flatMap(r=>r.hosts).find(m=>!locks.has(String(m.userId))&&(m.accountId||m.token));
+      member=[...records.flatMap(r=>r.hosts),...observers(s)].find(m=>!locks.has(String(m.userId))&&(m.accountId||m.token));
       check(member,"没有可用于核对的已登录托管角色");
     }
     roomChecks.delete(id);
@@ -165,20 +169,23 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       guard();
       check(authenticated!=null&&String(authenticated)===key,"大厅角色与原成员不符，已停止");
       if(!cleanup){
-        const result=await scanHistory(records,socket,m);
+        const result=await scanHistory(records,socket,m,s.members);
         guard();
         roomChecks.set(id,{...result,at:now()});
         return;
       }
-      const result=await leaveHistory(target,socket,m,guard,selected.name);
+      const result=await leaveHistory(target,socket,m,guard,selected.name,abandon);
       const at=now();
       await update(id,d=>{
         const row=d.history.find(r=>r.id===target.run.id&&r.roomId===target.run.roomId);
         check(row,"记录已变化，请在官网核对原房间");
         row.cleanup={at,message:result.message};
         if(result.roomClosed)row.roomClosed=true;
+        if(d.roomKeys)delete d.roomKeys[row.id];
       });
+      const blockedRooms=(last.blockedRooms??[]).filter(r=>r.roomId!==target.run.roomId);
       roomChecks.set(id,{...last,rooms:last.rooms.filter(r=>r.roomId!==target.run.roomId),
+        blockedRooms,blocked:blockedRooms.length,
         reviewRoom:last.reviewRoom?.runId===target.run.id?undefined:last.reviewRoom,message:result.message});
     }finally{
       socket?.disconnect();
@@ -197,10 +204,15 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       const keys=members.map(m=>String(m.userId));
       const run={id:uuid(),at:now(),team:team.name,roomName:party?.name,names:members.map(m=>m.name),
         ids:members.map(m=>m.id),bidderIndex:party?1:0,state:"running",stage:"查询托管账号资格",lots:[],rewards:[]};
-      const save=patch=>update(id,s=>{
+      const save=(patch,generatedPassword)=>update(id,s=>{
         const row=s.history[0];
         check(row?.id===run.id && row.state==="running","当前队伍已变化");
         Object.assign(row,structuredClone(patch),{updatedAt:now()});
+        // Only generated fixed-party passwords belong here, outside public history.
+        if(!party&&row.roomId&&generatedPassword){
+          (s.roomKeys??={})[run.id]={roomId:row.roomId,password:generatedPassword};
+        }
+        if(s.roomKeys&&(row.roomClosed||row.managedLeft))delete s.roomKeys[run.id];
       });
       await update(id,s=>s.history.unshift(run));
       let reserved=false,release;
@@ -292,6 +304,13 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
   async function operate(user,action,input={}) {
     const id=user.id,s=get(id);
     check(!stopping && users.findById(id)?.enabled,"用户不可用");
+    if(action==="room-password"){
+      const row=s.history.find(r=>r.id===input.runId&&r.roomId===input.roomId);
+      const key=row&&s.roomKeys?.[row.id];
+      check(row?.roomId&&!row.roomClosed&&row.bidderIndex===0&&key?.roomId===row.roomId&&key.password,
+        "没有可查看的自动房密码，旧版未保存的密码无法恢复");
+      return {roomPassword:key.password};
+    }
     if(action==="begin-room"||action==="cancel-room"){
       controlRoom(active.get(id)?.party,action,input);
       return view(user);
@@ -308,7 +327,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     try {
       if (refreshing.has(id)) await refreshing.get(id);
       check(!stopping,"服务正在关闭");
-      if(action==="check-rooms"||action==="leave-old-room"){
+      if(action==="check-rooms"||action==="leave-old-room"||action==="abandon-old-room"){
         const task=checkHistory(id,action,input);
         checking.set(id,task);
         try{await task;}
