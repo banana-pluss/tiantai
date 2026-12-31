@@ -10,10 +10,14 @@ type Row={
  id:string;name:string;ownerName?:string;ready:boolean;enabled:boolean;busy:boolean;blocked:boolean
  review:boolean;reviewId:string;done:boolean;last:number;next:number;message:string;detail:string
  free:number|null;limit:number|null;count:number|null;capacity:number|null;buyCoupon:boolean;rewardType:string
+ available?:number|null;completed?:number|null;dailyLimit?:number|null
+ balance?:number|null;cost?:number|null;spent?:number|null
 }
 type Snapshot={serverTime:number;rewardTypes:Record<string,string>;rows:Row[]}
 const titles={meridian:'紫府传法',insight:'菩提悟道'}
 const labels={on:'开启每日',run:'立即执行',off:'关闭每日',stop:'停止本次',refresh:'查询进度',resolve:'已在官网核对'}
+const amount=(n?:number|null)=>n==null?'—':n.toLocaleString('zh-CN')
+const insightRule='先用免费次数，再消耗已有菩提贡献，直到达到当日上限或余额不足一次。不使用悟道符，不献祭物品。'
 const mode=ref<Mode>('meridian'),isMeridian=computed(()=>mode.value==='meridian')
 const official=computed(()=>'https://www.duanwuqiufenmao.top/qpet/'+(isMeridian.value?'meridian':'mercenaries'))
 const buyCoupon=ref(true),rewardType=ref('')
@@ -49,7 +53,7 @@ const risk=computed(()=>isMeridian.value
  :'保留全部金色（卓越）、未知品质及锁定、培养位、出战、修炼中的佣兵。其余非金色佣兵全部分解，包括现有库存、高悟性和已培养的伙伴。分解无法撤销。')
 const rule=computed(()=>isMeridian.value
  ?buyCoupon.value?'每个账号每天最多按官网标价花帮贡买 1 张传法符，多开 1 轮，保留原有传法符。':'只用免费轮次，不花帮贡买符，不动原有传法符。'
- :rewardType.value?'可领取的福利和保底奖励都选「'+rewardNames.value[rewardType.value]+'」。':'保留福利和保底的自选机会，留待手动选择。')
+ :insightRule+(rewardType.value?'可领取的福利和保底奖励都选「'+rewardNames.value[rewardType.value]+'」。':'保留福利和保底的自选机会，留待手动选择。'))
 function toggle(r:Row,on:boolean){
  if(on)selected.value.add(accountKey(r))
  else selected.value.delete(accountKey(r))
@@ -137,8 +141,8 @@ async function submit(action:Action,targets:Row[]){
  </div>
  <div class="settings">
   <div>
-   <h2>{{isMeridian?'免费传法与均衡融炼':'免费悟道与自动领奖'}}</h2>
-   <p class="hint">{{isMeridian?'用完每日免费轮次，接续已开始的传法，自动收取真诀。':'只用免费次数，自动领取待领伙伴，不使用菩提贡献、悟道符或供奉物品。'}}</p>
+   <h2>{{isMeridian?'免费传法与均衡融炼':'每日悟道与自动领奖'}}</h2>
+   <p class="hint">{{isMeridian?'用完每日免费轮次，接续已开始的传法，自动收取真诀。':insightRule}}</p>
   </div>
   <label v-if="isMeridian" class="coupon">
    <el-switch v-model="buyCoupon" aria-label="使用帮贡加购传法符" :disabled="locked"/>
@@ -182,7 +186,7 @@ async function submit(action:Action,targets:Row[]){
   </div>
   <small v-if="chosen.length&&eligible('run').length!==chosen.length" class="note">{{eligible('run').length}} 个可执行。任务中、待核对及不可用的账号会跳过。</small>
   <table v-if="filtered.length">
-   <thead><tr><th>游戏账号</th><th>每日计划</th><th>免费剩余 / 总计</th><th>{{isMeridian?'真诀背包':'佣兵收藏'}}</th><th>进度与结果</th></tr></thead>
+   <thead><tr><th>游戏账号</th><th>每日计划</th><th>{{isMeridian?'免费剩余 / 总计':'已悟道 / 日上限'}}</th><th>{{isMeridian?'真诀背包':'佣兵收藏'}}</th><th>进度与结果</th></tr></thead>
    <tbody>
     <tr v-for="r in filtered" :key="r.id" :class="{picked:selected.has(accountKey(r))}">
      <td class="account">
@@ -195,9 +199,18 @@ async function submit(action:Action,targets:Row[]){
       <small v-if="r.enabled">{{isMeridian?(r.buyCoupon?'加购 1 张符':'仅免费轮次'):r.rewardType?'自选 '+(rewardNames[r.rewardType]||r.rewardType):'保留自选机会'}}</small>
      </td>
      <td class="free">
-      <small class="mobile-title">免费剩余 / 总计</small>
-      <b>{{r.free??'—'}}</b> / {{r.limit??'—'}} {{isMeridian?'轮':'次'}}
-      <div v-if="r.limit&&r.free!=null" class="meter"><i :style="{width:Math.min(100,100*r.free/r.limit)+'%'}"/></div>
+      <template v-if="isMeridian">
+       <small class="mobile-title">免费剩余 / 总计</small>
+       <b>{{r.free??'—'}}</b> / {{r.limit??'—'}} 轮
+       <div v-if="r.limit&&r.free!=null" class="meter"><i :style="{width:Math.min(100,100*r.free/r.limit)+'%'}"/></div>
+      </template>
+      <template v-else>
+       <small class="mobile-title">已悟道 / 日上限</small>
+       <b>{{amount(r.completed)}}</b> / {{amount(r.dailyLimit)}} 次
+       <div v-if="r.dailyLimit&&r.completed!=null" class="meter"><i :style="{width:Math.min(100,100*r.completed/r.dailyLimit)+'%'}"/></div>
+       <small>还可悟道 {{amount(r.available)}} 次</small>
+       <small>免费剩余 {{amount(r.free)}} 次</small>
+      </template>
      </td>
      <td class="bag">
       <small class="mobile-title">{{isMeridian?'真诀背包':'佣兵收藏'}}</small>
@@ -213,6 +226,7 @@ async function submit(action:Action,targets:Row[]){
        <button v-else-if="r.busy" class="link" :disabled="locked" @click="act('stop',r)">停止本次</button>
       </div>
       <div v-if="r.message">{{r.message}}</div>
+      <small v-if="!isMeridian&&r.balance!=null">菩提贡献 {{amount(r.balance)}} · {{amount(r.cost)}} / 次 · 今日天台已用 {{amount(r.spent)}}</small>
       <small v-if="r.detail&&r.detail!==r.message">{{r.detail}}</small>
       <small v-if="!r.busy&&!r.review&&r.enabled&&r.next">下次执行 {{fmt(r.next)}}</small>
       <small v-else-if="!r.busy&&r.last">最近更新 {{fmt(r.last)}}</small>

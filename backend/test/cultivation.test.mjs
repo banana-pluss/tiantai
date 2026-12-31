@@ -23,9 +23,9 @@ function fixture() {
   const reads=[],writes=[],waits=[],blocked=new Set();
   function player(id) {
     const state = {};
-    const tree = {freeRemaining:11,freeDailyLimit:200};
+    const tree = {freeRemaining:11,freeDailyLimit:200,contributionCost:100,dailyLimit:999,chopCount:0};
     const study = {freeLimit:1,freeRemaining:1,npcIndex:0,coupons:5};
-    const insight = {version:1,unlocked:true,capacity:120,mercenaries:[],cultivationSlots:Array(6).fill(null),tree};
+    const insight = {version:1,unlocked:true,capacity:120,mercenaries:[],cultivationSlots:Array(6).fill(null),tree,contribution:0};
     const meridian = {version:1,unlocked:true,cardCap:120,cards:[],pages:[],masters:[{id:"teacher"}],study};
     const shop = {gangId:3,balance:400,meridianCoupon:{kind:"meridian_coupon",itemId:"coupon",
       price:40,quota:{period:"week",remaining:4,limit:7}}};
@@ -49,7 +49,10 @@ function fixture() {
           await a.onWrite?.(action);
           if (action==="chop") {
             assert.equal(request.expectedVersion,insight.version++);
-            tree.freeRemaining-=request.times;
+            const free=Math.min(request.times,tree.freeRemaining);
+            tree.freeRemaining-=free;
+            tree.chopCount+=request.times;
+            insight.contribution-=(request.times-free)*tree.contributionCost;
             return ok(insight);
           }
           if (action==="pill") {
@@ -118,6 +121,35 @@ test("same-exit accounts and both modes start independently, no double starts, t
   assert.equal(f.a.shop.balance,320);
   await restarted.tick();
   assert.equal(f.writes.length,15);
+});
+
+test("daily progress includes payable rolls, refresh never spends, and the next day uses its own limits",async()=>{
+  const f=fixture(), s=f.service;
+  f.a.insight.contribution=912;
+  const status=await run(s,body("refresh"));
+  assert.equal(status.available,20);
+  assert.equal(status.free,11);
+  assert.equal(status.balance,912);
+  assert.equal(status.cost,100);
+  assert.deepEqual(f.actions(),[]);
+  const first=await run(s,body("on"));
+  assert.equal(first.available,0);
+  assert.equal(first.completed,20);
+  assert.equal(first.balance,12);
+  assert.equal(first.spent,900);
+  assert.equal(first.dailyLimit,999);
+  assert.equal(first.done,true);
+  f.advance(day);
+  Object.assign(f.a.tree,{freeRemaining:0,dailyLimit:300,chopCount:298,contributionCost:37});
+  f.a.insight.contribution=1000;
+  const restarted=f.build();
+  await restarted.tick();
+  const second=restarted.view(owner,"insight").rows[0];
+  assert.equal(second.completed,300);
+  assert.equal(second.available,0);
+  assert.equal(second.spent,74);
+  assert.equal(second.balance,926);
+  assert.match(second.message,/上限/);
 });
 
 test("a one-shot run never opts in or overwrites the daily settings, refresh is read only", async()=>{

@@ -74,6 +74,11 @@ export function cultivationService(accounts, users, pacers, {
         next:job ? job.next : next && Math.max(next, failed || 0), message,
         free:progress.free ?? null, limit:progress.limit ?? null, count:progress.count ?? null,
         capacity:progress.capacity ?? null, detail:progress.detail || ""};
+      if (mode === "insight") {
+        for (const key of ["available","completed","dailyLimit","balance","cost","spent"])
+          row[key] = progress[key] ?? null;
+        if (row.available > 0) row.done = false;
+      }
       if (managesAllAccounts(user)) row.ownerName = users.findById(a.owner)?.username || "未分配";
       return row;
     });

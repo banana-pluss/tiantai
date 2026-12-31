@@ -12,8 +12,8 @@ function fixture(free = 0) {
   const data = {
     unlocked: true, version: 11, capacity: 20, mercenaries: [], cultivationSlots: Array(6).fill(null),
     pendingDrop: null, catalog: Object.keys(rewardTypes).map(id => ({id})),
-    contribution: 12345,
-    tree: { freeRemaining: free, freeDailyLimit: 200, remainingChops: 900, dailyLimit: 999,
+    contribution: 45,
+    tree: { freeRemaining: free, freeDailyLimit: 200, contributionCost:100, remainingChops: 999, dailyLimit: 999,
       chopCount: 0, pityAvailable: 0, pityProgress: 32, pityLimit: 10000 },
   };
   const writes = [], updates = [], state = {};
@@ -30,14 +30,17 @@ function fixture(free = 0) {
       data.version++;
       switch (action) {
         case "chop": {
-          const n = body.times;
-          assert.ok([1,10,50].includes(n));
-          assert.ok(n <= data.tree.freeRemaining && n <= data.tree.remainingChops);
+          const n = ctx.completed?.(body.times) ?? body.times;
+          const free = Math.min(n,data.tree.freeRemaining);
+          const spend = free === n ? 0 : (n-free)*data.tree.contributionCost;
+          assert.ok([1,10,50].includes(body.times));
+          assert.ok(spend <= data.contribution && n <= (data.tree.remainingChops ?? data.tree.dailyLimit - data.tree.chopCount));
           assert.equal(body.stopOnDrop, false);
-          data.tree.freeRemaining -= n;
-          data.tree.remainingChops -= n;
+          data.tree.freeRemaining -= free;
+          data.contribution -= spend;
+          if (data.tree.remainingChops != null) data.tree.remainingChops -= n;
           data.tree.chopCount += n;
-          data.lastChop = {requested: n, completed: n, freeCompleted: n, contributionSpent: 0, drops: []};
+          data.lastChop = {requested:body.times, completed:n, freeCompleted:free, contributionSpent:spend, drops:[]};
           break;
         }
         case "dismantle":
@@ -72,15 +75,16 @@ test("free rolls use only the website's 50/10/1 sizes and carry each new account
   const result = await f.run();
   assert.equal(result.done, true);
   assert.deepEqual(f.writes.map(w => w.body.times), [50,10,1,1,1]);
-  assert.equal(f.data.contribution, 12345);
+  assert.equal(f.data.contribution, 45);
   assert.equal(f.updates.at(-1).free, 0);
   assert.equal(f.updates.at(-1).limit, 200);
   await f.run();
   assert.equal(f.writes.length, 5);
 });
 
-test("paid credit and talismans never authorize an extra roll; daily cap also applies", async () => {
+test("the daily cap applies even with extra contribution, and talismans are never used", async () => {
   const f = fixture(200);
+  f.data.contribution = 12345;
   f.data.tree.insightTalisman = {quantity: 10};
   f.data.tree.remainingChops = 12;
   assert.equal((await f.run()).done, true);
@@ -89,6 +93,79 @@ test("paid credit and talismans never authorize an extra roll; daily cap also ap
   g.data.tree.insightTalisman = {quantity: 15};
   assert.equal((await g.run()).done, true);
   assert.deepEqual(g.writes, []);
+});
+
+test("200 free attempts are followed by all affordable rolls, leaving the fractional balance intact", async()=>{
+  const f=fixture(200);
+  f.data.contribution=12345;
+  assert.equal((await f.run()).done,true);
+  assert.equal(f.data.tree.chopCount,323);
+  assert.equal(f.data.contribution,45);
+  assert.equal(f.state.spent,12300);
+  assert.equal(f.updates[0].available,323);
+  assert.equal(f.updates.at(-1).available,0);
+  assert.equal(f.updates.at(-1).completed,323);
+  assert.deepEqual(f.writes.map(w=>w.body.times),[50,50,50,50,50,50,10,10,1,1,1]);
+});
+
+test("a mixed 50-roll batch consumes free attempts first, then stops at the live cap", async()=>{
+  const f=fixture(8);
+  Object.assign(f.data.tree,{dailyLimit:314,chopCount:264,contributionCost:37});
+  delete f.data.tree.remainingChops;
+  f.data.contribution=5000;
+  const result=await f.run();
+  assert.ok(result.done);
+  assert.match(result.message,/上限/);
+  assert.equal(f.data.tree.chopCount,314);
+  assert.equal(f.data.contribution,5000-42*37);
+  assert.deepEqual(f.writes.map(w=>w.body.times),[50]);
+});
+
+test("zero free attempts still uses existing contribution and verifies partial completions", async()=>{
+  const f=fixture();
+  f.data.contribution=5042;
+  f.data.tree.insightTalisman={quantity:8,used:0};
+  f.ctx.completed=times=>times===50?39:times;
+  assert.equal((await f.run()).done,true);
+  assert.deepEqual(f.writes.map(w=>w.body.times),[50,10,1]);
+  assert.equal(f.data.tree.chopCount,50);
+  assert.equal(f.data.contribution,42);
+  assert.equal(f.state.spent,5000);
+  assert.deepEqual(f.data.tree.insightTalisman,{quantity:8,used:0});
+  assert.ok(f.actions().every(a=>a==="chop"));
+});
+
+test("newly credited welfare is reflected in the next available count, with no offering",async()=>{
+  const f=fixture();
+  f.ctx.options.rewardType="linghu";
+  f.data.welfare={claimed:false};
+  f.ctx.afterWrite=action=>{if(action==="claim-welfare")f.data.contribution+=200;};
+  assert.equal((await f.run()).done,true);
+  assert.deepEqual(f.actions(),["claim-welfare","chop","chop"]);
+  assert.equal(f.data.contribution,45);
+});
+
+test("unverified costs, day caps and conflicting paid receipts never allow another payment",async()=>{
+  for (const change of [
+    d=>{delete d.tree.contributionCost;}, d=>{d.tree.contributionCost=0;},
+    d=>{delete d.tree.remainingChops;delete d.tree.dailyLimit;},
+  ]){
+    const f=fixture();
+    f.data.contribution=10000;
+    change(f.data);
+    assert.equal((await f.run()).done,false);
+    assert.deepEqual(f.writes,[]);
+  }
+  for(const change of [
+    d=>{d.contribution--;}, d=>{d.lastChop.contributionSpent--;}, d=>{d.lastChop.freeCompleted++;},
+    d=>{d.tree.chopCount--;}, d=>{d.tree.remainingChops--;}, d=>{d.lastChop.completed=0;},
+  ]){
+    const f=fixture();
+    f.data.contribution=10000;
+    f.ctx.afterWrite=()=>change(f.data);
+    assert.equal((await f.run()).done,false);
+    assert.deepEqual(f.actions(),["chop"]);
+  }
 });
 
 test("only unlocked available non-gold members including valuable ones are dismantled", async () => {
