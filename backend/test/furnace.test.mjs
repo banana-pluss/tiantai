@@ -171,15 +171,21 @@ function simulateRoom(scenario, members, {persist,signal=new AbortController().s
       for(const x of members)positions[x.userId]={x:0,y:10,roomId:'R0'};
       host.emit('furnace_prepare',{mode:'challenge',mapInstance:{rooms},teams:structuredClone(room.furnaceTeams),playerPositions:positions});
       for(const other of members.slice(size))followState[other.userId]=true;
-      host.emit('furnace_follow_state',{followState});
+      if(scenario!=='staleFollow')host.emit('furnace_follow_state',{followState:{...followState}});
     });
     s.on('furnace_toggle_follow',()=>{
       sequence.push('follow'+m.userId);
+      const inMap=sequence.includes('start');
+      if(!inMap&&['silentFollow','partialFollow','retryFollow','noMemberFollow'].includes(scenario))return;
+      if(inMap&&scenario==='staleFollow')return;
+      if(inMap&&scenario==='noMemberFollow'&&m.userId===member)return;
+      if(inMap&&scenario==='retryFollow'&&m.userId===member&&sequence.filter(x=>x==='follow'+member).length===2)return;
       if(scenario==='afterStart'&&!sequence.includes('start'))return s.emit('furnace_error',{message:'游戏尚未开始'});
       if(m.userId===3 && scenario==='earlyDisconnect')return s.disconnect();
       if(m.userId===3 && scenario==='noFollow')return;
       followState[m.userId]=true;
-      host.emit('furnace_follow_state',{followState});
+      if(scenario==='partialFollow')host.emit('furnace_follow_state',{followState:{[m.userId]:true}});
+      else host.emit('furnace_follow_state',{followState:{...followState}});
     });
     s.on('furnace_sync',p=>{
       if(!detached)return;
@@ -293,7 +299,10 @@ test('furnace lobby, follow, fights and auction: '+scenario,async t=>{
       assert.ok(sim.syncs>=2);
       assert.ok(saved.fighterLeaveRequested && !saved.fighterExitConfirmed);
     }
-    if(scenario==='noFollow')assert.ok(!sim.sequence.includes('start'));
+    if(scenario==='noFollow'){
+      assert.ok(sim.sequence.includes('start'));
+      assert.deepEqual(sim.fighterExits,[]);
+    }
     assert.deepEqual(route,[]);
     assert.deepEqual(bids,[]);
     assert.deepEqual(sim.leaves,[]);
@@ -333,10 +342,27 @@ test('confirmed leave with the original formation, two lobby occupants and three
   assert.deepEqual(sim.leaves,[2,1]);
 });
 
-for(const scenario of ['resetFollow','afterStart'])test('recheck following when game start resets or enables it: '+scenario,async()=>{
+for(const scenario of ['resetFollow','afterStart','silentFollow','partialFollow'])test('recheck following when game start resets or enables it: '+scenario,async()=>{
   const sim=simulateRoom(scenario,members);
   await sim.task;
   assert.deepEqual(sim.sequence.slice(-4),['start','follow2','follow3','exit']);
+  assert.deepEqual(sim.route,['R1','R6','R8']);
+  assert.deepEqual(sim.fighterExits,[3]);
+});
+
+test('silent waiting lobby and one missing map reply only retry the unconfirmed member',async()=>{
+  const sim=simulateRoom('retryFollow',members);
+  await sim.task;
+  assert.deepEqual(sim.sequence,['follow2','follow3','start','follow2','follow2','follow3','exit']);
+});
+
+for(const scenario of ['staleFollow','noMemberFollow'])test('missing follow proof after entry never releases the fighter: '+scenario,async()=>{
+  const sim=simulateRoom(scenario,members);
+  await assert.rejects(sim.task,/n2 入图后跟随未确认.*未发起战斗.*未让打手退房/);
+  assert.deepEqual(sim.sequence,['follow2','follow3','start','follow2','follow2']);
+  assert.deepEqual(sim.route,[]);
+  assert.deepEqual(sim.fighterExits,[]);
+  assert.deepEqual(sim.bids,[]);
 });
 
 for(const [scenario,why] of [['rejoin',/重新加入/],['changedRed',/分队发生变化/],['stranger',/参与者未匹配/]])

@@ -108,7 +108,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
     const denied=occupied||/无法(?:创建|加入)|不能(?:创建|加入)|禁止(?:创建|加入)|房间密码错误|房间已满|次数不足/.test(reason);
     // An unscoped error can also originate from another lobby operation.
     const own=(p?.userId??p?.playerId)==null||same(p.userId??p.playerId,members[i].userId);
-    if(preparingFollow&&own&&i>0&&["game_error","furnace_error"].includes(event)&&
+    if(preparingFollow&&own&&i>0&&["game_error","furnace_error","furnace_follow_state"].includes(event)&&
        (/游戏(?:尚|还)?(?:未|没|没有)开始|开局后才能跟随|游戏开始后才能跟随/.test(reason)||code==="GAME_NOT_STARTED")){
       followAfterStart=true;
       return;
@@ -233,8 +233,10 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
     on("furnace_follow_state",p=>{
       if(!started&&!preparingFollow)return;
       if(!accepted(p))return rejection(i,"furnace_follow_state",p);
-      if(i===0&&started)applyGame(p);
-      else if(p.followState)Object.assign(game.followState,p.followState);
+      if(p.degraded)return;
+      // Individual sockets can receive just one member's change.
+      if(p.followState)Object.assign(game.followState,p.followState);
+      if(i===0&&started&&p.teams)applyGame({teams:p.teams});
     });
     if (i!==0) return;
     socket.on("game_room_updated",p=>{
@@ -268,7 +270,8 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
     on("game_room_updated",p=>{
       if (same(room?.id,p.room?.id)) {
         room={...room,...p.room};
-        if(preparingFollow&&accepted(p)&&p.room.furnaceFollowState)Object.assign(game.followState,p.room.furnaceFollowState);
+        if((preparingFollow||started)&&accepted(p)&&!p.degraded&&p.room.furnaceFollowState)
+          Object.assign(game.followState,p.room.furnaceFollowState);
         if (started && !boss) {
           checkRoom(room,lobbyRoster(room.players));
           if (exiting && accepted(p) && !p.degraded && p.room.players?.length===2) recordExit("原房间两人名单");
@@ -293,7 +296,7 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
         checkHost(p.room,leader,false);
         checkRoom(p.room,lobbyRoster(p.room.players));
       }
-      if (p.gameData?.mode || p.gameData?.practice) applyGame(p.gameData);
+      if (p.gameData?.mode || p.gameData?.practice || p.gameData?.followState) applyGame(p.gameData);
     });
     on("furnace_team_updated",p=>{
       if(!accepted(p))return rejection(i,"furnace_team_updated",p);
@@ -436,34 +439,50 @@ export async function runFurnace({members,connect,save,signal,party,recheck,chec
     await waitFor(()=>members.slice(1).every(ready),"等待队员准备超时",party?120000:15000);
     const following=i=>[true,1].includes(game.followState[members[i].userId]);
     if(fighter){
-      phase="开局前确认队员和打手跟随队长";
+      phase="请求队员和打手跟随队长";
       await save({stage:phase});
       requireState(assigned(room.furnaceTeams,members),"未确认三人红队");
+      // Some lobbies do not emit any follow state until game_start. Give
+      // both requests a chance to apply, but only gate combat after entry.
       preparingFollow=true;
       for(const i of [1,2]){
-        if(!following(i))emit(i,"furnace_toggle_follow",{follow:true});
-        await waitFor(()=>following(i)||followAfterStart,members[i].name+" 开局前跟随未确认",12000);
         if(followAfterStart)break;
+        if(!following(i))emit(i,"furnace_toggle_follow",{follow:true});
       }
-      preparingFollow=false;
+      const until=now()+1200;
+      while(!followAfterStart&&![1,2].every(following)&&now()<until){guard();await delay(100);}
     }
-    phase="准备开战";
+    phase=fighter&&![1,2].every(following)?"等待房未回传跟随状态，入图后确认":"准备开战";
     await save({stage:phase});
     checkRoom(room,members);
     checkHost(room,leader);
     if(room.maxPlayers!=null)checkCapacity(room.maxPlayers);
     requireState(assigned(room.furnaceTeams,members) && members.slice(1).every(ready),"分队、队长或准备状态发生变化");
-    requireState(!fighter||followAfterStart||[1,2].every(following),"开局前跟随状态发生变化");
+    preparingFollow=false;
+    // Do not reuse pre-start confirmations if the map resets follow state.
+    game.followState={};
     party?.running();
     started=true;
     emit(0,"game_start",{userId:leader.userId});
     await waitFor(()=>prepared && game.mapInstance && game.teams,"未收到熔炉地图",20000,true);
     requireState(assigned(game.teams,members),"未确认战斗小队");
-    phase="开启跟随";
+    phase="入图后确认跟随";
+    await save({stage:phase});
     for (const i of [1,2]) {
-      if (members[i].guest)await save({stage:"等待 "+members[i].name+" 在官网开启跟随"});
-      else if (!following(i)) emit(i,"furnace_toggle_follow",{follow:true});
-      await waitFor(()=>following(i),"队员跟随未确认",members[i].guest?120000:12000,true);
+      const m=members[i];
+      if(m.guest)await save({stage:"等待 "+m.name+" 在官网开启跟随"});
+      else if(!following(i))emit(i,"furnace_toggle_follow",{follow:true});
+      const retryAt=now()+6000;
+      let retried=false;
+      await waitFor(()=>{
+        if(following(i))return true;
+        if(!m.guest&&!retried&&now()>=retryAt){
+          retried=true;
+          emit(i,"furnace_toggle_follow",{follow:true});
+        }
+        return false;
+      },()=>m.name+" 入图后跟随未确认（"+(game.followState[m.userId]==null?"官网未回传状态":"官网显示未跟随")+
+        "），未发起战斗"+(fighter?"，未让打手退房":""),m.guest?120000:12000,true);
       if (members[i]===fighter) {
         phase="打手主动退房";
         await save({stage:phase+"，等待官网退房确认",fighterLeaveRequested:true});

@@ -34,7 +34,7 @@ export function requestRooms(socket,member){
       if(rows)resolve(rows);
       else reject(Error("未收到有效大厅列表，请稍后重新核对"));
     }
-    const receive=p=>finish(accepted(p)&&Array.isArray(p?.rooms)?p.rooms:null);
+    const receive=p=>finish(accepted(p)&&!p?.degraded&&Array.isArray(p?.rooms)?p.rooms:null);
     const lost=()=>finish(null);
     const timer=setTimeout(lost,5000);
     socket.once("game_rooms_list",receive);
@@ -97,6 +97,9 @@ function inspect({run,hosts,participants=[]},room,members){
     !run.ids.includes(managedHost.id)?"房主不在原托管队伍":
     run.bidderIndex===0||run.bidderIndex===1&&run.roomName?"房主为当前或历史固定打手，禁止重连":"缺少原房主记录");
   const occupants=new Set(people.map(p=>String(playerId(p))));
+  if(trusted&&!reasons.length&&room.status==="waiting"&&current>1&&current<=participants.length&&
+     !people.length&&(room.players==null||Array.isArray(room.players))&&!(room.currentSpectators>0))
+    details.rosterHostId=trusted.id;
   if(!current)reasons.push("大厅未确认人数");
   else if(current>1&&people.length!==current)reasons.push("房内有 "+current+" 人，大厅未提供完整名单，不能只退房主");
   if(people.length&&(people.length!==current||occupants.size!==current||hostPlayer==null||hostPlayer?.isHost===false||
@@ -147,7 +150,44 @@ export function roomSnapshot(list,roomId,roomName){
   return {row,message:roomName+" · "+status+" · 大厅显示 "+row.currentPlayers+cap+" 人"};
 }
 
-export async function scanHistory(records,socket,member,members){
+// Reconnect only the authenticated, still-present host to the recorded
+// waiting room. Never substitute the saved team for a live room roster.
+async function hostRoster(record,live,connection,expectedName){
+  const {member,socket}=connection;
+  const summary=inspect(record,live,record.participants);
+  if(!summary.rosterHostId||summary.rosterHostId!==member.id||live.name!==expectedName||!socket.connected)
+    throw Error("原等待房或房主已变化，请重新核对历史房间");
+  return new Promise((resolve,reject)=>{
+    const events=["game_room_joined","game_room_updated","game_room_rejoined"];
+    const errors=["disconnect","game_error","game_host_changed","game_started","game_room_closed","game_room_disbanded"];
+    const timer=setTimeout(failed,6000);
+    function finish(row){
+      clearTimeout(timer);
+      for(const event of events)socket.off(event,receive);
+      for(const event of errors)socket.off(event,failed);
+      if(row)resolve(row);
+      else reject(Error("房主未取得一致的等待房名单，已停止，请重新核对历史房间"));
+    }
+    function failed(){finish(null);}
+    function receive(p){
+      const row=p?.room;
+      if(!accepted(p)||p?.degraded||!same(row?.id,live.id)||row.status!=="waiting"||
+         row.name!==expectedName||row.gameType!=="lost_furnace"||
+         [p.roomId,p.gameRoomId,p.lobbyRoomId].some(id=>id!=null&&!same(id,live.id))||
+         (row.hostId!=null&&!same(row.hostId,member.userId))||
+         !Array.isArray(row.players)||row.players.length!==live.currentPlayers||
+         (row.currentPlayers!=null&&row.currentPlayers!==live.currentPlayers)||
+         !row.players.some(player=>same(playerId(player),member.userId)&&
+           (player?.isHost===true||same(row.hostId,member.userId))))return failed();
+      finish({...live,...row});
+    }
+    for(const event of events)socket.on(event,receive);
+    for(const event of errors)socket.on(event,failed);
+    socket.emit("game_rejoin_room",{roomId:live.id,userId:member.userId});
+  });
+}
+
+export async function scanHistory(records,socket,member,members,requested){
   const list=await requestRooms(socket,member);
   const live=roomsById(list);
   const rooms=[];
@@ -161,8 +201,14 @@ export async function scanHistory(records,socket,member,members){
   }
   const blockedRooms=[],missing=[];
   for(const record of records){
-    const room=live.get(String(record.run.roomId));
+    let room=live.get(String(record.run.roomId));
+    const resync=requested&&requested.runId===record.run.id&&requested.roomId===record.run.roomId;
+    if(resync)room=await hostRoster(record,room,{socket,member},requested.name);
     const details=inspect(record,room,members);
+    if(resync){
+      details.hostVerified=true;
+      details.rosterSource="原房主复核的房内名单";
+    }
     if(room===undefined)missing.push(details);
     else if(details.reasons.length)blockedRooms.push(details);
     else rooms.push(details);
@@ -181,9 +227,11 @@ export async function scanHistory(records,socket,member,members){
   return {rooms,blocked:blockedRooms.length,blockedRooms,missing,unmatched,reviewRoom};
 }
 
-export async function verifyHistoryOrder(record,{socket,member},selected){
+export async function verifyHistoryOrder(record,{socket,member},selected,host={socket,member}){
   const list=await requestRooms(socket,member);
-  const live=roomsById(list).get(String(record.run.roomId));
+  let live=roomsById(list).get(String(record.run.roomId));
+  if(selected.hostVerified&&live?.currentPlayers>1&&!live.players?.length)
+    live=await hostRoster(record,live,host,selected.name);
   const verified=inspect(record,live,record.participants);
   if(verified.memberId!==selected.memberId||verified.canAbandon!==selected.canAbandon||verified.fighterHost!==selected.fighterHost||
     live.name!==selected.name)throw Error("房名、房主、人数或房间状态已变化，未执行退房");
@@ -198,7 +246,7 @@ export async function leaveHistory(record,connections,guard,selected){
       const remaining=connections.slice(i);
       for(let attempt=0;;attempt++){
         guard();
-        const order=await verifyHistoryOrder(record,connections[i],selected);
+        const order=await verifyHistoryOrder(record,connections[i],selected,connections.at(-1));
         if(order.length===remaining.length&&order.every((p,j)=>p.id===remaining[j].member.id))break;
         // Only retry a stale pre-exit roster, never repeat a leave request.
         if(!i||attempt>=3||order.length!==remaining.length+1||

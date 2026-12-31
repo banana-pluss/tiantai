@@ -31,6 +31,11 @@ async function fixture(t,{history=[run],fighter='u3',roomKeys,members=roster,all
       recordings.reads.push(identity);
       s.emit('game_rooms_list',{rooms:structuredClone(recordings.list)});
     });
+    s.on('game_rejoin_room',p=>{
+      assert.equal(identity,p.userId);
+      assert.ok(recordings.onRejoin,'a normal scan must not reconnect');
+      recordings.onRejoin(s,p);
+    });
     s.on('game_leave_room',p=>{
       recordings.leaves.push(p);
       assert.equal(p.userId,identity);
@@ -323,6 +328,67 @@ for(const status of ['waiting','playing'])test('exact original roster exits figh
   assert.equal(after.history[0].roomClosed,true);
   assert.equal(after.roomCheck.blocked,0);
   assert.deepEqual(recordings.connections,recordings.disconnected);
+});
+
+test('host can verify an unlisted roster in an exact waiting room before separate ordered cleanup',async t=>{
+  const {scan,service,recordings,cleanup}=await fixture(t,{allowFighterExit:true});
+  const live={...room,hostId:1,currentPlayers:3,maxPlayers:9};
+  const players=[{id:1,isHost:true},{id:2},{id:3}];
+  recordings.list=[live];
+  const input={...leave,memberId:'u1'};
+  const checkRoster=()=>service.operate(user,'check-room-roster',input);
+  const {roomCheck:c}=await scan();
+  assert.equal(c.blockedRooms[0].rosterHostId,'u1');
+  assert.equal(c.blockedRooms[0].exitOrder,undefined);
+  await assert.rejects(cleanup(input),/请先核对/);
+  await scan();
+  let reads=0;
+  recordings.onRejoin=(s,p)=>{
+    assert.deepEqual(p,{roomId:room.id,userId:1});
+    reads++;
+    s.emit('game_room_joined',{room:{...live,players:structuredClone(players)}});
+  };
+  const verified=await checkRoster();
+  const [row]=verified.roomCheck.rooms;
+  assert.equal(reads,1);
+  assert.deepEqual(recordings.leaves,[]);
+  assert.equal(row.hostVerified,true);
+  assert.match(row.rosterSource,/原房主复核/);
+  assert.deepEqual(row.exitOrder.map(m=>m.id),['u3','u2','u1']);
+  recordings.onLeave=(s,p)=>{
+    assert.equal(players.pop().id,p.userId);
+    live.currentPlayers--;
+    s.emit(players.length?'game_left_room':'game_room_disbanded',p);
+  };
+  const after=await cleanup({...input,exitIds:['u3','u2','u1']});
+  assert.equal(after.history[0].roomClosed,true);
+  assert.deepEqual(recordings.leaves.map(p=>p.userId),[3,2,1]);
+  assert.ok(reads>=3);
+});
+
+test('host roster sync fails closed on changed room, rejected reply, mismatch or non-managed player',async t=>{
+  const {scan,service,recordings}=await fixture(t);
+  const live={...room,currentPlayers:2};
+  recordings.list=[live];
+  const checkRoster=(options={})=>service.operate(user,'check-room-roster',{...leave,...options});
+  await scan();
+  await assert.rejects(checkRoster({confirm:false}),/先核对/);
+  for(const change of [{id:'different'},{status:'playing'},{name:'wrong'},{hostId:4},{players:[{id:2}]}]){
+    await scan();
+    recordings.onRejoin=s=>s.emit('game_room_updated',{room:{...live,players:[{id:1},{id:2}],...change}});
+    await assert.rejects(checkRoster(),/未取得/);
+  }
+  await scan();
+  recordings.onRejoin=s=>s.emit('game_error',{message:'denied'});
+  await assert.rejects(checkRoster(),/未取得/);
+  await scan();
+  recordings.onRejoin=s=>s.emit('game_room_updated',{room:{...live,players:[{id:2},{id:77}]}});
+  assert.equal((await checkRoster()).roomCheck.rooms.length,0);
+  await scan();
+  live.status='playing';
+  recordings.onRejoin=()=>assert.fail('cannot reconnect a playing room');
+  await assert.rejects(checkRoster(),/已变化/);
+  assert.deepEqual(recordings.leaves,[]);
 });
 
 test('unrecognized, absent, duplicate or conflicting lobby members prevent multi-exit',async t=>{

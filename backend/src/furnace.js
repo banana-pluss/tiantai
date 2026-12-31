@@ -132,7 +132,14 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     const abandon=action==="abandon-old-room";
     const cleanup=action==="leave-old-room"||abandon;
     let target,participants,selected;
-    if(cleanup){
+    if(action==="check-room-roster"){
+      selected=last?.blockedRooms?.find(r=>r.runId===input.runId&&r.roomId===input.roomId&&r.rosterHostId===input.memberId);
+      check(input.confirm===true&&selected?.rosterHostId,"请先核对并确认使用原房主复核名单");
+      target=records.find(r=>r.run.id===selected.runId&&r.run.roomId===selected.roomId);
+      const host=target?.hosts.find(m=>m.id===selected.rosterHostId);
+      check(host,"原房主已变化，请重新核对");
+      participants=[host];
+    }else if(cleanup){
       const candidates=abandon?last?.blockedRooms:last?.rooms;
       selected=candidates?.find(r=>r.runId===input.runId&&r.roomId===input.roomId&&r.memberId===input.memberId);
       if(abandon)check(input.acceptLoss===true&&selected?.canAbandon,"请重新核对并确认可能判负或扣次");
@@ -183,7 +190,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
       await connect(participants.at(-1));
       if(!cleanup){
         const {socket,member}=connections[0];
-        const result=await scanHistory(records,socket,member,s.members);
+        const result=await scanHistory(records,socket,member,s.members,selected);
         guard();
         roomChecks.set(id,{...result,at:now()});
         return;
@@ -352,7 +359,7 @@ export async function furnaceService({users,storage,dataFile,apiBase,networkForO
     try {
       if (refreshing.has(id)) await refreshing.get(id);
       check(!stopping,"服务正在关闭");
-      if(action==="check-rooms"||action==="leave-old-room"||action==="abandon-old-room"){
+      if(action==="check-rooms"||action==="check-room-roster"||action==="leave-old-room"||action==="abandon-old-room"){
         const task=checkHistory(id,action,input);
         checking.set(id,task);
         try{await task;}
