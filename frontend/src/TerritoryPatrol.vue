@@ -85,6 +85,9 @@ function selectAll(){
   <el-switch v-model="draft.smartOrder" active-text="智能排序" aria-label="智能排序" :disabled="preview" @change="emit('change')"/>
   <small>同轮候选按胜率 × 每小时贡献从高到低排列，缺少数据的排在后面。<b v-if="draft.smartOrder&&!preheat">需开启下方胜率预热才会生效。</b></small>
  </div>
+ <p v-if="draft.autoRegister&&draft.supplyEnabled&&draft.duelFilterEnabled&&preheat" class="hint">
+  胜率达标后，开窗前 30 秒内巡检会检查体力。不足 25 点时按需使用背包补给，多个地块共用一次检查。已有地盘时不提前补给。
+ </p>
  <details class="advanced">
   <summary><SlidersHorizontal/>请求频率与缓存<ChevronDown/></summary>
   <div class="grid">

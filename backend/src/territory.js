@@ -58,6 +58,8 @@ function personalHoldings(rows, maps, checkedAt) {
 }
 
 const roundOutcomes = new Set(["not_selected", "not_fought", "cancelled", "skipped", "win_void", "win", "lose", "occupy"]);
+const supplyLeadMs = 30_000;
+const registrationStamina = 25;
 const rejected = value => value?.success === false || value?.ok === false || !!value?.error;
 function remainingCount(payload) {
   const raw = findByKeys(payload, ["attacksRemaining", "attacks_remaining", "attacksLeft"]);
@@ -133,6 +135,7 @@ export class TerritoryRunner {
     this.staminaUseAt = 0;
     this.supplyAttempts = 0;
     this.registrationNeeds = new Map();
+    this.nextSupplyCheckAt = 0;
     this.quietLoggedDate = "";
     this.lastQuietLogAt = 0;
     this.duel = null;
@@ -370,6 +373,7 @@ export class TerritoryRunner {
         this.detailDay = today;
         this.lastDetail.clear();
         this.registrationNeeds.clear();
+        this.nextSupplyCheckAt = 0;
       }
       this.lastOverview = { day: today, mineList: [...overview.mine], mineUnknown: !this.holdings,
         attacksRemaining: overview.attacksRemaining, maps: overview.maps };
@@ -491,6 +495,9 @@ export class TerritoryRunner {
         if (!overview.attacksRemaining) break;
         if (outcome.windowClosed || this.#cooldownLeft() > 0 || this.windowClosedPauseUntil > this.nowMs()) break;
       }
+
+      // Open windows always have priority over preparing a future registration.
+      if (!writes && !this.state.pendingAttack) await this.#prepareRegistration(detailResults);
 
       // 本拍写操作结束后再结算一次待抽签轮次
       await this.#resolvePendingRounds();
@@ -671,7 +678,7 @@ export class TerritoryRunner {
   }
 
   // Bypass the patrol cache after waiting for the write slot, including on retries.
-  async #checkOwnership(slug, contest) {
+  async #checkOwnership(slug, contest, requireEmpty = false) {
     const closesAt = Number(contest?.closesAt);
     const blocked = () => {
       if (!this.#canBegin(slug) || this.#cooldownLeft()) {
@@ -683,9 +690,9 @@ export class TerritoryRunner {
     };
     const pause = blocked();
     if (pause) return pause;
-    if (this.cfg.skipAttackWhenHasTerritory === false) return null;
+    if (!requireEmpty && this.cfg.skipAttackWhenHasTerritory === false) return null;
     const overview = this.lastOverview;
-    const payload = await this.#readEndpoint(["my", "/qpet/territory/my", "复查个人地盘", 0], closesAt > 0);
+    const payload = await this.#readEndpoint(["my", "/qpet/territory/my", "复查个人地盘", 0], !requireEmpty && closesAt > 0);
     const rows = personalRows(payload);
     if (overview !== this.lastOverview || overview.day !== chinaDateKey(this.nowMs())) {
       this.endpointCache.my.ok = false;
@@ -726,10 +733,12 @@ export class TerritoryRunner {
     const slots = detail?.slots;
     if (!Array.isArray(slots)) return false;
     const now = this.nowMs();
+    // A cached target can bring the map read forward, never authorize item use.
     return slots.some((slot) => {
       const opensAt = Number(slot?.contest?.opensAt) || 0;
       const closesAt = Number(slot?.contest?.closesAt) || 0;
-      return Boolean(opensAt && closesAt && now >= opensAt - 5000 && now < closesAt + 1000);
+      return Boolean(opensAt && closesAt && now >= opensAt - 5000 && now < closesAt + 1000) ||
+        (now >= this.nextSupplyCheckAt && this.#upcomingRegistration(detail, slot, now));
     });
   }
 
@@ -974,15 +983,62 @@ export class TerritoryRunner {
     return plans.get(best) ?? null;
   }
 
-  /** 补体力到 target（对齐原版 driverRefillStamina） */
-  async #refillStamina(target, slug, retry, contest) {
+  #upcomingRegistration(detail, slot, now) {
+    const opensAt = Number(slot?.contest?.opensAt);
+    if (!(opensAt > now && opensAt <= now + supplyLeadMs) || !isLotterySlot(detail, slot) ||
+        !(Number(slot.contest.closesAt) > opensAt) || !this.cfg.autoRegister || !this.cfg.supplyEnabled ||
+        !this.cfg.duelFilterEnabled || !this.duelAccountId ||
+        !(this.duel?.enabledFor?.(this.duelAccountId) ?? this.duel?.enabled)) return false;
+    const enemy = occupantId(slot);
+    if (!enemy || enemy === Number(this.cfg.userId) || this.#slotBlocked(slot) ||
+        Object.hasOwn(this.state.pendingRounds, slot.contest.id) ||
+        !eligibleSlot(slot, { cfg:this.cfg, now, attacked:this.state.attackedSlots || [], preheat:true })) return false;
+    return filterByWinRate([slot], this.cfg, () => this.duel.rate(this.duelAccountId, String(enemy))).length > 0;
+  }
+
+  async #prepareRegistration(details) {
+    const now = this.nowMs();
+    if (!details.length || !this.cfg.duelFilterEnabled || !this.cfg.supplyEnabled ||
+        now < this.nextSupplyCheckAt || now < this.windowClosedPauseUntil ||
+        now < this.occupationUntil || this.#cooldownLeft() || !this.holdings || this.holdings.plots.length ||
+        details.some(({detail}) => detail?.slots?.some(isOwnedSlot))) return;
+    let first;
+    for (const { detail, slug } of details) {
+      if (!detail || !this.#canBegin(slug) || this.detailVersions.get(detail) !== this.lastOverview.duelVersion) continue;
+      for (const slot of detail.slots) {
+        if (!this.#upcomingRegistration(detail, slot, now)) continue;
+        const opensAt = Number(slot.contest.opensAt);
+        if (!first || opensAt < first.opensAt) first = { detail, slug, slot, opensAt };
+      }
+    }
+    if (!first) return;
+    const { detail, slug, slot, opensAt } = first;
+    // One account-level check covers all overlapping plots. Do not keep
+    // spending items if inventory use succeeds but its acknowledgement is lost.
+    this.nextSupplyCheckAt = opensAt;
+    const valid = () => this.lastDetail.get(slug) === detail && !this.state.pendingAttack &&
+      this.#canBegin(slug) && this.#upcomingRegistration(detail, slot, this.nowMs());
+    const result = await this.#refillStamina(registrationStamina, slug, null, slot.contest, valid);
+    const name = this.#slotName(slot);
+    if (result.ok) {
+      if (this.registrationNeeds.get(slug)?.needed <= result.after) this.registrationNeeds.delete(slug);
+      const change = result.before === result.after ? `体力充足（${result.after}）` : `已补充体力 ${result.before} → ${result.after}`;
+      this.logger.info("territory", `${name} 报名前检查：${change}，等待开窗`);
+    } else {
+      this.logger.warn("territory", `${name} 报名前未完成补给：${result.reason}`);
+    }
+  }
+
+  /** 提前补给只核对体力，开窗后的提交仍走正常巡检和报名流程。 */
+  async #refillStamina(target, slug, retry, contest, valid = null) {
     if (!this.#canBegin(slug) || this.cfg.supplyEnabled === false) return { ok: false, reason: "已暂停报名或补充体力" };
     if (refilling.has(this.api)) return { ok:false, reason:"正在补充体力" };
     refilling.add(this.api);
     let budget;
     try {
       const before = await this.#readStamina(true);
-      if (before.value >= target) return { ok: true, result: await retry() };
+      if (before.value >= target) return { ok:true, before:before.value, after:before.value, result:await retry?.() };
+      if (valid && !valid()) return { ok:false, reason:"已开窗或候选条件变化" };
       const list = await this.#fetchSupply();
       if (list === null) return { ok: false, reason: "补给接口不可用" };
       const plan = this.#planSupply(list, before.value, target, before.max);
@@ -997,8 +1053,9 @@ export class TerritoryRunner {
       for (const row of plan) {
         const wait = Math.max(0, 400 - (Date.now() - this.staminaUseAt));
         if (wait) await sleep(wait);
-        const pause = await this.#checkOwnership(slug, contest);
+        const pause = await this.#checkOwnership(slug, contest, !!valid);
         if (pause) return pause;
+        if (valid && !valid()) return { ok:false, reason:"已开窗或候选条件变化" };
         // Another personal read is mandatory after use. Don't spend an item
         // when even the earliest possible next check is outside this round.
         if (this.cfg.skipAttackWhenHasTerritory !== false && Number(contest?.closesAt) > 0 &&
@@ -1023,7 +1080,7 @@ export class TerritoryRunner {
         if (Number.isFinite(fresh.value)) after = fresh.value;
         if (after >= target) break;
       }
-      if (after >= target) return { ok: true, result: await retry(budget) };
+      if (after >= target) return { ok:true, before:before.value, after, result:await retry?.(budget) };
       return { ok: false, reason: `补完仍不足 ${after}/${target}`, stamina: after };
     } catch (error) {
       return { ok: false, reason: errorMessage(error) };

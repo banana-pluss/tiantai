@@ -336,6 +336,107 @@ test("a deadline reached during refill skips the item and counts the initial wri
   assert.match(f.state.results[0].detail,/需要：20.*截止/);
 });
 
+function upcoming({delay=30000,rate=0.53,config={},...options}={}) {
+  const slots=[lottery(1),lottery(2)];
+  const f=fixture({slots,stamina:24,target:25,supply:{stamina_bread:{quantity:2}},
+    config:{duelFilterEnabled:true,duelMinRate:53,contributionMin:60,detailTtlMs:60000,...config},...options});
+  for(const slot of slots){
+    slot.coinsPerHour=60;
+    slot.contest.opensAt=f.runner.nowMs()+delay;
+    slot.contest.closesAt=slot.contest.opensAt+5000;
+  }
+  const duel={enabled:true,rate:()=>rate};
+  f.runner.setDuel(duel,"acc1");
+  return {...f,slots,duel};
+}
+
+test("30s lead refreshes a cached map, tops up only once and registers only on opening",async()=>{
+  const f=upcoming({delay:31000});
+  await f.runner.runOnce();
+  assert.ok(!f.reads.includes("/qpet/character"));
+  f.advance(1000);
+  await f.runner.runOnce();
+  assert.deepEqual(f.uses,[["stamina_bread",1]]);
+  assert.equal(f.state.stats.refills,1);
+  assert.equal(f.state.stats.registers,0);
+  assert.deepEqual(f.state.pendingRounds,{});
+  assert.deepEqual(f.state.results,[]);
+  assert.equal(f.runner.pacer.canWrite(7),true);
+  f.advance(28000);
+  await f.runner.runOnce();
+  assert.equal(f.reads.filter(p=>p.endsWith("/character")).length,2);
+  assert.deepEqual(f.writes,[]);
+  f.slots[1].occupier.userId=999;
+  f.duel.rate=(_,id)=>id==="999"?0.38:0.875;
+  f.advance(2000);
+  await f.runner.runOnce();
+  assert.deepEqual(f.writes,["register"]);
+  assert.deepEqual(Object.keys(f.state.pendingRounds),["r1"]);
+  assert.equal(f.uses.length,1);
+});
+
+test("advance supply requires a current passing lottery opponent and all patrol gates",async()=>{
+  for(const options of [{rate:null},{rate:0.529},{remaining:0},{config:{autoRegister:false}},
+    {config:{supplyEnabled:false}},{config:{duelFilterEnabled:false}},{config:{contributionMin:61}},
+    {personal:held,config:{skipAttackWhenHasTerritory:false}},
+    {config:{restEnabled:true,openHourStart:0,openHourEnd:24}}]){
+    const f=upcoming(options);
+    await f.runner.runOnce();
+    assert.equal(f.runner.lastError,"");
+    assert.ok(!f.reads.includes("/qpet/character"),JSON.stringify(options));
+    assert.deepEqual(f.uses,[]);
+    assert.deepEqual(f.writes,[]);
+  }
+  for(const mode of ["disabled","mine","pending","direct","registered","attacked"]){
+    const f=upcoming();
+    if(mode==="disabled")f.duel.enabled=false;
+    for(const slot of f.slots){
+      if(mode==="mine")slot.isMine=true;
+      if(mode==="pending")f.state.pendingRounds[slot.contest.id]={at:Date.now()};
+      if(mode==="direct"){slot.canAttack=false;slot.attackOpensAt=slot.contest.opensAt;delete slot.contest;}
+      if(mode==="registered")slot.contest.myRegistration={status:"registered",roundId:slot.contest.id};
+      if(mode==="attacked")slot.attackedTodayByMe=true;
+    }
+    await f.runner.runOnce();
+    assert.equal(f.runner.lastError,"");
+    assert.ok(!f.reads.includes("/qpet/character"),mode);
+    assert.deepEqual(f.uses,[]);
+  }
+});
+
+test("advance supply rechecks ownership, expiry, switches and the live rate before consuming",async()=>{
+  for(const mode of ["held","opened","paused","below","unknown"]){
+    let checks=0;
+    const f=upcoming({config:{skipAttackWhenHasTerritory:false},personal:()=>{
+      if(++checks===2){
+        if(mode==="held")return held;
+        if(mode==="unknown")return {};
+        if(mode==="paused")f.runner.applyControl({supplyEnabled:false});
+        if(mode==="opened")f.advance(30000);
+        if(mode==="below")f.duel.rate=()=>0.52;
+      }
+      return {mine:[]};
+    }});
+    await f.runner.runOnce();
+    assert.equal(checks,2);
+    assert.deepEqual(f.uses,[],mode);
+    assert.deepEqual(f.writes,[]);
+    assert.ok(f.runner.pacer.canWrite(8));
+  }
+});
+
+test("no advance spend when stamina is sufficient, stock exhausted or writes unavailable",async()=>{
+  for(const options of [{stamina:25},{limit:1},{config:{maxWritesPerMinute:1}},
+    {supply:{stamina_bread:{quantity:1,dailyRemaining:0}}}]){
+    const f=upcoming(options);
+    await f.runner.runOnce();
+    assert.equal(f.runner.lastError,"");
+    assert.deepEqual(f.uses,[]);
+    assert.deepEqual(f.writes,[]);
+    if(options.stamina)assert.ok(!f.reads.includes("/qpet/stamina-supply"));
+  }
+});
+
 test("passing the rate gate keeps the 24/25 rejection and recovers on the next five-second window",async t=>{
   t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.parse("2027-01-01T21:55:10+08:00")});
   const slot=lottery(1);

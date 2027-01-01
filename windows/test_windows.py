@@ -47,7 +47,9 @@ def run(restart,previous=None,patrolled=False):
         print("PASS exact browser assets + private files not served")
         assert visit("/api/login",{"username":"admin","password":password})["ok"]
         assert visit("/api/status")["accounts"][0]["territoryHeld"]==""
-        assert visit("/api/status?view=overview")["version"]==(previous or "1.0.24")
+        assert visit("/api/status?view=overview")["version"]==(previous or "1.0.25")
+        if not previous:
+            assert "开窗前 30 秒".encode() in bundle
         print("PASS panel version, territory display and inactive account ownership")
         assert '结算包含打手奖励'.encode() in visit("/app.js")
         assert "官网上限".encode() in visit("/app.js")
@@ -167,8 +169,9 @@ with tempfile.TemporaryDirectory(prefix="天台 本地测试-") as test:
     assert pointer.read_text('utf8')==str(folder) and list(home.iterdir())==[pointer]
     print("PASS separate EXE directories stay independent of v1.0.21 pointer")
     app=d/exe.name
-    previous = "1.0.23" if os.environ.get("TIANTAI_V1023_EXE") else "1.0.22"
-    legacy = os.environ.get("TIANTAI_V"+previous.replace(".","")+"_EXE")
+    previous = next((v for v in ("1.0.24","1.0.23","1.0.22")
+                     if os.environ.get("TIANTAI_V"+v.replace(".","")+"_EXE")), None)
+    legacy = previous and os.environ["TIANTAI_V"+previous.replace(".","")+"_EXE"]
     if legacy:
         # Seed the legacy directory through the actual previous release before replacing it.
         shutil.copyfile(legacy,app)
