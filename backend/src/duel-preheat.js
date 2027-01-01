@@ -14,6 +14,7 @@ import { availableParallelism } from "node:os";
 // never territory prepare/register. It reuses the shared Pacer for request pacing/rate-limit
 // cooldown and its own small worker limit (default 2).
 import { DuelDaily, DuelDeferred } from "./duel-daily.js";
+import { describeOpponents } from "./territory-history.js";
 import { createFriendSource } from "./duel-friend-source.js";
 import { Pacer, pacerFor } from "./pacer.js";
 import { readJson, writeJsonAtomic, isRateLimitError, chinaDateKey } from "./utils.js";
@@ -143,11 +144,13 @@ export class DuelService {
       runner.lastOverview = null;
       runner.holdings = null;
       runner.lastDetail.clear();
-      runner.opponentLabels?.clear();
       for (const entry of Object.values(runner.endpointCache || {})) entry.ok = false;
       delete runner.cfg.userId;
       this._stamina?.delete(runner.api);
     }
+    const store = runner?.store ?? this.accounts.find(a=>a.id===accountId)?.store;
+    if (store?.get?.("territory")?.opponentHistory)
+      store.update(state=>{delete state.territory.opponentHistory;});
     this.pausedAccounts.delete(accountId);
     this.refreshErrors.delete(accountId);
     if (removed) this.territories.delete(accountId);
@@ -503,7 +506,8 @@ export class DuelService {
       else if (active) summary = `正在预热 ${active} 个对手`;
       else if (!this.#canPrepare(pacer)) summary = "等待写入额度，优先保障地盘请求";
     }
-    const rows = this.territories.get(accountId)?.describeOpponents?.(view.rows) ?? view.rows;
+    const rows = this.territories.get(accountId)?.describeOpponents?.(view.rows) ??
+      describeOpponents(view.rows, this.accounts.find(a=>a.id===accountId)?.store?.get?.("territory")?.opponentHistory, view.day);
     const self = this.daily?.selfStatus(accountId);
     const issue = this.refreshErrors.get(accountId);
     return { ...view, rows, ...this.getControl(accountId), active, summary, self: {

@@ -113,6 +113,7 @@ export class Store {
         changed = true;
         this.state[key].date = date;
         if (key === "territory") {
+          delete this.state.territory.opponentHistory;
           this.state.territory.attackedSlots = [];
           this.state.territory.stats = defaultState().territory.stats;
           this.state.territory.registerBackoffUntil = {};

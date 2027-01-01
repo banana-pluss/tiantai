@@ -223,6 +223,7 @@ work.length = 0;
 const duel2 = await new DuelService({ accounts: [acct], pacer, baseDir: root, logger: () => {}, config: { enabled: true, leadMinutes: 5 }, engine: async () => engine(), timer: false, now: () => clock }).init();
 assert.equal(duel2.rate("acc1", "9001"), 0.4, "rate survives restart the same day");
 assert.equal(duel2.view("acc1").rows.length, rowsBefore);
+assert.equal(duel2.view("acc1").rows.find(row=>row.enemyId==="9001").nickname,"p9001");
 assert.equal(prepareCalls, 2, "restart itself does not prepare");
 clock += 24 * 3600 * 1000;
 assert.equal(duel2.rate("acc1", "9001"), null, "yesterday's rate is not served on a new day");

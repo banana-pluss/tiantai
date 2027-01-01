@@ -218,8 +218,21 @@ console.log("PASS actual direct and lottery writes respect gates, switches, thre
   runner.state.lastFetchAt.happy_town = 0;
   await runner.runOnce();
   assert.deepEqual(duel.view("acc1").rows.find(r => String(r.enemyId) === "101").locations, ["开心小镇 · 格3"]);
-  runner.lastOverview.day = "2000-01-01";
-  assert.equal(duel.view("acc1").rows.find(r => String(r.enemyId) === "101").nickname, undefined);
+  const restarted = makeRunner();
+  const persisted = JSON.parse(JSON.stringify(runner.state));
+  restarted.store.update(state=>{state.territory=persisted;});
+  duel.registerTerritory("acc1",restarted);
+  const restored=()=>duel.view("acc1").rows.find(r=>r.enemyId==="101");
+  assert.equal(restored().nickname,"敌101");
+  assert.deepEqual(restored().locations,["开心小镇 · 格3"]);
+  assert.equal(restarted.lastOverview,null);
+  assert.deepEqual(restarted.duelTargets(),[]);
+  assert.deepEqual(prepares,[101,102]);
+  restarted.api.nowMs=()=>now+86400000;
+  assert.equal(restored().nickname,undefined);
+  assert.equal(restored().locations,undefined);
+  await duel.forgetAccount("acc1");
+  assert.equal(restarted.state.opponentHistory,undefined);
   await duel.stop();
   console.log("PASS end-to-end preheat and filter follow the current occupant, not the slot id");
 }

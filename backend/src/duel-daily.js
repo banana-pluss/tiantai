@@ -244,7 +244,16 @@ export class DuelDaily {
     let rows = [];
     if (record && cached?.version===version) rows=cached.rows;
     else if (record) {
-      rows=Object.freeze(Object.keys(record.enemies).map(id=>Object.freeze(this.#row(record,id,version))));
+      rows=Object.freeze(Object.keys(record.enemies).map(id=>{
+        const row=this.#row(record,id,version);
+        // Older releases saved the defender but kept map labels in memory only.
+        const defender=record.enemies[id]?.input?.defender;
+        if (String(defender?.user_id)===id && typeof defender?.nickname==="string") {
+          const name=defender.nickname.trim().slice(0,80);
+          if (name && name!=="角色"+id) row.nickname=name;
+        }
+        return Object.freeze(row);
+      }));
       this.displayRows.set(record,{version,rows});
     }
     let status = "empty";

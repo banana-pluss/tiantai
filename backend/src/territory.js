@@ -1,4 +1,4 @@
-import { appendReport, observeLand } from "./territory-history.js";
+import { appendReport, observeLand, rememberOpponents, describeOpponents } from "./territory-history.js";
 import { randomUUID } from "node:crypto";
 import { Pacer, pacerFor, reserveWrites } from "./pacer.js";
 import { refilling } from "./dungeon-stamina.js";
@@ -127,7 +127,6 @@ export class TerritoryRunner {
     };
     this.lastDetail = new Map();
     this.detailVersions = new WeakMap();
-    this.opponentLabels = new Map();
     this.windowClosedPauseUntil = 0;
     this.lastWriteAt = 0;
     this.staminaCache = { value: 0, at: 0 };
@@ -198,16 +197,11 @@ export class TerritoryRunner {
         labels.set(key, label);
       }
     }
-    for (const [id,label] of labels) {
-      this.opponentLabels.delete(id);
-      this.opponentLabels.set(id, label);
-    }
-    while (this.opponentLabels.size > 2000) this.opponentLabels.delete(this.opponentLabels.keys().next().value);
+    rememberOpponents(this.store, this.detailDay, labels);
   }
 
   describeOpponents(rows) {
-    if (!rows.length || this.lastOverview?.day !== chinaDateKey(this.nowMs())) return rows;
-    return rows.map(row => ({ ...row, ...this.opponentLabels.get(String(row.enemyId)) }));
+    return describeOpponents(rows, this.state.opponentHistory, chinaDateKey(this.nowMs()));
   }
 
   // Read each opponent's daily rate once, after all ordinary eligibility gates.
@@ -374,7 +368,6 @@ export class TerritoryRunner {
       if (this.detailDay !== today) {
         this.detailDay = today;
         this.lastDetail.clear();
-        this.opponentLabels.clear();
       }
       this.lastOverview = { day: today, mineList: [...overview.mine], mineUnknown: !this.holdings,
         attacksRemaining: overview.attacksRemaining, maps: overview.maps };

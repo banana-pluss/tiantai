@@ -100,7 +100,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
   <span v-else-if="!filtered">{{duel?.enabled?'优先选择胜率高的对手，未就绪的排在最后':'本账号未开启预热，胜率筛选未生效'}}</span>
   <el-popover trigger="click" :width="275" placement="bottom">
    <template #reference><button class="link"><Info/>估算说明</button></template>
-   提前 {{duel?.leadMinutes??5}} 分钟获取配置，本地模拟 {{duel?.trials||1000}} 场。同一账号当天跨地图复用结果，胜率仅供参考。地块为本次运行中当日最后一次巡检看到的位置，占领者可能变化。取数失败当天不再请求，已取到配置的模拟失败可在本地重算。
+   提前 {{duel?.leadMinutes??5}} 分钟获取配置，本地模拟 {{duel?.trials||1000}} 场。同一账号当天跨地图复用结果，胜率仅供参考。地块为今天最后一次看到该对手的位置，占领者可能变化。取数失败当天不再请求，已取到配置的模拟失败可在本地重算。
   </el-popover>
   <span v-if="duel?.summary">{{duel.summary}}</span>
  </div>
@@ -130,8 +130,9 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
   <tbody>
    <tr v-for="r in visibleDuels" :key="r.enemyId" :class="duelGroup(r)">
     <td class="enemy">
-     <b v-if="r.nickname">{{r.nickname}}</b><span :class="{muted:r.nickname}">{{r.enemyId}}</span>
+     <b>{{r.nickname||'昵称未知'}}</b><span class="muted">ID {{r.enemyId}}</span>
      <small v-if="r.locations?.length" :title="r.locations.join('、')">{{r.locations.join('、')}}</small>
+     <small v-else>暂无巡检记录</small>
     </td>
     <td class="score">
      <div v-if="rate(r)!==null" class="meter">

@@ -19,7 +19,7 @@ def visit(url,body=None,status=200):
 
 def save(path,data):path.write_text(json.dumps(data,ensure_ascii=False),'utf-8')
 def load(path):return json.loads(path.read_text('utf-8'))
-def run(restart,previous=False):
+def run(restart,previous=False,patrolled=False):
     global client
     client=request.build_opener(request.ProxyHandler({}), request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     p=subprocess.Popen([app,"--no-browser"],creationflags=subprocess.CREATE_NO_WINDOW)
@@ -47,7 +47,7 @@ def run(restart,previous=False):
         print("PASS exact browser assets + private files not served")
         assert visit("/api/login",{"username":"admin","password":password})["ok"]
         assert visit("/api/status")["accounts"][0]["territoryHeld"]==""
-        assert visit("/api/status?view=overview")["version"]==("1.0.20" if previous else "1.0.22")
+        assert visit("/api/status?view=overview")["version"]==("1.0.22" if previous else "1.0.23")
         print("PASS panel version, territory display and inactive account ownership")
         assert '结算包含打手奖励'.encode() in visit("/app.js")
         assert "官网上限".encode() in visit("/app.js")
@@ -56,6 +56,17 @@ def run(restart,previous=False):
         assert runs[0]['fighterRewarded'] and not runs[1].get('fighterRewarded')
         print("PASS furnace settlement warnings for existing history")
         status=visit("/api/status?account=acc1")
+        opponents={r["enemyId"]:r for r in status["duel"]["rows"]}
+        assert opponents["321"]["rate"]==0.8
+        if previous:
+            assert "nickname" not in opponents["321"]
+        else:
+            assert opponents["321"]["nickname"]=="快照对手"
+            assert "nickname" not in opponents["323"]
+            assert "input" not in opponents["321"]
+            if patrolled:
+                assert opponents["322"]["locations"]==["开心小镇 · 市集"]
+                assert opponents["322"]["nickname"]=="巡检对手"
         if not restart:
             visit("/api/me/theme",{"theme":"night"})
             visit("/api/farm/control?account=acc1",{"enabled":False,"eveningStartMinutes":1123,"accelerateAfterPlant":True})
@@ -83,7 +94,7 @@ def run(restart,previous=False):
             assert status['territoryControl']['smartOrder'] and status['territoryControl']['duelMinRate']==62.5
             print("PASS restart retains admin, theme, farm, notification, tower, boss, furnace team, territory and preheat")
         if not previous and os.environ.get("TIANTAI_UI_CHECK"):
-            subprocess.run(["node",root/"test_ui.cjs"],input=json.dumps(dict(base=base,password=password,restart=restart,profile=str(d/'browser'))).encode(),timeout=50,check=True,creationflags=subprocess.CREATE_NO_WINDOW)
+            subprocess.run(["node",root/"test_ui.cjs"],input=json.dumps(dict(base=base,password=password,restart=restart,patrolled=patrolled,profile=str(d/'browser'))).encode(),timeout=50,check=True,creationflags=subprocess.CREATE_NO_WINDOW)
         assert cli("--stop")==0
         assert p.wait(timeout=35)==0
         assert 'Stopped 0' in (folder/'launcher.log').read_text('utf-8').splitlines()[-1]
@@ -111,6 +122,11 @@ with tempfile.TemporaryDirectory(prefix="天台 本地测试-") as test:
     history=[dict(bidderIndex=0,state='done',fighterDetached=True,rewards=[{}, {},reward])
              for reward in [dict(confirmed=True,items=[dict(name='test',count=25)]),dict(confirmed=False)]]
     save(folder/'furnace.json',{owner:dict(members=[dict(id=i,name=i,username=i) for i in "abc"],teams=[],history=history,revision="test")})
+    today=time.strftime('%Y-%m-%d',time.gmtime(time.time()+8*3600))
+    enemies={str(i):dict(state="ready",input=dict(defender=dict(user_id=i,nickname=name)))
+             for i,name in [(321,"快照对手"),(322,"旧昵称"),(323,"角色323")]}
+    scores={i:dict(engineVersion="duel-engine-v2:fixture",wins=800,draws=0,trials=1000) for i in enemies}
+    save(folder/'duel.json',dict(version=1,accounts=dict(acc1=dict(day=today,enemies=enemies,scores=scores))))
     cfg=load(folder/'config.json')
     assert cfg['accounts']==[] and not cfg['dashboard']['cookieSecure']
     with socket.socket() as sock:
@@ -151,9 +167,9 @@ with tempfile.TemporaryDirectory(prefix="天台 本地测试-") as test:
     assert pointer.read_text('utf8')==str(folder) and list(home.iterdir())==[pointer]
     print("PASS separate EXE directories stay independent of v1.0.21 pointer")
     app=d/exe.name
-    if os.environ.get('TIANTAI_V1020_EXE'):
+    if os.environ.get('TIANTAI_V1022_EXE'):
         # Seed the legacy directory through the actual previous release before replacing it.
-        shutil.copyfile(os.environ['TIANTAI_V1020_EXE'],app)
+        shutil.copyfile(os.environ['TIANTAI_V1022_EXE'],app)
         (folder/'duel-control.json').unlink()
         (folder/'accounts/acc1/config.json').unlink()
         (folder/'accounts/acc1/state.json').unlink()
@@ -161,13 +177,17 @@ with tempfile.TemporaryDirectory(prefix="天台 本地测试-") as test:
         save(folder/'furnace.json',{owner:dict(members=[dict(id=i,name=i,username=i) for i in "abc"],teams=[],history=history,revision="old")})
         run(False,previous=True)
         shutil.copyfile(exe,app)
-        print("PASS v1.0.20 saved settings, replaced only EXE")
+        print("PASS v1.0.22 saved settings, replaced only EXE")
     run(True)
+    stateFile=folder/'accounts/acc1/state.json'
+    state=load(stateFile)
+    state["territory"]["opponentHistory"]=dict(day=today,order=["322"],byId={"322":dict(nickname="巡检对手",locations=["开心小镇 · 市集"])})
+    save(stateFile,state)
     assert pointer.read_text('utf8')==str(folder) and list(home.iterdir())==[pointer]
     # Keep the EXE name and directory stable and refresh an obsolete runtime in place.
     (runtime/'local.mjs').write_text('obsolete','utf8')
     shutil.copyfile(exe,app)
-    run(True)
+    run(True,patrolled=True)
     assert (runtime/'local.mjs').read_bytes()==(root/'local.mjs').read_bytes()
     assert len(list(runtime.rglob('node.exe')))==1
     print("PASS in-place EXE replacement, runtime reuse and original profile")
