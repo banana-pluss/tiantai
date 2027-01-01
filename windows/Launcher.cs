@@ -16,13 +16,14 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("天台")]
 [assembly: AssemblyProduct("天台本地版")]
 [assembly: AssemblyDescription("天台 · 本地账号管理和任务面板")]
-[assembly: AssemblyVersion("1.0.21.0")]
+[assembly: AssemblyVersion("1.0.22.0")]
 
 internal static partial class Launcher {
     const string Title = "天台本地版";
-    static string Data;
-    static string Config { get { return Path.Combine(Data, "config.json"); } }
-    static readonly string Runtime = Path.Combine(Home, Build.Id);
+    static readonly string Home = AppDomain.CurrentDomain.BaseDirectory;
+    static readonly string Data = Path.Combine(Home, FolderName);
+    static readonly string Config = Path.Combine(Data, "config.json");
+    static readonly string Runtime = Path.Combine(Home, "tiantai-runtime");
     static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
     static readonly object Gate = new object();
     static readonly ManualResetEvent Ready = new ManualResetEvent(false);
@@ -48,7 +49,7 @@ internal static partial class Launcher {
         catch (Exception e) { Failure("无法打开 " + target + "\n" + e.Message); }
     }
     static void Unpack() {
-        Directory.CreateDirectory(Runtime);
+        EnsureLocalFolder(Runtime);
         using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("tiantai.zip"))
         using (var archive = new ZipArchive(stream, ZipArchiveMode.Read))
         using (var reader = new StreamReader(archive.GetEntry("manifest.txt").Open(), Utf8)) {
@@ -60,7 +61,7 @@ internal static partial class Launcher {
                 if (File.Exists(file)) {
                     using (var existing = File.OpenRead(file)) if (Hash(existing)==expected) continue;
                 }
-                Directory.CreateDirectory(Path.GetDirectoryName(file));
+                EnsureLocalFolder(Path.GetDirectoryName(file));
                 string temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try {
                     using (var src=archive.GetEntry(name).Open())
@@ -312,10 +313,6 @@ internal static partial class Launcher {
         quiet=Array.IndexOf(args,"--no-browser")>=0 || init || stop;
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        try {
-            Data=SelectDirectory(stop);
-            if(Data==null) return 0;
-        } catch(Exception e) { Failure(e.Message); return 1; }
         string key;
         using(var id=new MemoryStream(Utf8.GetBytes(Data.ToUpperInvariant()))) key=@"Local\Tiantai-"+Hash(id).Substring(0,24);
         bool first;
@@ -329,20 +326,22 @@ internal static partial class Launcher {
             }
             if (stop) return 0;
             try {
-                if(!existingProfile) Directory.CreateDirectory(Data);
+                if(!Directory.Exists(Data) && File.Exists(ProfileMarker))
+                    throw new IOException("原数据目录缺失，请把完整的 qpet-api-bot-data 恢复到程序旁再启动。");
+                EnsureLocalFolder(Data);
                 using (var dataLock=new FileStream(Path.Combine(Data,"tiantai.lock"),FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None)) {
                     try {
                         Log("Launching " + Build.Id);
-                        using (var install=new Mutex(false,@"Local\Tiantai-Extract-"+Build.Id)) {
-                            try { install.WaitOne(); } catch(AbandonedMutexException) {}
-                            try { Unpack(); } finally { install.ReleaseMutex(); }
-                        }
-                        string[] result=Setup(existingProfile?"check-existing":"check",null).Split('|');
+                        // Keep the installation lock while verifying and refreshing the shared runtime.
+                        Unpack();
+                        bool known=File.Exists(ProfileMarker) || File.Exists(Path.Combine(Data,"users.json")) ||
+                            Directory.Exists(Path.Combine(Data,"accounts"));
+                        string[] result=Setup(known?"check-existing":"check",null).Split('|');
                         int port=int.Parse(result[0]);
                         address="http://127.0.0.1:"+port+"/";
                         if(init) {
                             using(var sr=new StreamReader(Console.OpenStandardInput(),Utf8)) Setup("init",sr.ReadToEnd().TrimEnd('\r','\n'));
-                            RememberDirectory();
+                            MarkInitialized();
                             return 0;
                         }
                         var probe=new TcpListener(IPAddress.Loopback,port);
@@ -354,11 +353,14 @@ internal static partial class Launcher {
                             if(!FirstRun()) return 0;
                         }
                         StartBackend();
-                        RememberDirectory();
+                        MarkInitialized();
                         MainLoop(show,quit);
                         return 0;
                     } finally { Shutdown(); }
                 }
+            } catch(UnauthorizedAccessException) {
+                Failure("无法写入程序目录，请将天台.exe 和数据目录放在有写入权限的文件夹内。");
+                return 1;
             } catch(Exception e) { Failure(e.Message); return 1; }
             finally {mutex.ReleaseMutex();}
         }

@@ -73,7 +73,7 @@ internal static partial class Launcher {
     }
     static void BeginUpdate(ToolStripItem check,ToolStripItem download) {
         if(preparing!=null || checking!=null || offered==null || offered<=Current) return;
-        if(MessageBox.Show("更新到 v"+offered+"？请先结束正在进行的战斗。\n下载并校验成功后将停止任务，备份数据和旧程序，再替换程序并重新启动。\n数据备份含登录信息，请妥善保管。\n"+DataBackupDir,
+        if(MessageBox.Show("更新到 v"+offered+"？请先结束正在进行的战斗。\n下载并校验成功后将停止任务，备份数据和旧程序，再原地替换 EXE 并重启。账号和设置继续从程序旁的 qpet-api-bot-data 读取。\n数据备份含登录信息，请妥善保管。\n"+DataBackupDir,
             Title,MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes) return;
         check.Enabled=download.Enabled=false;
         download.Text="正在下载并校验…";
@@ -115,16 +115,12 @@ internal static partial class Launcher {
             foreach(var item in zip.Entries) using(var input=item.Open()) input.CopyTo(Stream.Null);
         }
     }
-    static string DataBackupDir { get { return Path.Combine(Path.GetDirectoryName(Data),"tiantai-backups"); } }
+    static string DataBackupDir { get { return Path.Combine(Home,"tiantai-backups"); } }
     static void Install() {
-        string backupDir=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"tiantai-backups");
-        Directory.CreateDirectory(backupDir);
-        if((File.GetAttributes(backupDir)&FileAttributes.ReparsePoint)!=0) throw new IOException("备份目录不能是链接");
-        Directory.CreateDirectory(DataBackupDir);
-        if((File.GetAttributes(DataBackupDir)&FileAttributes.ReparsePoint)!=0) throw new IOException("数据备份目录不能是链接");
+        EnsureLocalFolder(DataBackupDir);
         string name="v"+Current+"-"+DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
-        string prefix=Path.Combine(backupDir,name);
-        Backup(Data,Path.Combine(DataBackupDir,name+".zip"));
+        string prefix=Path.Combine(DataBackupDir,name);
+        Backup(Data,prefix+".zip");
         var info=new ProcessStartInfo(Path.Combine(Runtime,"Apply.exe")) {UseShellExecute=false,CreateNoWindow=true};
         info.Arguments=Process.GetCurrentProcess().Id+" \""+Application.ExecutablePath+"\" \""+staged[0]+"\" "+staged[1]+" \""+prefix+".exe.bak\"";
         using(var child=Process.Start(info)) {}

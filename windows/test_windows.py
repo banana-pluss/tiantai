@@ -47,7 +47,7 @@ def run(restart,previous=False):
         print("PASS exact browser assets + private files not served")
         assert visit("/api/login",{"username":"admin","password":password})["ok"]
         assert visit("/api/status")["accounts"][0]["territoryHeld"]==""
-        assert visit("/api/status?view=overview")["version"]==("1.0.20" if previous else "1.0.21")
+        assert visit("/api/status?view=overview")["version"]==("1.0.20" if previous else "1.0.22")
         print("PASS panel version, territory display and inactive account ownership")
         assert '结算包含打手奖励'.encode() in visit("/app.js")
         assert "官网上限".encode() in visit("/app.js")
@@ -100,7 +100,8 @@ with tempfile.TemporaryDirectory(prefix="天台 本地测试-") as test:
     home=d/'用户目录'
     os.environ['TIANTAI_WINDOWS_HOME']=str(home)
     app=Path(shutil.copy2(exe,d))
-    folder=home/'qpet-api-bot-data'
+    folder=d/'qpet-api-bot-data'
+    runtime=d/'tiantai-runtime'
     assert cli("--init-stdin",data=password.encode())==0
     original=(folder/'users.json').read_bytes()
     assert password.encode() not in original
@@ -129,20 +130,26 @@ with tempfile.TemporaryDirectory(prefix="天台 本地测试-") as test:
     assert load(folder/'duel-control.json')['accounts']['acc1']
     assert load(folder/'accounts/acc1/config.json')['territory']['duelMinRate']==62.5
     assert password not in (folder/'launcher.log').read_text("utf-8")
-    assert not (d/'qpet-api-bot-data').exists()
+    assert not home.exists()
+    assert (runtime/'node.exe').is_file() and (runtime/'Apply.exe').is_file()
+    assert not (runtime/'config.json').exists()
     tasks=load(next((folder/'task-backups').glob('*.json')))
     assert tasks['accounts'][0]['territory']['smartOrder']
     assert password not in json.dumps(tasks)
     print("PASS portable layout and daily configuration backup")
-    update=d/'新版'
+    # A stale v1.0.21 pointer must not redirect a new or existing installation.
+    home.mkdir()
+    pointer=home/'data-directory.txt'
+    pointer.write_text(str(folder),'utf8')
+    update=d/'独立安装'
     update.mkdir()
     app=Path(shutil.copy2(exe,update/'新版.exe'))
-    run(True)
-    assert not (update/'qpet-api-bot-data').exists()
-    # Simulate the old layout without a profile pointer.
-    folder=folder.rename(d/'qpet-api-bot-data')
-    pointer=home/'data-directory.txt'
-    pointer.unlink()
+    assert cli("--init-stdin",data=secrets.token_hex(14).encode())==0
+    other=update/'qpet-api-bot-data'
+    assert load(other/'config.json')['accounts']==[]
+    assert (other/'users.json').read_bytes()!=(folder/'users.json').read_bytes()
+    assert pointer.read_text('utf8')==str(folder) and list(home.iterdir())==[pointer]
+    print("PASS separate EXE directories stay independent of v1.0.21 pointer")
     app=d/exe.name
     if os.environ.get('TIANTAI_V1020_EXE'):
         # Seed the legacy directory through the actual previous release before replacing it.
@@ -156,12 +163,14 @@ with tempfile.TemporaryDirectory(prefix="天台 本地测试-") as test:
         shutil.copyfile(exe,app)
         print("PASS v1.0.20 saved settings, replaced only EXE")
     run(True)
-    assert Path(pointer.read_text('utf8'))==folder
-    app=update/'新版.exe'
+    assert pointer.read_text('utf8')==str(folder) and list(home.iterdir())==[pointer]
+    # Keep the EXE name and directory stable and refresh an obsolete runtime in place.
+    (runtime/'local.mjs').write_text('obsolete','utf8')
+    shutil.copyfile(exe,app)
     run(True)
-    assert not (home/'qpet-api-bot-data').exists()
-    assert not (update/'qpet-api-bot-data').exists()
-    print("PASS legacy discovery, relocated EXE and same settings")
+    assert (runtime/'local.mjs').read_bytes()==(root/'local.mjs').read_bytes()
+    assert len(list(runtime.rglob('node.exe')))==1
+    print("PASS in-place EXE replacement, runtime reuse and original profile")
     (folder/'users.json').rename(folder/'users.bak')
     assert cli("--init-stdin",data=password.encode())==1
     assert not (folder/'users.json').exists()

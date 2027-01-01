@@ -13,6 +13,7 @@ windows/dist/
 windows/Build.cs
 windows/Apply.exe
 qpet-api-bot-data/
+tiantai-runtime/
 tiantai-backups/
 *.tar.gz
 *.tar.xz

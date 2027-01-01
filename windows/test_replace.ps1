@@ -15,6 +15,12 @@ $zip=Join-Path $folder 'data.zip'
 [IO.File]::WriteAllText((Join-Path $data 'accounts/a/state.json'),'{"held":1}')
 [IO.File]::WriteAllText((Join-Path $data 'tiantai.lock'),'lock')
 $launcher.GetMethod('Backup',$flags).Invoke($null,[string[]]@($data,$zip))
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive=[IO.Compression.ZipFile]::OpenRead($zip)
+try {
+    if ($null -eq $archive.GetEntry('qpet-api-bot-data/accounts/a/state.json') -or
+        $null -ne $archive.GetEntry('qpet-api-bot-data/tiantai.lock')) {throw 'Wrong backup contents'}
+} finally { $archive.Dispose() }
 [IO.File]::WriteAllText($target,'old-version')
 [IO.File]::Copy($Executable,$stage)
 $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($stage)
@@ -32,4 +38,6 @@ try {$replace.Invoke($null,[string[]]@($target,$stage,'invalid',$backup))} catch
 if (!$rejected -or [IO.File]::ReadAllText($target) -ne 'old-version') { throw 'Failed checksum guard' }
 $replace.Invoke($null,[string[]]@($target,$stage,$hash,$backup))
 if ([IO.File]::ReadAllText($backup) -ne 'old-version' -or (Get-ArtifactDigest $target) -ne $hash) {throw 'Failed replace'}
-Write-Output 'PASS update checksum guard, atomic swap and old version backup'
+if ([IO.File]::ReadAllText((Join-Path $data 'accounts/a/state.json')) -ne '{"held":1}' -or
+    [IO.File]::ReadAllText((Join-Path $data 'config.json')) -ne '{}') {throw 'Update modified existing data'}
+Write-Output 'PASS update checksum guard, atomic swap, preserved data and both backups'
