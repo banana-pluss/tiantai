@@ -132,6 +132,7 @@ export class TerritoryRunner {
     this.staminaCache = { value: 0, at: 0 };
     this.staminaUseAt = 0;
     this.supplyAttempts = 0;
+    this.registrationNeeds = new Map();
     this.quietLoggedDate = "";
     this.lastQuietLogAt = 0;
     this.duel = null;
@@ -368,6 +369,7 @@ export class TerritoryRunner {
       if (this.detailDay !== today) {
         this.detailDay = today;
         this.lastDetail.clear();
+        this.registrationNeeds.clear();
       }
       this.lastOverview = { day: today, mineList: [...overview.mine], mineUnknown: !this.holdings,
         attacksRemaining: overview.attacksRemaining, maps: overview.maps };
@@ -458,7 +460,13 @@ export class TerritoryRunner {
         // Earlier writes can consume the remaining time in a lottery window.
         const now = this.nowMs();
         if (!eligibleSlot(slot, { cfg: this.cfg, now, attacked: this.state.attackedSlots || [] })) {
-          if (Number(slot.contest?.closesAt) > 0 && now >= Number(slot.contest.closesAt)) this.skips.expired++;
+          if (Number(slot.contest?.closesAt) > 0 && now >= Number(slot.contest.closesAt)) {
+            this.skips.expired++;
+            const roundId = String(slot.contest.id);
+            if (isLotterySlot(detail, slot) && !Object.hasOwn(this.state.pendingRounds, roundId)) {
+              this.#missedWindow({ mapName:map, slotName:this.#slotName(slot), roundId }, "排队时报名窗口已截止");
+            }
+          }
           continue;
         }
         const outcome = isLotterySlot(detail, slot)
@@ -991,6 +999,12 @@ export class TerritoryRunner {
         if (wait) await sleep(wait);
         const pause = await this.#checkOwnership(slug, contest);
         if (pause) return pause;
+        // Another personal read is mandatory after use. Don't spend an item
+        // when even the earliest possible next check is outside this round.
+        if (this.cfg.skipAttackWhenHasTerritory !== false && Number(contest?.closesAt) > 0 &&
+            this.nowMs() + Math.max(0, this.pacer.lastReadAt + Number(this.cfg.readGapMs) - Date.now()) >= Number(contest.closesAt)) {
+          return { ok:false, expired:true, reason:"报名窗口将在下次地盘复查前截止，未使用补给" };
+        }
         if (this.cfg.supplyEnabled === false ||
             this.supplyAttempts >= Math.floor(this.cfg.supplyMaxAttempts))
           return { ok: false, reason: "补给条件已变化或次数已达上限" };
@@ -1016,6 +1030,10 @@ export class TerritoryRunner {
     } finally { budget?.release(); refilling.delete(this.api); }
   }
 
+  #missedWindow(attempt, reason) {
+    this.#recordResult({ ...attempt, status:"未报名（窗口已截止）", detail:reason, tone:"warning", final:true });
+  }
+
   async #register(slot, detail, mapName, slug) {
     const roundId = String(slot.contest.id);
     if (Object.hasOwn(this.state.pendingRounds, roundId)) return { ok: false, skipped: true };
@@ -1037,17 +1055,35 @@ export class TerritoryRunner {
     catch (error) { clear(); throw error; }
 
     const submit = reserved => this.#apiWrite("/qpet/territory/register", body, `报名 ${slotName}`, slug, reserved, slot.contest);
-    let res = await submit();
-    const shortage = !res.ok && this.#staminaShortage(res.reason);
-    if (shortage) {
+    // A failed registration plus two more ownership reads can exceed a short window.
+    // Use only a recent, explicit requirement from this account and map. Re-read
+    // stamina and inventory, and retain the normal ownership and quota checks.
+    const hint = this.registrationNeeds.get(slug);
+    const preflight = this.cfg.supplyEnabled !== false && Number(slot.contest.closesAt) > this.nowMs() &&
+      hint?.until > this.nowMs();
+    let res;
+    if (preflight) {
+      const ready = await this.#refillStamina(hint.needed, slug, submit, slot.contest);
+      if (ready.ok) res = ready.result;
+      else if (ready.paused || ready.expired) res = ready;
+      else this.logger.warn("territory", `${slotName} 报名前补给未完成：${ready.reason}`);
+    }
+    res ??= await submit();
+    const rejection = res.error ? res.reason : "";
+    const shortage = this.#staminaShortage(rejection);
+    if (shortage && !preflight) {
       const need = shortage.needed || 20;
       this.logger.warn("territory", `${slotName} 体力不足（需 ${need}），尝试补充体力…`);
       const refilled = await this.#refillStamina(need, slug, submit, slot.contest);
       if (refilled.paused || refilled.expired) res = refilled;
       else if (refilled.ok) res = refilled.result;
       else this.logger.warn("territory", `${slotName} 接口补给未成功：${refilled.reason}`);
+      if (res.expired && shortage.needed > 0 && shortage.needed <= 300) {
+        this.registrationNeeds.set(slug, { needed:shortage.needed, until:this.nowMs() + 10 * 60_000 });
+      }
     }
     if (res.ok) {
+      this.registrationNeeds.delete(slug);
       const inner = res.data?.data?.data ?? res.data?.data ?? res.data;
       const reg = inner?.registration ?? inner;
       const cls = this.#classifyRegistration(reg, "registered");
@@ -1069,7 +1105,7 @@ export class TerritoryRunner {
       await this.store.flush();
       return { ok:true, occupied:cls.occupied, remaining:this.lastOverview?.attacksRemaining };
     }
-    if (this.#staminaShortage(res.reason)) this.skips.stamina++;
+    if (shortage) this.skips.stamina++;
     const windowClosed = /本轮未开放|报名已截止|已结束|未开放/.test(res.reason || "");
     const status = res.error?.status;
     const definite = status > 0 && status < 500 && status !== 408;
@@ -1080,7 +1116,15 @@ export class TerritoryRunner {
       return { ok:false };
     }
     clear();
+    if (shortage && !res.error) {
+      // The first POST was explicitly rejected even if a local guard stopped
+      // the refill or retry. Keep that response when removing the pending round.
+      const detail = `${rejection}。未能重试：${res.reason}`;
+      this.logger.warn("territory", `${slotName} 报名失败：${detail}`);
+      this.#recordResult({ ...attempt, status:"报名失败（体力不足）", detail, tone:"warning", final:true });
+    }
     if (res.paused || res.expired) {
+      if (res.expired && !shortage) this.#missedWindow(attempt, "提交前复查：" + res.reason);
       if (!shortage) this.store.update(state => { delete state.territory.lastRegisterAtByRound[roundId]; });
       await this.store.flush();
       return { ...res, submitted: Boolean(shortage) };
@@ -1098,7 +1142,7 @@ export class TerritoryRunner {
       this.#recordResult({ ...attempt, status:windowClosed?"报名窗口已关闭":"报名失败", detail:res.reason, tone:"warning", final:true });
     }
     await this.store.flush();
-    return { ok:false, skipped:!res.error, windowClosed };
+    return { ok:false, skipped:!res.error && !shortage, windowClosed };
   }
 
   async #attack(slot, detail, mapName, slug) {
@@ -1239,7 +1283,7 @@ export class TerritoryRunner {
         detail: String(detail || ""),
         tone: ["success", "warning", "neutral"].includes(tone) ? tone : "neutral",
         final: Boolean(final),
-        rank: Number.isInteger(rank) ? rank : (Number.isInteger(prev?.rank) ? prev.rank : null),
+        rank: Number.isInteger(rank) ? rank : (prev?.roundId === roundId && Number.isInteger(prev.rank) ? prev.rank : null),
         roundId: String(roundId || prev?.roundId || ""),
         steps,
       };

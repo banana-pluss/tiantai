@@ -95,7 +95,7 @@ const canOpen=(r:BattleReport)=>!!r.detail||!!r.steps?.some(s=>s.detail)||(r.ste
   <small>历史保留近 30 天，最多 1500 条</small>
  </div>
  <div class="note" v-if="isDuel">
-  <span v-if="filtered">最低胜率 <b>{{control.duelMinRate}}%</b>，旧配置、未就绪或未达标的对手会被跳过</span>
+  <span v-if="filtered">最低胜率 <b>{{control.duelMinRate}}%</b>，仅筛选当前配置下已就绪的对手。达标后还需等报名窗口开放，提交结果请看最近战报</span>
   <span v-if="control.smartOrder&&duel?.enabled">智能排序 · 胜率 × 每小时贡献</span>
   <span v-else-if="!filtered">{{duel?.enabled?'优先选择胜率高的对手，未就绪的排在最后':'本账号未开启预热，胜率筛选未生效'}}</span>
   <el-popover trigger="click" :width="275" placement="bottom">

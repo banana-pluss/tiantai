@@ -19,7 +19,7 @@ def visit(url,body=None,status=200):
 
 def save(path,data):path.write_text(json.dumps(data,ensure_ascii=False),'utf-8')
 def load(path):return json.loads(path.read_text('utf-8'))
-def run(restart,previous=False,patrolled=False):
+def run(restart,previous=None,patrolled=False):
     global client
     client=request.build_opener(request.ProxyHandler({}), request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     p=subprocess.Popen([app,"--no-browser"],creationflags=subprocess.CREATE_NO_WINDOW)
@@ -47,7 +47,7 @@ def run(restart,previous=False,patrolled=False):
         print("PASS exact browser assets + private files not served")
         assert visit("/api/login",{"username":"admin","password":password})["ok"]
         assert visit("/api/status")["accounts"][0]["territoryHeld"]==""
-        assert visit("/api/status?view=overview")["version"]==("1.0.22" if previous else "1.0.23")
+        assert visit("/api/status?view=overview")["version"]==(previous or "1.0.24")
         print("PASS panel version, territory display and inactive account ownership")
         assert '结算包含打手奖励'.encode() in visit("/app.js")
         assert "官网上限".encode() in visit("/app.js")
@@ -58,7 +58,7 @@ def run(restart,previous=False,patrolled=False):
         status=visit("/api/status?account=acc1")
         opponents={r["enemyId"]:r for r in status["duel"]["rows"]}
         assert opponents["321"]["rate"]==0.8
-        if previous:
+        if previous=="1.0.22":
             assert "nickname" not in opponents["321"]
         else:
             assert opponents["321"]["nickname"]=="快照对手"
@@ -167,17 +167,19 @@ with tempfile.TemporaryDirectory(prefix="天台 本地测试-") as test:
     assert pointer.read_text('utf8')==str(folder) and list(home.iterdir())==[pointer]
     print("PASS separate EXE directories stay independent of v1.0.21 pointer")
     app=d/exe.name
-    if os.environ.get('TIANTAI_V1022_EXE'):
+    previous = "1.0.23" if os.environ.get("TIANTAI_V1023_EXE") else "1.0.22"
+    legacy = os.environ.get("TIANTAI_V"+previous.replace(".","")+"_EXE")
+    if legacy:
         # Seed the legacy directory through the actual previous release before replacing it.
-        shutil.copyfile(os.environ['TIANTAI_V1022_EXE'],app)
+        shutil.copyfile(legacy,app)
         (folder/'duel-control.json').unlink()
         (folder/'accounts/acc1/config.json').unlink()
         (folder/'accounts/acc1/state.json').unlink()
         (folder/'themes.json').unlink()
         save(folder/'furnace.json',{owner:dict(members=[dict(id=i,name=i,username=i) for i in "abc"],teams=[],history=history,revision="old")})
-        run(False,previous=True)
+        run(False,previous=previous)
         shutil.copyfile(exe,app)
-        print("PASS v1.0.22 saved settings, replaced only EXE")
+        print(f"PASS v{previous} saved settings, replaced only EXE")
     run(True)
     stateFile=folder/'accounts/acc1/state.json'
     state=load(stateFile)

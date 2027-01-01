@@ -16,7 +16,7 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("天台")]
 [assembly: AssemblyProduct("天台本地版")]
 [assembly: AssemblyDescription("天台 · 本地账号管理和任务面板")]
-[assembly: AssemblyVersion("1.0.23.0")]
+[assembly: AssemblyVersion("1.0.24.0")]
 
 internal static partial class Launcher {
     const string Title = "天台本地版";

@@ -3,14 +3,15 @@ import {test} from "node:test";
 import {TerritoryRunner} from "../src/territory.js";
 import {Pacer,PacerPool} from "../src/pacer.js";
 import {chinaDateKey} from "../src/utils.js";
+import {reportsForDay} from "../src/territory-history.js";
 
 const direct=id=>({id,name:"plot-"+id,canAttack:true,occupier:{userId:id+100}});
 const lottery=id=>({...direct(id),contest:{id:"r"+id}});
 function fixture({config={},slots=[direct(1),direct(2)],limit=8,pacer,remaining=3,
-    personal={mine:[]},prepare,settle,round,supply,target=0,pendingRounds={},pendingAttack}={}){
+    personal={mine:[]},prepare,settle,round,supply,target=0,stamina=0,pendingRounds={},pendingAttack}={}){
   const state={territory:{attackedSlots:[],pendingRounds,pendingAttack,lastRegisterAtByRound:{},lastFetchAt:{},
     slotBackoffUntil:{},stats:{attacks:0,settles:0,refills:0,registers:0},results:[]}};
-  let now=Date.now(),stamina=0;
+  let now=Date.now();
   const reads=[],writes=[],saves=[],uses=[];
   const store={get:k=>state[k],update:fn=>fn(state),flush:async()=>{saves.push(structuredClone(state.territory));}};
   const logger={debug(){},warn(){},info(){},error(){}};
@@ -30,7 +31,7 @@ function fixture({config={},slots=[direct(1),direct(2)],limit=8,pacer,remaining=
     if(op==="prepare")return prepare?prepare(body):{battleToken:"ephemeral"};
     if(op==="settle")return settle?settle(body):{data:{result:"lose"}};
     if(op==="register"){
-      if(stamina<target)throw Error("体力不足，需要"+target);
+      if(stamina<target)throw Object.assign(Error(`体力不足（当前：${stamina}，需要：${target}）`),{status:400});
       return {status:"registered"};
     }
     throw Error("Unexpected write "+path);
@@ -238,6 +239,7 @@ test("ownership is rechecked before spending supplies and before retrying regist
     assert.equal(f.uses.length,Number(afterUse));
     assert.deepEqual(f.state.pendingRounds,{});
     assert.match(f.runner.lastSummary,/已有地盘/);
+    assert.match(f.state.results[0].detail,/体力不足.*已有地盘/);
   }
 });
 
@@ -330,6 +332,98 @@ test("a deadline reached during refill skips the item and counts the initial wri
   assert.deepEqual(f.state.pendingRounds,{});
   assert.equal(f.runner.skips.expired,1);
   assert.equal(f.runner.skips.budget,1);
+  assert.equal(f.state.results[0].status,"报名失败（体力不足）");
+  assert.match(f.state.results[0].detail,/需要：20.*截止/);
+});
+
+test("passing the rate gate keeps the 24/25 rejection and recovers on the next five-second window",async t=>{
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.parse("2027-01-01T21:55:10+08:00")});
+  const slot=lottery(1);
+  const f=fixture({slots:[slot],target:25,stamina:24,supply:{stamina_bread:{quantity:1}},
+    config:{duelFilterEnabled:true,duelMinRate:53,smartOrder:true,readGapMs:2000,writeGapMs:2000}});
+  f.runner.api.nowMs=Date.now;
+  f.runner.setDuel({enabled:true,rate:()=>0.875},"acc1");
+  const get=f.runner.api.get;
+  f.runner.api.get=async path=>{
+    const result=await get(path);
+    if(path.endsWith("/map/a"))Object.assign(slot.contest,{opensAt:Date.now(),closesAt:Date.now()+5000});
+    return result;
+  };
+  const tick=async()=>{
+    const run=f.runner.runOnce();
+    for(let i=0;i<12;i++){
+      await new Promise(resolve=>setImmediate(resolve));
+      t.mock.timers.tick(2000);
+    }
+    await run;
+    assert.equal(f.runner.lastError,"");
+  };
+  await tick();
+  assert.deepEqual(f.writes,["register"]);
+  assert.deepEqual(f.uses,[]);
+  assert.deepEqual(f.state.pendingRounds,{});
+  assert.equal(f.state.stats.registers,0);
+  assert.equal(f.runner.skips.stamina,1);
+  const [report]=reportsForDay(f.saves.at(-1),chinaDateKey());
+  assert.equal(report.status,"报名失败（体力不足）");
+  assert.match(report.detail,/当前：24，需要：25.*截止/);
+  assert.equal(report.final,true);
+  assert.equal(report.tone,"warning");
+  slot.contest.id="next";
+  await tick();
+  assert.deepEqual(f.writes,["register","register"]);
+  assert.deepEqual(f.uses,[["stamina_bread",1]]);
+  assert.deepEqual(Object.keys(f.state.pendingRounds),["next"]);
+  assert.equal(f.state.stats.registers,1);
+  assert.equal(f.state.results.length,1);
+  assert.match(f.state.results[0].status,/报名成功/);
+  assert.equal(f.state.results[0].steps.length,2);
+  assert.deepEqual(reportsForDay(f.state,chinaDateKey()).map(r=>r.roundId),["next","r1"]);
+});
+
+test("expired queued and rechecked candidates are reported as unsent without carrying old rank",async()=>{
+  const slots=[lottery(1),lottery(2),lottery(3)];
+  let checks=0;
+  const f=fixture({slots,personal:()=>{if(++checks===2)f.advance(6000);return {mine:[]};}});
+  f.runner.setDuel({enabled:true,rate:(_,id)=>id==="103"?0.38:0.53},"acc1");
+  f.runner.applyControl({duelFilterEnabled:true,duelMinRate:53});
+  for(const slot of slots)slot.contest.closesAt=f.runner.nowMs()+5000;
+  f.state.results.push({key:"a|plot-2",slotName:"plot-2",at:Date.now()-1000,rank:1,roundId:"old"});
+  await f.runner.runOnce();
+  assert.equal(f.runner.skips.rate,1);
+  assert.equal(f.runner.skips.expired,2);
+  assert.deepEqual(f.writes,[]);
+  assert.deepEqual(f.state.pendingRounds,{});
+  assert.equal(f.state.results.length,2);
+  for(const r of f.state.results){
+    assert.match(r.status,/未报名.*截止/);
+    assert.equal(r.rank,null);
+    assert.equal(r.final,true);
+  }
+  assert.match(f.state.results.find(r=>r.roundId==="r2").detail,/排队/);
+});
+
+test("a previous shortage never authorizes supplies after opt-out, lost ownership check or insufficient budget",async()=>{
+  for(const reason of ["disabled","held","quota","stale"]){
+    const slot=lottery(1);
+    const f=fixture({slots:[slot],target:25,stamina:24,supply:{stamina_bread:{quantity:1}},
+      personal:()=>{
+        if(f.writes.length && slot.contest.id==="r1")f.advance(6000);
+        if(slot.contest.id==="next" && reason==="held")return held;
+        return {mine:[]};
+      }});
+    slot.contest.closesAt=f.runner.nowMs()+5000;
+    await f.runner.runOnce();
+    assert.deepEqual(f.uses,[]);
+    if(reason==="disabled")f.runner.applyControl({supplyEnabled:false});
+    if(reason==="quota")f.runner.applyControl({maxWritesPerMinute:2});
+    if(reason==="stale")f.advance(601000);
+    slot.contest={id:"next",opensAt:f.runner.nowMs(),closesAt:f.runner.nowMs()+5000};
+    if(reason==="stale")f.runner.api.request=async()=>{f.writes.push("register");return {status:"registered"};};
+    await f.runner.runOnce();
+    assert.deepEqual(f.uses,[],reason);
+    assert.equal(f.writes.length,reason==="held"?1:2,reason);
+  }
 });
 
 test("the extra personal read must not push a registration past closing time",async()=>{
