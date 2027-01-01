@@ -9,6 +9,13 @@ const fs=require('node:fs')
   const page=await context.newPage()
   page.setDefaultTimeout(6000)
   await page.route('**/*',route=>route.request().url().startsWith(base+'/')?route.continue():route.abort())
+  // The offline account has no opponents. Render the otherwise hidden toolbar.
+  await page.route(base+'/api/status?*',async route=>{
+   const response=await route.fetch()
+   const json=await response.json()
+   if(json.duel)json.duel.rows=[{enemyId:'test',state:'ready',wins:8,trials:10,rate:80}]
+   await route.fulfill({response,json})
+  })
   await page.goto(base)
   await page.fill('#authUser','admin')
   await page.fill('#authPass',password)

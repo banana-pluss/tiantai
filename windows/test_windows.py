@@ -19,7 +19,7 @@ def visit(url,body=None,status=200):
 
 def save(path,data):path.write_text(json.dumps(data,ensure_ascii=False),'utf-8')
 def load(path):return json.loads(path.read_text('utf-8'))
-def run(restart):
+def run(restart,previous=False):
     global client
     client=request.build_opener(request.ProxyHandler({}), request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     p=subprocess.Popen([app,"--no-browser"],creationflags=subprocess.CREATE_NO_WINDOW)
@@ -33,7 +33,7 @@ def run(restart):
         else:raise AssertionError("startup timeout")
         assert info['status']=="ok"
         print("PASS local process ready")
-        for name in ('index.html','app.js','style.css'):
+        for name in (() if previous else ('index.html','app.js','style.css')):
             got=visit('/'+name)
             assert hashlib.sha256(got).digest()==hashlib.sha256((root.parent/'frontend/dist'/name).read_bytes()).digest()
         assert '天台'.encode() in visit("/")
@@ -47,7 +47,7 @@ def run(restart):
         print("PASS exact browser assets + private files not served")
         assert visit("/api/login",{"username":"admin","password":password})["ok"]
         assert visit("/api/status")["accounts"][0]["territoryHeld"]==""
-        assert visit("/api/status?view=overview")["version"]=="1.0.21"
+        assert visit("/api/status?view=overview")["version"]==("1.0.20" if previous else "1.0.21")
         print("PASS panel version, territory display and inactive account ownership")
         assert '结算包含打手奖励'.encode() in visit("/app.js")
         assert "官网上限".encode() in visit("/app.js")
@@ -64,7 +64,7 @@ def run(restart):
             visit("/api/gang-boss?account=acc1",{"action":"configure","enabled":False,"useBooks":True})
             visit("/api/furnace",dict(action="save",revision=furnace["revision"],fighter="c",teams=[dict(members=["a","b"])]))
             assert not status["duel"]["enabled"]
-            assert visit("/api/duel/control?account=acc1",{"enabled":True})["duel"]["enabled"]
+            assert visit("/api/duel/control?account=acc1",{"enabled":True,"customRefresh":True,"refreshMinutes":123})["duel"]["enabled"]
             result=visit("/api/territory/control?account=acc1",{"slugs":["happy_town"],"smartOrder":True,"duelFilterEnabled":True,"duelMinRate":62.5})
             assert result['control']['smartOrder'] and result['control']['duelMinRate']==62.5
             assert cli("--no-browser")==0
@@ -79,9 +79,10 @@ def run(restart):
             assert visit("/api/gang-boss")["rows"][0]["useBooks"]
             assert furnace["fighter"]=="c" and furnace["teams"][0]["members"]==["a","b"]
             assert status['duel']['enabled'] and status['territoryControl']['duelFilterEnabled']
+            assert status['duel']['customRefresh'] and status['duel']['refreshMinutes']==123
             assert status['territoryControl']['smartOrder'] and status['territoryControl']['duelMinRate']==62.5
             print("PASS restart retains admin, theme, farm, notification, tower, boss, furnace team, territory and preheat")
-        if os.environ.get("TIANTAI_UI_CHECK"):
+        if not previous and os.environ.get("TIANTAI_UI_CHECK"):
             subprocess.run(["node",root/"test_ui.cjs"],input=json.dumps(dict(base=base,password=password,restart=restart,profile=str(d/'browser'))).encode(),timeout=50,check=True,creationflags=subprocess.CREATE_NO_WINDOW)
         assert cli("--stop")==0
         assert p.wait(timeout=35)==0
@@ -143,6 +144,17 @@ with tempfile.TemporaryDirectory(prefix="天台 本地测试-") as test:
     pointer=home/'data-directory.txt'
     pointer.unlink()
     app=d/exe.name
+    if os.environ.get('TIANTAI_V1020_EXE'):
+        # Seed the legacy directory through the actual previous release before replacing it.
+        shutil.copyfile(os.environ['TIANTAI_V1020_EXE'],app)
+        (folder/'duel-control.json').unlink()
+        (folder/'accounts/acc1/config.json').unlink()
+        (folder/'accounts/acc1/state.json').unlink()
+        (folder/'themes.json').unlink()
+        save(folder/'furnace.json',{owner:dict(members=[dict(id=i,name=i,username=i) for i in "abc"],teams=[],history=history,revision="old")})
+        run(False,previous=True)
+        shutil.copyfile(exe,app)
+        print("PASS v1.0.20 saved settings, replaced only EXE")
     run(True)
     assert Path(pointer.read_text('utf8'))==folder
     app=update/'新版.exe'
