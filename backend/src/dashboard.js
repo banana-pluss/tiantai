@@ -113,6 +113,7 @@ export class Dashboard {
       role: user.role,
       maxAccounts: gameAccountLimit(user),
       preview: this.preview,
+      ...(process.env.TIANTAI_WINDOWS_VERSION ? {windowsLocal:true} : {}),
       theme: this.accountManager?.themeFor?.(user.id) || "classic",
       accountCount: this.userAccounts(user).length,
       ownedCount: this.accounts.filter((acct) => acct.owner === user.id).length,

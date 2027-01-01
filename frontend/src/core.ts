@@ -1,7 +1,7 @@
-import {ref, computed, shallowRef} from 'vue'
+import {ref, computed, shallowRef, watch} from 'vue'
 import {ElMessage, ElMessageBox} from 'element-plus'
 export interface Network {proxy:string;bindIp:string;summary?:string;label?:string;latencyOk?:boolean;latencyMs?:number}
-export interface User {id:string;username:string;displayName:string;role:'admin'|'user';managesAll:boolean;enabled:boolean;maxAccounts:number|null;accountCount:number;network:Network;preview?:boolean;theme?:Theme}
+export interface User {id:string;username:string;displayName:string;role:'admin'|'user';managesAll:boolean;enabled:boolean;maxAccounts:number|null;accountCount:number;network:Network;preview?:boolean;windowsLocal?:boolean;theme?:Theme}
 export type Numbers=Record<string,number>
 export const themes={classic:'经典紫',garden:'田园晨光',night:'暗夜监控',workbench:'蓝白工作台',pixel:'像素农场'} as const
 export type Theme=keyof typeof themes
@@ -115,9 +115,27 @@ export function go(next:Page,id=selected.value){
  if(id!==selected.value||next!==page.value){detail.value=undefined;reportDay.value=''}
  if(next!==page.value)overview.value=undefined
  page.value=next;selected.value=id
- if(me.value)sessionStorage.setItem('qpet-view-'+me.value.id,JSON.stringify([next,id]))
+ if(me.value)try{
+  const storage=me.value.windowsLocal?localStorage:sessionStorage
+  storage.setItem('qpet-view-'+me.value.id,JSON.stringify([next,id]))
+ }catch{}
  void refresh()
  window.scrollTo(0,0)
+}
+// Only retain bounded display choices. Task settings are saved by their APIs.
+export function preference<T extends string|number>(name:string,initial:T,choices:readonly T[]){
+ const value=shallowRef<T>(initial)
+ const user=me.value
+ if(!user?.windowsLocal)return value
+ const key='tiantai-pref-'+user.id+'-'+name
+ try{
+  const saved=JSON.parse(localStorage.getItem(key)??'null')
+  if(choices.includes(saved))value.value=saved
+ }catch{}
+ watch(value,next=>{
+  if(choices.includes(next))try{localStorage.setItem(key,JSON.stringify(next))}catch{}
+ },{flush:'sync'})
+ return value
 }
 export async function init(){
  const user=await request<User>('me')
@@ -125,10 +143,11 @@ export async function init(){
  await refresh()
  if(!me.value)return
  try{
- const [p,id]=JSON.parse(sessionStorage.getItem('qpet-view-'+user.id)||'[]')
- if(['farm','territory','network','signin','boss','tower','logs','notify','overview',...(user.role==='admin'?['users']:[])].includes(p)||batchPage(p)){
-  if(!id||accounts.value.some(a=>a.id===id))go(p,id)
- }
+  const key='qpet-view-'+user.id
+  const [p,id]=JSON.parse((user.windowsLocal&&localStorage.getItem(key))||sessionStorage.getItem(key)||'[]')
+  if(typeof id==='string'&&(['farm','territory','network','signin','boss','tower','logs','notify','overview',...(user.role==='admin'?['users']:[])].includes(p)||batchPage(p))){
+   if(!id||accounts.value.some(a=>a.id===id))go(p,id)
+  }
  }catch{}
  try{egress.value=(await request<{options:Network[]}>('egress-options')).options||[]}catch{}
 }

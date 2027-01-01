@@ -4,7 +4,7 @@ import RaidAccounts from './RaidAccounts.vue'
 import {computed,onBeforeUnmount,onMounted,ref,shallowRef,watch} from 'vue'
 import {Sun,Moon,Settings2,Crown,Users,RefreshCw,Plus,Trash2,Play,ShieldCheck,Route,Clock3} from 'lucide-vue-next'
 import {ElMessage,ElMessageBox,ElRadioButton,ElRadioGroup,ElTag} from 'element-plus'
-import {preview,request,message} from './core'
+import {preview,request,message,preference} from './core'
 
 type Difficulty='easy'|'hard'
 const difficultyName=(mode?:Difficulty)=>mode==='easy'?'简单':'困难'
@@ -22,7 +22,7 @@ type Pool=Config & {choices?:{id:string;name:string;username:string}[];presets:P
 type View=Pool & {refreshingModes?:Record<Mode,boolean>;free:Pool;party?:LukeParty;canLeave?:boolean;results:Result[];refreshing:boolean;teamSizes:{light:number;dark:number};running:boolean;canResume:boolean;canRelease:boolean;run:Run|null;history:{at:number;message:string;level:string}[]}
 type RoomUpdate=Pick<View,'run'|'party'|'running'|'canLeave'|'canRelease'|'canResume'> & {roomOnly:true}
 const view=shallowRef<View>({free:{members:[],presets:[]},presets:[],results:[],refreshing:false,members:[],teamSizes:{light:4,dark:4},running:false,canResume:false,canRelease:false,run:null,history:[]})
-const tab=ref<Mode>('free'),free=computed(()=>tab.value==='free')
+const tab=preference<Mode>('luke-tab','free',['free','fixed']),free=computed(()=>tab.value==='free')
 const data=computed(()=>({...view.value,...(free.value?view.value.free:{}),
  refreshing:view.value.refreshingModes?.[tab.value]??view.value.refreshing}))
 const showRoom=computed(()=>view.value.running&&view.value.run?.mode===tab.value)

@@ -4,7 +4,7 @@ import RaidAccounts from './RaidAccounts.vue'
 import {computed,onBeforeUnmount,onMounted,ref} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import {Flame,RefreshCw,Plus,Trash2,Play,ArrowLeftRight,ShieldCheck,Gavel} from 'lucide-vue-next'
-import {preview,request,message} from './core'
+import {preview,request,message,preference} from './core'
 import {furnaceTotals,type FurnaceRun as Run} from './furnaceTotals'
 
 type Member={id:string;name:string;username:string;linked?:boolean;entry?:{reason:string;level?:number;remaining?:number;limit?:number;at:number}}
@@ -18,7 +18,7 @@ const roomNames:Record<string,string>={R1:'左门',R6:'右门',R8:'阿戈隆'}
 type View={party?:Party;choices?:{id:string;name:string;username:string}[];members:Member[];fighter:string;teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Run[];refreshing:boolean;mysql:boolean;roomCheck?:RoomCheck;checking?:boolean}
 const data=ref<View>({members:[],teams:[],fighter:'',revision:'',active:false,review:false,history:[],refreshing:false,mysql:false})
 const tabs=['账号管理','队伍管理','自动攻坚','竞拍记录','收益统计']
-const tab=ref(0),busy=ref(false),err=ref(''),dialog=ref(false)
+const tab=preference('furnace-tab',0,tabs.map((_,i)=>i)),busy=ref(false),err=ref(''),dialog=ref(false)
 const form=ref({username:'',password:'',name:''})
 const teams=ref<Team[]>([]),fighter=ref(''),revision=ref(''),dirty=ref(false)
 const latest=computed(()=>data.value.history[0])

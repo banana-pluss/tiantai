@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed,nextTick,reactive,ref,watch} from 'vue'
 import {ChartNoAxesColumn,ScrollText,ChevronDown,Search,Inbox,Info} from 'lucide-vue-next'
-import {preview,fmt,reportDay,refresh,type BattleReport,type Duel,type DuelRow,type Territory} from './core'
+import {preview,fmt,reportDay,refresh,type BattleReport,type Duel,type DuelRow,type Territory,preference} from './core'
 
 import {duelCategory,duelTime,matchDuels,matchReports,rankDuels,rate,reportGroup,reportLabels} from './territoryRecords'
 import DuelSelf from './DuelSelf.vue'
@@ -9,7 +9,7 @@ import DuelSelf from './DuelSelf.vue'
 const props=defineProps<{duel?:Duel|null;control:Territory;loadedDay?:string;reports:BattleReport[];loading:boolean}>()
 defineEmits<{toggle:[enabled:boolean]}>()
 const root=ref<HTMLElement>()
-const tab=ref<'duels'|'reports'>('duels')
+const tab=preference('records-tab','duels',['duels','reports'])
 const isDuel=computed(()=>tab.value==='duels')
 async function showReports(){
  tab.value='reports'
@@ -26,9 +26,9 @@ const duelGroup=(row:DuelRow)=>duelCategory(row,filtered.value?props.control.due
 const expanded=ref('')
 const map=ref('')
 const maps=computed(()=>[...new Set(reports.value.map(r=>r.mapName).filter(Boolean))])
-const order=ref('time')
-const makeQuery=()=>({search:'',filter:'all',page:1,size:8})
-const duels=reactive(makeQuery()), battles=reactive(makeQuery())
+const order=preference('duel-order','time',['time','desc','asc'])
+const makeQuery=(name:string)=>reactive({search:'',filter:'all',page:1,size:preference(name,8,[8,15,30])})
+const duels=makeQuery('duel-size'), battles=makeQuery('battle-size')
 const query=computed(()=>isDuel.value?duels:battles)
 watch(()=>[duels.search,duels.filter,duels.size,order.value],()=>duels.page=1)
 watch(()=>[battles.search,battles.filter,battles.size,map.value],()=>{battles.page=1;expanded.value=''})

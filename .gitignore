@@ -9,6 +9,11 @@ __pycache__/
 # Generated assets, local tools and deployment bundles
 node_modules/
 frontend/dist/
+windows/dist/
+windows/Build.cs
+windows/Apply.exe
+qpet-api-bot-data/
+tiantai-backups/
 *.tar.gz
 *.tar.xz
 *.zip

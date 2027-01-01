@@ -4,7 +4,7 @@ import {dungeonGroups} from './dungeonGroups'
 import {computed,onMounted,onBeforeUnmount,ref} from 'vue'
 import {Castle,Users,Play,Plus,Save,Trash2,RefreshCw,Crown,Clock3,History,Square} from 'lucide-vue-next'
 import {ElMessage} from 'element-plus'
-import {preview,request,message,confirmAction,fmt} from './core'
+import {preview,request,message,confirmAction,fmt,preference} from './core'
 
 type Entry={locked?:boolean;error?:string;remaining?:number;daily?:number|null;cost?:number;tickets?:number|null;ticketCost?:number}
 type Status={entries?:Record<string,Entry>;at:number;isPremium?:boolean|null;error?:string;energyError?:string;stamina?:number;cap?:number}
@@ -15,8 +15,8 @@ type Log={id:string;team:string;stage:string;roomCheck?:string;leaveWarning?:str
  current?:string;roomId?:string;roomName?:string;players:{name:string;remaining:number;tickets:number|null;used?:number;stamina?:number;needed?:number}[];results:Result[]}
 type View={party?:Party;members:Member[];teams:Team[];revision:string;active:boolean;jobId?:string;review:boolean;history:Log[];
  normal:string[];refreshing:boolean;types:Record<string,string>;difficulties:Record<string,string>}
-const data=ref<View>(),teams=ref<Team[]>([]),revision=ref(''),tab=ref(0),dirty=ref(false)
-const error=ref(''),saving=ref(false),dialog=ref(false),size=ref(4),pool=ref<string[]>([])
+const data=ref<View>(),teams=ref<Team[]>([]),revision=ref(''),tab=preference<number>('dungeon-tab',0,[0,1,2]),dirty=ref(false)
+const error=ref(''),saving=ref(false),dialog=ref(false),size=preference('dungeon-size',4,[2,3,4]),pool=ref<string[]>([])
 const form=ref({username:'',password:'',name:''})
 const locked=computed(()=>!!(preview.value||saving.value||data.value?.active||data.value?.review))
 const latest=computed(()=>data.value?.history[0])

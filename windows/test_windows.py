@@ -1,0 +1,159 @@
+"""End-to-end portable build checks. Only uses temporary directories, fake accounts and loopback."""
+import hashlib, http.cookiejar, json, os, secrets, shutil, socket, subprocess, tempfile, time
+from pathlib import Path
+from urllib import request, error
+root=Path(__file__).resolve().parent
+exe=root/"dist/天台.exe"
+password=secrets.token_hex(14)+"本地"
+def cli(*args, data=None):
+    return subprocess.run([app,*args],input=data,timeout=40,creationflags=subprocess.CREATE_NO_WINDOW).returncode
+
+def visit(url,body=None,status=200):
+    req=request.Request(base+url, headers={"Content-Type":"application/json","Origin":base},data=None if body is None else json.dumps(body).encode())
+    try: r=client.open(req,timeout=4)
+    except error.HTTPError as e:r=e
+    with r:
+        assert r.status==status,(url,r.status)
+        content=r.read()
+        return json.loads(content) if "json" in r.headers.get("Content-Type","") else content
+
+def save(path,data):path.write_text(json.dumps(data,ensure_ascii=False),'utf-8')
+def load(path):return json.loads(path.read_text('utf-8'))
+def run(restart):
+    global client
+    client=request.build_opener(request.ProxyHandler({}), request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    p=subprocess.Popen([app,"--no-browser"],creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        for i in range(160):
+            assert p.poll() is None,"Unexpected exit"
+            try:
+                info=visit("/api/health")
+                break
+            except error.URLError:time.sleep(.1)
+        else:raise AssertionError("startup timeout")
+        assert info['status']=="ok"
+        print("PASS local process ready")
+        for name in ('index.html','app.js','style.css'):
+            got=visit('/'+name)
+            assert hashlib.sha256(got).digest()==hashlib.sha256((root.parent/'frontend/dist'/name).read_bytes()).digest()
+        assert '天台'.encode() in visit("/")
+        bundle=visit("/app.js")
+        for label in ("报名已截止","最低胜率","已占领账号","每小时贡献","尚未获取地盘信息",
+                      "智能排序","多账号总览","批量复制设置","选择巡检区域","搜索对手 ID","每页条数","搜索地块或结果","胜率从高到低"):
+            assert label.encode() in bundle, label
+        for page in ("/config.json","/users.json","/src/index.js","/web/../config.json","/qpet-api-bot-data/config.json"):
+            visit(page,status=404)
+        visit("/api/status",status=401)
+        print("PASS exact browser assets + private files not served")
+        assert visit("/api/login",{"username":"admin","password":password})["ok"]
+        assert visit("/api/status")["accounts"][0]["territoryHeld"]==""
+        assert visit("/api/status?view=overview")["version"]=="1.0.21"
+        print("PASS panel version, territory display and inactive account ownership")
+        assert '结算包含打手奖励'.encode() in visit("/app.js")
+        assert "官网上限".encode() in visit("/app.js")
+        furnace=visit("/api/furnace")
+        runs=furnace['history']
+        assert runs[0]['fighterRewarded'] and not runs[1].get('fighterRewarded')
+        print("PASS furnace settlement warnings for existing history")
+        status=visit("/api/status?account=acc1")
+        if not restart:
+            visit("/api/me/theme",{"theme":"night"})
+            visit("/api/farm/control?account=acc1",{"enabled":False,"eveningStartMinutes":1123,"accelerateAfterPlant":True})
+            visit("/api/notification/control?account=acc1",{"enabled":True,"landLoss":True})
+            visit("/api/tower?account=acc1",{"action":"configure","enabled":False,"time":"15:37"})
+            visit("/api/gang-boss?account=acc1",{"action":"configure","enabled":False,"useBooks":True})
+            visit("/api/furnace",dict(action="save",revision=furnace["revision"],fighter="c",teams=[dict(members=["a","b"])]))
+            assert not status["duel"]["enabled"]
+            assert visit("/api/duel/control?account=acc1",{"enabled":True})["duel"]["enabled"]
+            result=visit("/api/territory/control?account=acc1",{"slugs":["happy_town"],"smartOrder":True,"duelFilterEnabled":True,"duelMinRate":62.5})
+            assert result['control']['smartOrder'] and result['control']['duelMinRate']==62.5
+            assert cli("--no-browser")==0
+            assert visit("/api/health")['pid']==info['pid']
+            print("PASS credential setup, login, settings save, single-instance")
+        else:
+            assert visit("/api/me")["theme"]=="night"
+            farm=status["farmControl"]
+            assert not farm['enabled'] and farm['eveningStartMinutes']==1123 and farm['accelerateAfterPlant']
+            assert status["notificationControl"]["enabled"] and status["notificationControl"]["landLoss"]
+            assert visit("/api/tower")["rows"][0]["time"]=="15:37"
+            assert visit("/api/gang-boss")["rows"][0]["useBooks"]
+            assert furnace["fighter"]=="c" and furnace["teams"][0]["members"]==["a","b"]
+            assert status['duel']['enabled'] and status['territoryControl']['duelFilterEnabled']
+            assert status['territoryControl']['smartOrder'] and status['territoryControl']['duelMinRate']==62.5
+            print("PASS restart retains admin, theme, farm, notification, tower, boss, furnace team, territory and preheat")
+        if os.environ.get("TIANTAI_UI_CHECK"):
+            subprocess.run(["node",root/"test_ui.cjs"],input=json.dumps(dict(base=base,password=password,restart=restart,profile=str(d/'browser'))).encode(),timeout=50,check=True,creationflags=subprocess.CREATE_NO_WINDOW)
+        assert cli("--stop")==0
+        assert p.wait(timeout=35)==0
+        assert 'Stopped 0' in (folder/'launcher.log').read_text('utf-8').splitlines()[-1]
+        print("PASS clean shutdown")
+    finally:
+        if p.poll() is None:
+            cli("--stop")
+            try:p.wait(timeout=35)
+            except subprocess.TimeoutExpired:p.kill();p.wait()
+        if p.returncode!=0: print((folder/'launcher.log').read_text('utf-8'))
+
+with tempfile.TemporaryDirectory(prefix="天台 本地测试-") as test:
+    d=Path(test)
+    home=d/'用户目录'
+    os.environ['TIANTAI_WINDOWS_HOME']=str(home)
+    app=Path(shutil.copy2(exe,d))
+    folder=home/'qpet-api-bot-data'
+    assert cli("--init-stdin",data=password.encode())==0
+    original=(folder/'users.json').read_bytes()
+    assert password.encode() not in original
+    assert cli("--init-stdin",data=b"should_not_reset")==1
+    assert original==(folder/'users.json').read_bytes()
+    owner=load(folder/'users.json')['users'][0]['id']
+    history=[dict(bidderIndex=0,state='done',fighterDetached=True,rewards=[{}, {},reward])
+             for reward in [dict(confirmed=True,items=[dict(name='test',count=25)]),dict(confirmed=False)]]
+    save(folder/'furnace.json',{owner:dict(members=[dict(id=i,name=i,username=i) for i in "abc"],teams=[],history=history,revision="test")})
+    cfg=load(folder/'config.json')
+    assert cfg['accounts']==[] and not cfg['dashboard']['cookieSecure']
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0))
+        port=sock.getsockname()[1]
+        sock.listen()
+        base="http://127.0.0.1:"+str(port)
+        cfg['apiBase']=base
+        cfg['dashboard']['port']=port
+        cfg['accounts']=[{"id":"acc1","name":"本地测试","enabled":False}]
+        save(folder/'config.json',cfg)
+        assert cli("--no-browser")==1
+        assert "端口" in (folder/'launcher.log').read_text("utf-8")
+        print("PASS no user reset + port conflict detection")
+    run(False)
+    run(True)
+    assert load(folder/'duel-control.json')['accounts']['acc1']
+    assert load(folder/'accounts/acc1/config.json')['territory']['duelMinRate']==62.5
+    assert password not in (folder/'launcher.log').read_text("utf-8")
+    assert not (d/'qpet-api-bot-data').exists()
+    tasks=load(next((folder/'task-backups').glob('*.json')))
+    assert tasks['accounts'][0]['territory']['smartOrder']
+    assert password not in json.dumps(tasks)
+    print("PASS portable layout and daily configuration backup")
+    update=d/'新版'
+    update.mkdir()
+    app=Path(shutil.copy2(exe,update/'新版.exe'))
+    run(True)
+    assert not (update/'qpet-api-bot-data').exists()
+    # Simulate the old layout without a profile pointer.
+    folder=folder.rename(d/'qpet-api-bot-data')
+    pointer=home/'data-directory.txt'
+    pointer.unlink()
+    app=d/exe.name
+    run(True)
+    assert Path(pointer.read_text('utf8'))==folder
+    app=update/'新版.exe'
+    run(True)
+    assert not (home/'qpet-api-bot-data').exists()
+    assert not (update/'qpet-api-bot-data').exists()
+    print("PASS legacy discovery, relocated EXE and same settings")
+    (folder/'users.json').rename(folder/'users.bak')
+    assert cli("--init-stdin",data=password.encode())==1
+    assert not (folder/'users.json').exists()
+    folder.rename(d/'unavailable')
+    assert cli("--init-stdin",data=password.encode())==1
+    assert not folder.exists() and not (home/'qpet-api-bot-data').exists()
+    print("PASS missing profile and missing users never initialize over saved data")

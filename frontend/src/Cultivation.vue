@@ -2,7 +2,7 @@
 import {computed,onBeforeUnmount,onMounted,ref,shallowRef} from 'vue'
 import {ElMessage} from 'element-plus'
 import {BookOpen,TreeDeciduous,ExternalLink,RefreshCw,Search,Users,Play,ShieldAlert} from 'lucide-vue-next'
-import {fmt,message,preview,request} from './core'
+import {fmt,message,preview,request,preference} from './core'
 
 type Mode='meridian'|'insight'
 type Action='on'|'run'|'off'|'stop'|'refresh'|'resolve'
@@ -18,7 +18,7 @@ const titles={meridian:'紫府传法',insight:'菩提悟道'}
 const labels={on:'开启每日',run:'立即执行',off:'关闭每日',stop:'停止本次',refresh:'查询进度',resolve:'已在官网核对'}
 const amount=(n?:number|null)=>n==null?'—':n.toLocaleString('zh-CN')
 const insightRule='先用免费次数，再消耗已有菩提贡献，直到达到当日上限或余额不足一次。不使用悟道符，不献祭物品。'
-const mode=ref<Mode>('meridian'),isMeridian=computed(()=>mode.value==='meridian')
+const mode=preference<Mode>('cultivation-mode','meridian',['meridian','insight']),isMeridian=computed(()=>mode.value==='meridian')
 const official=computed(()=>'https://www.duanwuqiufenmao.top/qpet/'+(isMeridian.value?'meridian':'mercenaries'))
 const buyCoupon=ref(true),rewardType=ref('')
 const snapshot=shallowRef<Snapshot>()

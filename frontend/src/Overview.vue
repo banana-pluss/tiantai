@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
 import {Search,Plus,ChevronRight,UsersRound,CirclePlay,Leaf,Swords,Cat,Flame,Sun,CalendarDays,ArrowUpRight,LayoutGrid,Rows3,TriangleAlert,Flag,CalendarClock} from 'lucide-vue-next'
-import {accounts,go,me,mode,preview,stats,fmt,theme,overview,online,type Account} from './core'
+import {accounts,go,me,mode,preview,stats,fmt,theme,overview,online,type Account,preference} from './core'
 import {signState,useOverviewActivity} from './overviewActivity'
 import OverviewHealth from './OverviewHealth.vue'
 import AccountCard from './AccountCard.vue'
 import Scenery from './Scenery.vue'
 defineEmits<{open:[id?:string];remove:[id:string]}>()
-const search=ref(''),state=ref(''),page=ref(1),size=ref(12)
+const search=ref(''),state=ref(''),page=ref(1),size=preference('overview-size',12,[12,24,48,96])
 const layoutKey='tiantai-compact-'+me.value?.id
 const compact=ref(false)
 try{compact.value=localStorage.getItem(layoutKey)==='1'}catch{}
